@@ -13,7 +13,7 @@ The conductor (a Node.js while loop in `server/mcp/conductor.js`) owns all Task
 dispatch and execution. This skill's only job is to seed the queue via `plan_tasks`
 and exit. Do NOT claim tasks. Do NOT dispatch tasks. Do NOT run worker skills.
 
-Forbidden: `claim_task`, `pipeline.rescore`, direct sqlite writes, direct
+Forbidden: `claim_task`, `precrime__pipeline action "rescore"`, direct sqlite writes, direct
 `next_source` / `mark_source`, ad-hoc harvester traversal, user questions.
 
 ## Step 0 -- Resolve objective

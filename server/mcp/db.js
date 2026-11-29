@@ -79,29 +79,32 @@ const IN_PROCESS_TYPES = ['JUDGE_AFFECTED', 'SHOW_HOT_LEEDZ', 'LAST_30_DAYS', 'B
 
 // Poll for ready Tasks that have a worker skill. Returns rows with an extra
 // `skillFile` field + a human `label`.
-// MINE-FIRST (2026-08-08): while ANY MINE_REASON task is open (ready or
-// claimed), the conductor dispatches ONLY mining work -- leftover drills and
-// scrapes from before a restart must not beat the own-book hunt to the worker
-// slots (observed: 3 stale container-era cannabis drills spawned ahead of the
-// first-ever mining workers). Drills and the rest resume the moment the
-// mining lane drains.
-// VERTICAL-FIRST (2026-07-20) still holds below mining: ready DRILL_DOWN
-// tasks are fetched before everything else -- a queued drill (near-hot
-// booking or demand Signal) jumps every queued scrape/enrich.
+// ORDER (2026-11-27): ready DRILL_DOWN first, always (a bud being drilled toward a
+// hot leed beats everything). Then MINE_REASON (own book before strangers). Then the rest.
+// DRILL FOCUS (2026-11-27): while ANY DRILL_DOWN is ready or in flight, the horizontal
+// lanes wait, already-queued ones included. They share the one rate-limited LLM with the
+// drill worker; letting them run starved the drill until it went silent and was killed
+// as hung (72 of 89 drill failures, Nov 2026). Mining (DB-only) still runs beside drills.
+const HORIZONTAL_TYPES = ['SCRAPE_SOURCE', 'DISCOVER_SOURCES', 'ENRICH_CLIENT', 'FIND_CLIENT_SOURCES', 'DRILL_CONTAINER', 'LAST_30_DAYS'];
+async function drillOpen() {
+    return (await prisma.task.count({ where: { type: 'DRILL_DOWN', status: { in: ['ready', 'claimed'] } } })) > 0;
+}
 async function conductorGetReadyTasks(limit) {
     const cap = limit || 10;
-    const mines = await coreTasks.getReadyTasksByTypes(['MINE_REASON'], cap);
-    const miningActive = mines.length > 0
-        || (await prisma.task.count({ where: { type: 'MINE_REASON', status: 'claimed' } })) > 0;
-    if (miningActive) {
-        await coreTasks.attachTaskLabels(mines);
-        return mines.map(r => ({ ...r, skillFile: WORKER_SKILL_MAP[r.type], browserChannel: null }));
-    }
     const drills = await coreTasks.getReadyTasksByTypes(['DRILL_DOWN'], cap);
     const rest = cap - drills.length;
-    const others = rest > 0
-        ? await coreTasks.getReadyTasksByTypes(WORKER_TYPES.filter(t => t !== 'DRILL_DOWN'), rest)
-        : [];
+    let others = [];
+    if (rest > 0) {
+        if (drills.length || await drillOpen()) {
+            others = await coreTasks.getReadyTasksByTypes(['MINE_REASON'], rest);
+        } else {
+            const mines = await coreTasks.getReadyTasksByTypes(['MINE_REASON'], rest);
+            const miningActive = mines.length > 0
+                || (await prisma.task.count({ where: { type: 'MINE_REASON', status: 'claimed' } })) > 0;
+            others = miningActive ? mines
+                : await coreTasks.getReadyTasksByTypes(WORKER_TYPES.filter(t => t !== 'DRILL_DOWN'), rest);
+        }
+    }
     const rows = [...drills, ...others];
     await coreTasks.attachTaskLabels(rows);
     return rows.map(r => {
@@ -123,7 +126,8 @@ async function conductorGetReadyTasks(limit) {
 // Labels attached (2026-08-05): APPLY_FACTLET rides this path, and without labels
 // its log lines printed raw id tails ('factlet "ou71di"') instead of the factlet gist.
 async function conductorGetReadyInProcessTasks(limit) {
-    const rows = await coreTasks.getReadyTasksByTypes(IN_PROCESS_TYPES, limit);
+    const types = (await drillOpen()) ? IN_PROCESS_TYPES.filter(t => !HORIZONTAL_TYPES.includes(t)) : IN_PROCESS_TYPES;
+    const rows = await coreTasks.getReadyTasksByTypes(types, limit);
     await coreTasks.attachTaskLabels(rows);
     return rows;
 }

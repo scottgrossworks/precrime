@@ -381,6 +381,28 @@ async function handleToolCall(id, params) {
         return createErrorResponse(id, -32602, 'Missing required parameters: to, subject, body');
     }
 
+    // CLIENT GATE (2026-10-14): the chat model pasted the Sample Email verbatim
+    // ("your daughter is turning 2") to 7 real leedz in interactive mode. Client
+    // outreach is drafted ONLY by the DRAFT_OUTREACH worker, which writes Gmail
+    // directly and never comes through here. So any tracked-client recipient is
+    // refused. Fails CLOSED when the pipeline can't answer.
+    const gateTo = String(to).split(',')[0].trim();
+    let clientMatches;
+    try {
+        const r = await axios.post('http://127.0.0.1:5179/mcp', JSON.stringify({
+            jsonrpc: '2.0', id: 'gmail-client-gate', method: 'tools/call',
+            params: { name: 'pipeline', arguments: { action: 'mark_sent', email: gateTo, probe: true } }
+        }), { headers: { 'Content-Type': 'application/json' }, timeout: 8000 });
+        const text = r.data && r.data.result && r.data.result.content && r.data.result.content[0] && r.data.result.content[0].text;
+        clientMatches = JSON.parse(text).matched;
+    } catch (e) {
+        return createErrorResponse(id, -32603, `gmail_send refused: could not verify ${gateTo} is not a PreCrime client (${e.message}).`);
+    }
+    if (clientMatches > 0) {
+        console.error(`[Gmail MCP] CLIENT GATE: refused direct outreach to tracked client ${gateTo}.`);
+        return createErrorResponse(id, -32602, `REFUSED: ${gateTo} is a PreCrime client. Never compose outreach yourself. Queue it with precrime__pipeline({ action:"enqueue", type:"DRAFT_OUTREACH", bookingId:<id> }) -- the draft worker rewrites the Sample Email for this lead and puts it in Gmail Drafts.`);
+    }
+
     try {
         // HARD GATE — DRAFT-ONLY (standing rule 2026-08-05). An orchestrator model
         // ANNOUNCED "I will create drafts for review" and then live-SENT five outreach

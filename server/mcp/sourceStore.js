@@ -338,7 +338,7 @@ function createSourceStore({ root }) {
         const windowStart = now - windowDays * 24 * 60 * 60 * 1000;
         const health = {};
         for (const channel of Object.keys(CHANNEL_FILES)) {
-            health[channel] = { total: 0, ready: 0, cooling: 0, foundInWindow: 0 };
+            health[channel] = { total: 0, ready: 0, cooling: 0, foundInWindow: 0, scrapedInWindow: 0 };
         }
         for (const entry of index.values()) {
             const h = health[entry.channel];
@@ -346,7 +346,7 @@ function createSourceStore({ root }) {
             h.total++;
             const key = dedupKey(entry.url);
             const s = stateOf(key);
-            if (s.at >= windowStart) h.foundInWindow += s.found;
+            if (s.at && s.at >= windowStart) { h.foundInWindow += s.found; h.scrapedInWindow++; }
             if (entry.scrapedThisRun || entry.claimed) continue;
             if (inCooldown(key, now)) { h.cooling++; continue; }
             h.ready++;
@@ -354,7 +354,10 @@ function createSourceStore({ root }) {
         return health;
     }
 
-    return { load, addSources, nextSource, readySources, markSource, counts, channelHealth };
+    // True when url is a registered scrape source (its own yield-aware cooldown governs re-reads).
+    function has(url) { return index.has(dedupKey(url)); }
+
+    return { load, addSources, nextSource, readySources, markSource, counts, channelHealth, has };
 }
 
 module.exports = {

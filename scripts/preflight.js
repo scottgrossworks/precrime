@@ -56,6 +56,26 @@ async function bridge() {
     }
 }
 
+// BRIDGE PATCH (2026-11-20). mcp-chrome-bridge keeps ONE MCP server instance; a client that
+// dies without DELETE leaves it "Already connected" forever, and every relaunch fails until
+// the user clicks Disconnect/Connect. Patch: on a new session, close the old one first
+// (newest client wins). Idempotent; re-applied here so an npm reinstall can't undo it.
+// Returns true when the patch was JUST applied (the running bridge needs one reconnect).
+function patchBridge() {
+    const f = path.join(process.env.APPDATA || '', 'npm', 'node_modules', 'mcp-chrome-bridge', 'dist', 'server', 'index.js');
+    if (!fs.existsSync(f)) return false;
+    const src = fs.readFileSync(f, 'utf8');
+    if (src.includes('PRECRIME-NEWEST-WINS')) return false;
+    const old = 'await (0, mcp_server_1.getMcpServer)().connect(transport);';
+    if (!src.includes(old)) { warn.push('CHROME: bridge version changed; newest-wins patch not applied'); return false; }
+    fs.copyFileSync(f, f + '.orig');
+    fs.writeFileSync(f, src.replace(old,
+        'const __srv = (0, mcp_server_1.getMcpServer)(); /* PRECRIME-NEWEST-WINS */\n' +
+        '                if (__srv.transport) { try { await __srv.close(); } catch (_) {} }\n' +
+        '                await __srv.connect(transport);'));
+    return true;
+}
+
 async function gmail() {
     try {
         const r = await fetch(GMAIL_TOKEN, { signal: AbortSignal.timeout(6000) });
@@ -93,7 +113,12 @@ async function leedz() {
 
 (async () => {
     console.log('\n PRECRIME preflight');
+    const justPatched = patchBridge();
     await Promise.all([bridge(), gmail(), llm(), leedz()]);
+    if (justPatched && fatal.some(f => f.startsWith('CHROME'))) {
+        fatal.splice(0, fatal.length, ...fatal.filter(f => !f.startsWith('CHROME')),
+            'CHROME: the stuck-session fix was just installed. ONE LAST TIME: Chrome MCP Server extension -> Disconnect -> Connect, then relaunch. After this it cannot get stuck again.');
+    }
     for (const w of warn) console.log(`  WARN  ${w}`);
     for (const f of fatal) console.log(`  FATAL ${f}`);
     // exitCode, not process.exit(): a hard exit while fetch handles are still closing

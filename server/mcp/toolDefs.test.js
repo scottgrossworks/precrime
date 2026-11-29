@@ -15,13 +15,13 @@ const enumOf = defs => defs.find(d => d.name === 'pipeline').inputSchema.propert
 // The EXACT pipeline actions each spawned worker skill calls, verified against
 // templates/skills/*.md. (The find tool's bookings/clients/factlets are a SEPARATE tool.)
 const EXPECTED = {
-    DRILL_DOWN:          ['save', 'complete_task'],
+    DRILL_DOWN:          ['save', 'complete_task', 'browse'],
     DRILL_CONTAINER:     ['save', 'complete_task'],
     ENRICH_CLIENT:       ['save', 'complete_task'],
     FIND_CLIENT_SOURCES: ['save', 'complete_task'],
-    APPLY_FACTLET:       ['get_config', 'save', 'complete_task'],
+    APPLY_FACTLET:       ['save', 'complete_task'],
     DRAFT_OUTREACH:      ['get_config', 'save', 'complete_task'],
-    SCRAPE_SOURCE:       ['save', 'complete_task', 'mark_source', 'add_sources'],
+    SCRAPE_SOURCE:       ['save', 'complete_task', 'mark_source', 'add_sources', 'signal', 'browse'],
     DISCOVER_SOURCES:    ['get_config', 'complete_task', 'add_sources'],
 };
 

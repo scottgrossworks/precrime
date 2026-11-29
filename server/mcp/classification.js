@@ -172,16 +172,20 @@ function classify(client, booking, opts) {
     if (client && (client.draftStatus === 'sent' || client.sentAt)) return cold('acted_on_outreach');
     // Event already passed.
     if (booking && booking.startDate && new Date(booking.startDate).getTime() < now) return cold('event_passed');
+    // BOOKING WINDOW (2026-10-14): VALUE_PROP '## BOOKING WINDOW' earliest date. An event
+    // before it is out of scope -- COLD FOREVER, same retro-enforcement choke point.
+    if (o.earliestBookingDate && booking && booking.startDate &&
+        new Date(booking.startDate).getTime() < new Date(o.earliestBookingDate).getTime()) return cold('before_booking_window');
     // BANNED TERMS (retro-enforcement, 2026-07-14): save-time blocking only stops NEW
     // rows -- grandfathered rows (and organizer variants like "Comikaze" that dodge the
     // name match) kept re-entering brewing on every re-judge sweep. A banned category is
     // COLD FOREVER, enforced at the one choke point every judge path flows through.
     if (Array.isArray(o.bannedTerms) && o.bannedTerms.length) {
-        const hay = (`${(client && client.name) || ''} ${(client && client.company) || ''} ` +
+        const hay = banText(`${(client && client.name) || ''} ${(client && client.company) || ''} ` +
             `${(booking && booking.title) || ''} ${(booking && booking.description) || ''} ` +
-            `${(booking && booking.location) || ''}`).toLowerCase();
+            `${(booking && booking.location) || ''}`);
         for (const t of o.bannedTerms) {
-            const needle = String(t || '').trim().toLowerCase();
+            const needle = banText(t);
             if (needle && hay.includes(needle)) return cold('banned_term');
         }
     }
@@ -195,7 +199,7 @@ function classify(client, booking, opts) {
     // no/invalid zip are NOT judged here (they can never go hot anyway -- the
     // location_with_zip prerequisite holds them at brewing). Empty prefix list = gate off.
     if (Array.isArray(o.serviceZipPrefixes) && o.serviceZipPrefixes.length && booking) {
-        const zm = String(booking.zip || '').trim().match(/^(\d{3})\d{2}/);
+        const zm = bookingZip(booking).match(/^(\d{3})\d{2}/);
         if (zm && !o.serviceZipPrefixes.includes(zm[1])) return cold('out_of_area');
         // TEXT gate (2026-08-06): NO parseable zip -- the case the zip gate skips and
         // exactly where drills were being spent finding zips for Chicago/Denver events.
@@ -230,7 +234,7 @@ function classify(client, booking, opts) {
     if (!booking) {
         missing.push('booking');
     } else {
-        if (!nonEmpty(booking.location) || !nonEmpty(booking.zip)) missing.push('location_with_zip');
+        if (!nonEmpty(booking.location) || !bookingZip(booking)) missing.push('location_with_zip');
 
         const st = booking.startDate ? new Date(booking.startDate).getTime() : null;
         if (!st) missing.push('start_date');
@@ -344,6 +348,16 @@ const PRIVATE_WORDS = [
  * @param {object} booking - Booking row (title, description, location)
  * @returns {'container'|'private'|'direct'}
  */
+// The booking's zip: the zip field, else the 5-digit zip that ends a street address in
+// location ("189 The Grove Dr., Los Angeles, CA 90036"). Drills were spent hunting a zip
+// the address already carried (2026-11-28).
+function bookingZip(booking) {
+    const z = String((booking && booking.zip) || '').trim();
+    if (/^\d{5}/.test(z)) return z;
+    const m = String((booking && booking.location) || '').match(/\b[A-Z]{2}\s+(\d{5})(?:-\d{4})?\b/);
+    return m ? m[1] : '';
+}
+
 function classifyEventClass(booking) {
     if (!booking) return 'direct';
     const text = `${booking.title || ''} ${booking.description || ''} ${booking.location || ''}`
@@ -374,5 +388,12 @@ function eventClassRank(booking) {
     return cls === 'private' ? 0 : (cls === 'container' ? 3 : 1);
 }
 
-module.exports = { classify, isGenericEmail, isOrgName, classifyEventClass, eventClassRank,
+// Banned-term text form: lowercase, every dash as a space, single spaces. "Star Wars
+// Celebration – Los Angeles (2027)" then matches the term "Star Wars Celebration Los Angeles",
+// and "comic-con" matches "comic con". Used by every banned-term check.
+function banText(s) {
+    return String(s || '').toLowerCase().replace(/[‐-―\-]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+module.exports = { banText, bookingZip, classify, isGenericEmail, isOrgName, classifyEventClass, eventClassRank,
     statesForZipPrefixes, detectTextStates };   // reused by the source admission gate (sourceQueue.js)

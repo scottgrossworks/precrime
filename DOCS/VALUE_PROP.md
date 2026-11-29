@@ -56,6 +56,8 @@ That Drawing Show with Scott Gross provides live caricature art entertainment â€
 
 Scott brings everything needed to create an authentic caricature booth experience: chair, lighting, paper, markers, bags, and optional themed or branded paper. Guests get a fast, personal, frameable keepsake made live at the event.
 
+Scott also offers coloring parties, where he brings tubs of art supplies and B/W coloring pages he creates to match your party, and supervises while the guests color.  He demonstrates techniques and adds his professional touch to each drawing.  Everyone leaves with a drawing they love, because they colored it themselves.  https://www.youtube.com/shorts/t__g7MLOgvo
+
 Scott is a longtime Warner Bros. / DC Comics artist who can draw classic portraits, fun cartoons, themed drawings, group shots, pets, commissions, and branded event souvenirs. Caricatures work especially well when the buyer needs entertainment that creates a line, gives guests a takeaway, and photographs well for social sharing.
 
 ---
@@ -63,7 +65,10 @@ Scott is a longtime Warner Bros. / DC Comics artist who can draw classic portrai
 ## WHY US
 
 - Longtime Warner Bros. / DC Comics artist.
-- 12-15 faces per hour for live caricature bookings.
+- 12-15 faces per hour for live caricature bookings. Each face only takes about 4 minutes.
+- B/W with a color splash.
+- Team cartoonist for the Ontario Tower Buzzers: https://www.youtube.com/shorts/LNjWv8o0glU
+- Coloring parties: https://www.youtube.com/shorts/t__g7MLOgvo
 - Guests leave with a personalized physical keepsake, not just a photo.
 - Custom paper can include the event name, date, logo, theme, or brand message.
 - Scott brings his own chair, lighting, art supplies, paper, markers, and bags.
@@ -104,6 +109,7 @@ Scott is a longtime Warner Bros. / DC Comics artist who can draw classic portrai
 - Sports franchise event teams
 - Retail/store opening teams
 - Event planners (general)
+- Mall, shopping-center and venue marketing / events teams
 
 ### Audience Segments
 
@@ -136,6 +142,7 @@ Scott is a longtime Warner Bros. / DC Comics artist who can draw classic portrai
 - Corporate events
 - Staff appreciation parties
 - Holiday parties (corporate)
+- Mall, shopping-center and venue holiday and seasonal events (Santa visits, tree lightings, holiday brunches, community celebrations)
 - Store openings
 - Trade show booths
 - Brand promotions
@@ -159,6 +166,7 @@ Scott is a longtime Warner Bros. / DC Comics artist who can draw classic portrai
 ### Who Is Not A Buyer
 
 - Does NOT work comic-cons
+- Does NOT work fan conventions or fan appreciation events (Star Wars Celebration, Disney fan events). A PRIVATE themed party (a Star Wars birthday, a Disney-themed shower) IS a buyer.
 - Does NOT work for comic-con vendors
 - Does NOT work art-fairs or art-walks
 - Events outside the Metro LA service area unless travel is explicitly discussed.
@@ -265,6 +273,13 @@ One term per bullet. Keep terms specific â€” every save is substring-matched aga
 - comic-con
 - comiccon
 - San Diego
+- Star Wars Celebration Los Angeles
+- ReedPop
+- fan convention
+- fan appreciation
+- fan expo
+- fanfest
+- fan fest
 
 ---
 
@@ -322,6 +337,8 @@ What Scott needs:
 
 Scott does not need a table or bottles of water.
 
+To book: the client emails the address and the start time.
+
 Scott does not carry supplemental insurance and will not purchase it.
 
 ### Coloring Activity Parties
@@ -329,6 +346,8 @@ Scott does not carry supplemental insurance and will not purchase it.
 All-ages art activity parties using black-and-white coloring pages. Scott brings markers, art stix, lap boards, paper, bags, and custom coloring pages that match the party theme.
 
 Guests color their own artwork. Scott visits each artist, shows appreciation, demonstrates techniques, adds flair, and helps everyone leave with a drawing they love.
+
+Video: https://www.youtube.com/shorts/t__g7MLOgvo
 
 Pricing note: 1-hour ($200) deposit required for coloring parties, discount for 2+ hours.
 
@@ -352,44 +371,50 @@ Figure drawing parties are available when appropriate for the audience and event
 
 ### Signature
 
+I'm team cartoonist for the Ontario Tower Buzzers!
+https://www.youtube.com/shorts/LNjWv8o0glU
+
 Scott Gross
 Drawing Show with Scott Gross
 http://scottgross.works/drawingshow
 IG/TikTok: @thatdrawingshow
 YouTube: https://www.youtube.com/@thatdrawingshow
 310 980 1421
-
 
 
 ### Style Rules
 
 - The email is about THEM, not me. The client does not care about me; they care about their event and their guests.
-- Keep "I" to a minimum. No "I'd love", "I want", "I'd be delighted". Say what the caricatures DO for them instead.
-- Show how caricatures make THEIR event better: guests laughing, a line of people watching, the party everyone talks about.
-- Make everyone feel appreciated: every guest gets their own drawing, every guest feels special.
-- Every guest takes home a keepsake to remember the party.
+- Keep "I" to a minimum. No "I'd love", "I want", "I'd be delighted". There are hundreds of ways to say it without "I": "Let me draw for you again." "Let's book another party."
+- Show how caricatures make THEIR event better.
+- Make everyone feel appreciated.
+- Every guest takes home something to remember the party.
+- Short, confident, adult. Three short paragraphs, like the sample. No filler, no cliches.
 - Never invent a service, prop, or setup that is not in this file.
 - No emojis. No dashes. No "Best regards" or other sign-off; the signature is added automatically.
 
 ### Sample Email
 
-Dear Esperanza,
+Dear Candace,
 
-It's been a year since I drew at your baby shower, and little Esperanza must be turning one soon.  Are you planning another party this year?  I'd be delighted to draw for your family and friends again, for her birthday party or a summer get-together?  Or email me pics and I can create a color commission and deliver it framed and ready to hang.
+When you booked caricatures for Snapchat's holiday party a couple years ago, the staff really enjoyed it. With the holidays coming up, is another party on the calendar this year?
 
-This year I became team cartoonist for the Ontario Tower Buzzers:
-https://www.youtube.com/shorts/LNjWv8o0glU
+Live caricatures make everyone feel like a boss, for a few minutes each, and everyone walks away with a keepsake from the night. I can draw 12-15 faces per hour, and graphic design the paper with the [OCCASION] info and the date.
 
-Let's add another caricature party to the calendar this Spring!
+I also host coloring parties, where I bring tubs of art supplies and B/W coloring pages I create to match your party, and supervise while the guests color. I demonstrate techniques and add my professional touch to each drawing. Everyone leaves with a drawing they love, because they colored it themselves. https://www.youtube.com/shorts/t__g7MLOgvo
 
-Scott Gross
-Drawing Show with Scott Gross
-http://scottgross.works/drawingshow
-IG/TikTok: @thatdrawingshow
-YouTube: https://www.youtube.com/@thatdrawingshow
-310 980 1421
+Let's book another party this year.
 
+### Thank-You Email
 
+Dear Cynthia,
+
+Thank you for the fun booking this weekend at Adam's first birthday.  It was truly a pleasure drawing for you and your family.
+If you get a chance, could you leave me a Google review?  It really helps getting more fun bookings like yours:
+
+https://g.page/r/CRQf9elrDQk8EBM/review
+
+Sincerely hope I can draw for you again,
 
 ---
 
@@ -402,6 +427,7 @@ YouTube: https://www.youtube.com/@thatdrawingshow
 - Cartoon guy
 - I saw you need entertainment when no source proves demand
 - Anything implying the client made a bad past booking choice
+- photo
 
 ---
 

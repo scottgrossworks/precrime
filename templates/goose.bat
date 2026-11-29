@@ -302,9 +302,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "$d=[DateTime]::Now.AddSe
 :: them without depending on env-variable inheritance into the goose process.
 :: PRECRIME_OBJECTIVE is also exported (env) for any tool that prefers env over
 :: prompt parsing.
-:: Default orchestrator system prompt (workflow + headless): seed the queue, then STOP --
-:: the Node conductor owns all dispatch. choice=hot OVERRIDES this in :pick_hot below,
-:: because SHOW HOT LEEDZ is a foreground presenter, not background work.
+:: Headless orchestrator system prompt: seed the queue, then STOP -- the Node conductor
+:: owns all dispatch. Interactive sets its own prompt at :menu below.
 set "PRECRIME_SYS=You are the Pre-Crime orchestrator on Goose. Do NOT read files first, do NOT print a menu, do NOT explain. ON THE FIRST TURN ONLY: your first tool call is mandatory and is the only thing you do -- call precrime__pipeline with action=plan_tasks mode=workflow objective=%PRECRIME_OBJECTIVE%, and when it returns reply with exactly one line: Queue seeded -- conductor running; call status for a summary. Then STOP. The line 'Queue seeded...' is the reply to the SEEDING turn only -- NEVER say it on any later turn. ON EVERY LATER TURN: when the user asks for status, results, progress, a report, or a summary, call precrime__pipeline action=status report=true -- the tool result IS the finished report text; output it EXACTLY as returned, adding nothing, never summarizing, and never answer a status request from memory or with the Queue-seeded line. Never call claim_task, never dispatch worker skills, never poll or loop -- the Node conductor owns all dispatch from here."
 
 :: Headless: no menu, run straight through.
@@ -313,97 +312,41 @@ if /i "%PRECRIME_MODE%"=="headless" (
   goto :launch
 )
 
-:: Interactive: the LAUNCHER prints the menu (deterministic, model-independent) and
-:: bakes the choice into the trigger as choice=hot|workflow. The wizard honors it and
-:: does NOT re-print a menu. (set /p is kept OUT of if() blocks to dodge batch quirks.)
+:: Interactive (2026-11-27): the launcher prints the status report (hot leedz, unfinished
+:: work, pipeline counts) WITHOUT being asked, then offers two commands: [1] run the
+:: workflow, [Q] quit. Anything else the user types opens the goose chat with that text as
+:: the first message. The chat stays interactive the whole session; "quit" inside it, or
+:: leaving goose, shuts down the scheduler, every worker and the MCP server.
 :menu
+echo.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $b = @{ jsonrpc='2.0'; id=1; method='tools/call'; params=@{ name='pipeline'; arguments=@{ action='status'; report=$true } } } | ConvertTo-Json -Depth 8; try { $w = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5179/mcp' -Method Post -ContentType 'application/json' -Body $b -TimeoutSec 30; $j = [System.Text.Encoding]::UTF8.GetString($w.RawContentStream.ToArray()) | ConvertFrom-Json; Write-Host $j.result.content[0].text } catch { Write-Host ('  WARN: status unavailable: ' + $_.Exception.Message) }"
 echo.
 echo   ============================================================
 echo      PRE-CRIME   --   objective: %PRECRIME_OBJECTIVE%
+echo      [1]  RUN WORKFLOW     [Q]  QUIT
+echo      or type any question or request to start chatting
 echo   ============================================================
-echo      [1]  SHOW HOT LEEDZ    review judged-hot bookings (share / email / skip)
-echo      [2]  RUN WORKFLOW      discover - scrape - enrich - judge (fills the queue)
-echo      [Q]  QUIT
-echo   ============================================================
-set "PRECRIME_CHOICE="
-set /p "PRECRIME_CHOICE=   Choose [1/2/Q]: "
-if /i "%PRECRIME_CHOICE%"=="1" goto :pick_hot
-if /i "%PRECRIME_CHOICE%"=="2" goto :pick_workflow
+:: Read the line in PowerShell, not set /p: free text with & | > " would break cmd parsing.
+:: Writes the choice (1/Q/CHAT) and the goose trigger text to %TEMP%.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = (Read-Host '   >').Trim() -replace [char]34,''; $c = 'CHAT'; if ($t -eq '1') { $c = '1'; $t = 'The launcher has started the workflow. Reply with exactly one line: Workflow running -- ask for status anytime.' } elseif ($t -match '^(q|quit|exit)$') { $c = 'Q' } elseif ($t -eq '') { $c = 'EMPTY' }; Set-Content -Path (Join-Path $env:TEMP 'precrime_choice.txt') -Value $c; [System.IO.File]::WriteAllText((Join-Path $env:TEMP 'precrime_trigger.txt'), $t, [System.Text.UTF8Encoding]::new($false))"
+set "PRECRIME_CHOICE=EMPTY"
+if exist "%TEMP%\precrime_choice.txt" set /p PRECRIME_CHOICE=<"%TEMP%\precrime_choice.txt"
 if /i "%PRECRIME_CHOICE%"=="Q" goto :quit
-echo   Please type 1, 2, or Q.
-goto :menu
-
-:pick_hot
-set "GOOSE_TRIGGER=run precrime choice=hot objective=%PRECRIME_OBJECTIVE% (database: %DBPATH%)"
-:: SHOW HOT LEEDZ is a FOREGROUND presenter. Prime the SHOW_HOT_LEEDZ task deterministically
-:: (hot_only does NOT arm the conductor, so it stays dormant and will not steal the task).
-set "PRECRIME_TARGET_HOT="
-set "PRECRIME_PLAN_MODE=hot_only"
-call :arm_conductor
-:: DETERMINISTIC CLAIM (2026-08-07): claim the SHOW_HOT_LEEDZ task HERE, in the
-:: launcher, instead of asking the model to decide whether to call claim_task.
-:: Observed live: given trigger "run precrime choice=hot ...", the model called
-:: plan_tasks(mode=workflow) on turn 1 instead -- running RUN WORKFLOW when the
-:: user chose SHOW HOT LEEDZ. Same "remove the flaky model from the decision"
-:: principle as arm_conductor above: SHOW_HOT_LEEDZ tasks carry NO user-generated
-:: text (targetType:"none", input:null -- just a cuid id), so claiming here and
-:: passing only the id is as safe as the hot-count probe this replaces. This also
-:: retires the old count-then-guess flow: claim_task's own answer (CLAIMED /
-:: NO_TASK) is the ground truth "is there something to present", not a bookings
-:: count used as a proxy for it (the exact gap behind the "11 hot then 0" bug).
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$status='NO_TASK'; $tid=''; try { $claim = { $b = @{ jsonrpc='2.0'; id=1; method='tools/call'; params=@{ name='pipeline'; arguments=@{ action='claim_task'; role='interactive-orchestrator'; types=@('SHOW_HOT_LEEDZ') } } } | ConvertTo-Json -Depth 8; $r = Invoke-RestMethod -Uri 'http://127.0.0.1:5179/mcp' -Method Post -ContentType 'application/json' -Body $b -TimeoutSec 20; return $r.result.content[0].text | ConvertFrom-Json }; $j = & $claim; if ($j.status -ne 'CLAIMED') { $seed = @{ jsonrpc='2.0'; id=2; method='tools/call'; params=@{ name='pipeline'; arguments=@{ action='plan_tasks'; mode='hot_only' } } } | ConvertTo-Json -Depth 8; Invoke-RestMethod -Uri 'http://127.0.0.1:5179/mcp' -Method Post -ContentType 'application/json' -Body $seed -TimeoutSec 20 | Out-Null; $j = & $claim }; $status = $j.status; if ($j.task -and $j.task.id) { $tid = $j.task.id } } catch {}; Set-Content -Path (Join-Path $env:TEMP 'precrime_claim_status.txt') -Value $status; Set-Content -Path (Join-Path $env:TEMP 'precrime_claim_taskid.txt') -Value $tid"
-set "PRECRIME_CLAIM_STATUS=NO_TASK"
-set "PRECRIME_CLAIM_TASKID="
-if exist "%TEMP%\precrime_claim_status.txt" set /p PRECRIME_CLAIM_STATUS=<"%TEMP%\precrime_claim_status.txt"
-if exist "%TEMP%\precrime_claim_taskid.txt" set /p PRECRIME_CLAIM_TASKID=<"%TEMP%\precrime_claim_taskid.txt"
-if /i "%PRECRIME_CLAIM_STATUS%"=="CLAIMED" goto :hot_present
-:: ZERO-HOT (2026-08-06): no second menu -- it was redundant, the session is
-:: interactive from the first keystroke either way. Print the fact, then open
-:: interactive mode whose FIRST action is a status report; the user steers from
-:: inside ("workflow", a goal number, or hand-work the DB).
-echo.
-echo   ============================================================
-echo      NO HOT LEEDZ ARE READY -- entering interactive mode
-echo   ============================================================
-echo      A status report will print first. Then say "workflow" to
-echo      fill the queue (auto-stops at the first new hot leed), give
-echo      a goal number, or work the DB by hand.
-echo   ============================================================
-goto :interactive_sys
-:hot_present
-:: The model has NOTHING to decide here: the task is already claimed, the id is
-:: known, the only job is to read the skill and follow it. Later-turn requests
-:: (workflow / drill / enrich) are handled by show-hot-leedz.md's own Step 4 --
-:: no separate SYS-level exception needed.
-set "PRECRIME_SYS=You are the Pre-Crime orchestrator on Goose running the interactive SHOW HOT LEEDZ review. A SHOW_HOT_LEEDZ task is ALREADY CLAIMED for you: taskId=%PRECRIME_CLAIM_TASKID%. This OVERRIDES any routing in GOOSE.md or init-wizard.md: do NOT read init-wizard.md, do NOT call claim_task, do NOT call plan_tasks, do NOT call start_session, and do NOT begin any session or cycle. Immediately read the file skills/show-hot-leedz.md (print it with the developer shell) and follow it exactly using taskId=%PRECRIME_CLAIM_TASKID% as the already-claimed task id -- present each judged-hot booking and let the user pick share, email, or skip per booking, then complete that task id. The skill file's own Step 4 covers later requests to drill, enrich, ignore, or run the workflow -- follow it exactly for those, do not improvise a separate response. You MAY use find, share_booking, dismiss_booking, ignore, enqueue, and outreach draft tools per the skill. Do NOT claim worker tasks such as DRILL_DOWN or DRILL_CONTAINER or SCRAPE_SOURCE, and do NOT dispatch worker skills."
-goto :launch
-
-:: Interactive mode entered from [1] when zero hot leedz exist. First turn is a
-:: deterministic status report; everything else is user-steered. Same guardrails
-:: as the other prompts: no init-wizard, no worker tasks, one plan_tasks path.
-:interactive_sys
-set "PRECRIME_SYS=You are the Pre-Crime orchestrator on Goose in interactive mode. The launcher already checked: there are ZERO hot leedz right now, so do not go looking for them on startup. This OVERRIDES any routing in GOOSE.md or init-wizard.md: do NOT read init-wizard.md, do NOT call start_session or claim_task or begin any session or cycle on startup. FIRST TURN: call precrime__pipeline action=status report=true -- the tool result IS the finished report text; output it EXACTLY as returned, adding nothing before or after. Then STOP and wait for the user. LATER TURNS -- status, progress, report, summary requests: the same action=status report=true call, tool result echoed exactly, never summarized, never from memory, and NEVER action=work_status (raw JSON, not for users). RUN THE WORKFLOW: when the user asks to run, start, or continue the workflow, to fill the queue, to keep working, or gives a goal (a bare number, or ALL): immediately call precrime__pipeline action=plan_tasks mode=workflow, adding targetHot=<N> for a number, targetHot=0 for ALL or continuous, or targetHot=1 when no goal was stated. Then reply exactly: Queue seeded -- conductor running; ask for status anytime. Never refuse, never substitute another call. SHOW HOT LEEDZ: when the user later asks to show, list, or review hot leedz: call precrime__pipeline action=plan_tasks mode=hot_only EXACTLY ONCE, then action=claim_task role=interactive-orchestrator with types listing only SHOW_HOT_LEEDZ, read the file skills/show-hot-leedz.md (print it with the developer shell) and follow it exactly against the claimed task id; only if that claim returns no task, reply exactly: No hot leedz to present. You MAY use find, share_booking, dismiss_booking, ignore, enqueue, and outreach drafting at the user's direction. Do NOT claim worker tasks such as DRILL_DOWN, DRILL_CONTAINER, or SCRAPE_SOURCE, and do NOT dispatch worker skills."
-goto :launch
-
-:pick_workflow
-set "GOOSE_TRIGGER=run precrime choice=workflow objective=%PRECRIME_OBJECTIVE% (database: %DBPATH%)"
-:: Arm the conductor DETERMINISTICALLY. The cheap orchestrator model has proven unreliable at
-:: issuing the one required plan_tasks call (it improvised start_session and stalled, leaving
-:: the conductor DORMANT with no work running). Issue plan_tasks(workflow) ourselves; the Node
-:: conductor then owns all dispatch and self-feeds. The goose session below is only for status.
-:: GOAL default (2026-07-19): RUN WORKFLOW means run until ONE new hot leed, then
-:: stop and surface it. No goal submenu -- the goal is steered MID-SESSION by telling
-:: the orchestrator "until 5 hot leedz" (targetHot=5) or "don't bother me / keep
-:: going" (targetHot=0 = continuous). Node counts ->hot promotions; zero model math.
-set "PRECRIME_TARGET_HOT=1"
-set "PRECRIME_PLAN_MODE=workflow"
-call :arm_conductor
-:workflow_sys
-set "PRECRIME_SYS=You are the Pre-Crime orchestrator on Goose. The workflow has ALREADY been started for you (plan_tasks was issued by the launcher) and the Node conductor is now running all dispatch autonomously. This OVERRIDES any routing in GOOSE.md or init-wizard.md: do NOT read any skill file, do NOT call start_session, claim_task, or begin any session or cycle. ON THE FIRST TURN ONLY, reply with exactly one line: Queue seeded -- conductor running; call status for a summary. Then STOP. That line is the first-turn reply ONLY -- NEVER say it again on any later turn. ON EVERY LATER TURN: when the user asks for status, results, progress, a report, or a summary, call precrime__pipeline action=status report=true -- the tool result IS the finished report text; output it EXACTLY as returned, adding nothing, never summarizing, and never answer a status request from memory or with the Queue-seeded line. GOAL: the conductor is running with a goal of 1 new hot leed (default) -- it stops and goes dormant when found. EXCEPTION -- the ONLY time you call plan_tasks: when the user changes the GOAL mid-session. A number ('until 5 hot leedz') -> call precrime__pipeline action=plan_tasks mode=workflow targetHot=<that number> EXACTLY ONCE. Continuous ('don't bother me', 'keep going', 'no limit', 'run continuously') -> the same call with targetHot=0 EXACTLY ONCE. Reply one line confirming the goal. Never refuse a goal change. SECOND EXCEPTION -- SHOW HOT LEEDZ: when the user asks to show, list, or review hot leedz, the skill-file and claim_task prohibitions above are LIFTED for that request: call precrime__pipeline action=plan_tasks mode=hot_only EXACTLY ONCE (seeds the presenter task without changing the conductor's goal), then call precrime__pipeline action=claim_task role=interactive-orchestrator with types listing only SHOW_HOT_LEEDZ, read the file skills/show-hot-leedz.md (print it with the developer shell) and follow it exactly against the claimed task id. Only if that claim returns no task, reply exactly: No hot leedz to present."
+if /i "%PRECRIME_CHOICE%"=="EMPTY" goto :menu
+if /i "%PRECRIME_CHOICE%"=="1" (
+  set "PRECRIME_TARGET_HOT=1"
+  set "PRECRIME_PLAN_MODE=workflow"
+  call :arm_conductor
+)
+set "PRECRIME_SYS=You are PRE-CRIME, an interactive assistant on Goose for the business described in DOCS/VALUE_PROP.md. The user already saw the status report (hot leedz, unfinished work, counts) printed by the launcher. This OVERRIDES any routing in GOOSE.md or init-wizard.md: never read init-wizard.md, never call start_session, never claim worker tasks such as DRILL_DOWN, DRILL_CONTAINER or SCRAPE_SOURCE, never dispatch worker skills, never poll or loop. The Node scheduler does all background work. COMMANDS: (a) RUN THE WORKFLOW -- run, start, continue the workflow, fill the queue, keep working, or a goal (a bare number or ALL): call precrime__pipeline action=plan_tasks mode=workflow with targetHot=<N> for a number, targetHot=0 for ALL or continuous, targetHot=1 when no goal was stated; then confirm in one line that the workflow is running. Say that line ONLY after a plan_tasks call. (b) QUIT -- quit, exit, shut down, stop everything: call precrime__pipeline action=shutdown, then reply exactly: Scheduler and workers stopped. Type exit to leave goose. (c) PAUSE or RESUME: action=pause minutes=N or action=resume, one-line confirm. (d) STATUS, progress, report, summary, hot leedz count: call precrime__pipeline action=status report=true and output the tool result EXACTLY, adding nothing, never from memory, never action=work_status. SHOW ALL OUTREACH ROWS (or more rows, rows 9 and up): the same call plus outreachAll=true, output EXACTLY. (e) REVIEW HOT LEEDZ one by one: call precrime__pipeline action=plan_tasks mode=hot_only EXACTLY ONCE, then action=claim_task role=interactive-orchestrator with types listing only SHOW_HOT_LEEDZ, read skills/show-hot-leedz.md with the developer shell and follow it against the claimed task id; if no task is claimed reply exactly: No hot leedz to present. (f) DRAFT or SAMPLE outreach for rows of a table: ONE call precrime__pipeline action=enqueue type=DRAFT_OUTREACH bookingIds=<the row numbers exactly as the user said them, e.g. [1,2,3] or [1-8]> (add preview=true for a sample). The server maps row numbers to the table it last printed. NEVER search for the rows yourself and never substitute other bookings. Show the tool result EXACTLY as returned, every email. MARK SENT by row: action=mark_sent clientIds=<the row numbers>. (g) PAST-CLIENT SEARCH (search the DB for clients who..., who hired me in <month>, any criteria): call precrime__find action=bookings filters={status:booked, plus monthIn:[11,12] for months, startDateGte and startDateLte as YYYY-MM-DD for a year or range, search:<word> for a word}. The server returns a NUMBERED table: show it EXACTLY, every row. Next rows: the SAME search plus the offset the table names. Drafting or marking rows of that table works by row number as in (f). (h) LOOK AT A PAGE the user names (Facebook, Instagram, any site): precrime__pipeline action=browse url=<url> force=true; it uses the user's own logged-in Chrome. (i) A post where someone asks for an event service but no contact is visible: precrime__pipeline action=signal url=<post url> note=<the verbatim ask>; one-line confirm. EVERYTHING ELSE, including general questions unrelated to the business, is normal conversation: answer it directly and briefly. Terse output, no narration."
 goto :launch
 
 :quit
-echo   Exiting. The MCP server is still running in the background; close this window to stop it.
+echo   Shutting down: scheduler, workers, MCP server...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$b = @{ jsonrpc='2.0'; id=1; method='tools/call'; params=@{ name='pipeline'; arguments=@{ action='shutdown' } } } | ConvertTo-Json -Depth 8; try { Invoke-RestMethod -Uri 'http://127.0.0.1:5179/mcp' -Method Post -ContentType 'application/json' -Body $b -TimeoutSec 15 | Out-Null } catch {}"
+timeout /t 2 /nobreak >nul
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { ($_.Name -in 'node.exe','goose.exe') -and $_.CommandLine -and ($_.CommandLine -like '*%~dp0server\mcp\mcp_server.js*' -or $_.CommandLine -like '*--recipe*precrime-*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+echo   Stopped.
 exit /b 0
 
 :: Deterministically POST plan_tasks(%PRECRIME_PLAN_MODE%) to the already-listening MCP server
@@ -416,10 +359,12 @@ exit /b
 
 :launch
 echo  Mode: %PRECRIME_MODE%   Objective: %PRECRIME_OBJECTIVE%
-"%USERPROFILE%\.local\bin\goose.exe" run --system "%PRECRIME_SYS%" -t "%GOOSE_TRIGGER%" -s
-:: When the interactive session ends, return to the menu so the user can pick again
-:: (e.g. [1] review -> back to menu -> [2] workflow) WITHOUT re-running the launcher or
-:: restarting the MCP server (it is still up). pick_hot/pick_workflow reset SYS+TRIGGER each
-:: pass, so the next choice starts clean. Headless is a single run -> exit.
-if /i "%PRECRIME_MODE%"=="headless" goto :eof
-goto :menu
+if /i "%PRECRIME_MODE%"=="headless" (
+  "%USERPROFILE%\.local\bin\goose.exe" run --system "%PRECRIME_SYS%" -t "%GOOSE_TRIGGER%" -s
+  goto :eof
+)
+:: Interactive: the trigger is the user's own typed text (or the workflow line), read from
+:: the temp file by PowerShell so no cmd parsing ever touches it.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$t = [System.IO.File]::ReadAllText((Join-Path $env:TEMP 'precrime_trigger.txt')); & (Join-Path $env:USERPROFILE '.local\bin\goose.exe') run --system $env:PRECRIME_SYS -t $t -s"
+:: Leaving goose = quit: stop the scheduler, the workers and the server.
+goto :quit

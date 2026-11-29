@@ -14,7 +14,7 @@
 // ============================================================================
 
 const { prisma } = require('./db');
-const { createErrorResponse, createSuccessResponse, safeJson } = require('./responses');
+const { createErrorResponse, createSuccessResponse, createUserVisibleResponse, safeJson } = require('./responses');
 
 function createFindHandlers(deps) {
     const {
@@ -23,6 +23,7 @@ function createFindHandlers(deps) {
         enforceSessionWatchdog,
         getFactletStaleDays,
         findLiveFactletsForClient,
+        lastRows,
     } = deps;
 
     async function handleFind(id, params) {
@@ -157,6 +158,21 @@ function createFindHandlers(deps) {
         if (filters.startDateGte) {
             where.startDate = Object.assign(where.startDate || {}, { gte: new Date(filters.startDateGte) });
         }
+        if (filters.startDateLte) {      // "clients from 2024" = Gte 2024-01-01 + Lte 2024-12-31
+            where.startDate = Object.assign(where.startDate || {}, { lte: new Date(filters.startDateLte + (String(filters.startDateLte).length === 10 ? 'T23:59:59Z' : '')) });
+        }
+
+        if (filters.search) {
+            where.OR = [
+                { title:       { contains: filters.search } },
+                { description: { contains: filters.search } },
+                { notes:       { contains: filters.search } },
+                { location:    { contains: filters.search } },
+                { client: { is: { name:    { contains: filters.search } } } },   // "search Snapchat" finds the client too
+                { client: { is: { company: { contains: filters.search } } } },
+                { client: { is: { email:   { contains: filters.search } } } }
+            ];
+        }
 
         // CALENDAR FILTERS (2026-08-07): "show me every Sept/Oct booking, any year"
         // and "what anniversaries are coming up" were UNANSWERABLE before this --
@@ -191,13 +207,16 @@ function createFindHandlers(deps) {
                 const mo = d.getUTCMonth() + 1, day = d.getUTCDate();
                 const dist = cyclicMonthDayDistance(mo, day, todayMo, todayDay);
                 const hit = (wantMonths.size && wantMonths.has(mo)) || (withinDays != null && dist <= withinDays);
-                if (hit) scored.push({ id: r.id, mo, day, dist });
+                if (hit) scored.push({ id: r.id, mo, day, dist, t: d.getTime() });
             }
             // Anniversary mode: soonest first. Plain month mode: calendar order
             // (month, then day) so a "Sept/Oct" list reads chronologically.
-            scored.sort((a, b) => withinDays != null ? (a.dist - b.dist) : (a.mo - b.mo || a.day - b.day));
+            scored.sort((a, b) => (withinDays != null ? (a.dist - b.dist) : (a.mo - b.mo || a.day - b.day)) || a.t - b.t || (a.id < b.id ? -1 : 1));
             const totalMatched = scored.length;
-            const orderedIds = scored.slice(0, limit).map(s => s.id);
+            // Compact numbered table, so the whole list fits: up to 200 rows, not the 50 cap.
+            const calLimit = Math.min(Math.max(1, parseInt(args.limit, 10) || 200), 200);
+            const offset = Math.max(0, parseInt(args.offset, 10) || 0);   // next page: offset 200
+            const orderedIds = scored.slice(offset, offset + calLimit).map(s => s.id);
             where.id = { in: orderedIds };
             const calRows = await prisma.booking.findMany({
                 where,
@@ -209,20 +228,24 @@ function createFindHandlers(deps) {
             // could otherwise hide it exactly the way it did here): append one
             // marker row rather than changing the response from array to object,
             // so every existing caller that iterates a bare array is unaffected.
-            if (totalMatched > ordered.length) {
-                ordered.push({ _truncated: true, totalMatched, returned: ordered.length,
-                    note: `${totalMatched} total match(es); showing the ${ordered.length} ${withinDays != null ? 'soonest' : 'first'}. Raise limit or narrow the filter to see the rest.` });
-            }
-            return createSuccessResponse(id, safeJson(ordered));
+            return createUserVisibleResponse(id, await numberedTable(ordered, totalMatched, offset));
         }
 
-        if (filters.search) {
-            where.OR = [
-                { title:       { contains: filters.search } },
-                { description: { contains: filters.search } },
-                { notes:       { contains: filters.search } },
-                { location:    { contains: filters.search } }
-            ];
+        // PAST-CLIENT SEARCHES BY ANY CRITERIA (2026-11-21) get the same server-numbered
+        // table as the month search: "clients from 2024", "corporate parties", "Pasadena".
+        // Before, only monthIn was numbered; every other search returned JSON and the model
+        // built its own table (renumbered, rows dropped). status 'booked' = the user's own
+        // gigs; table:true forces it for any list. Worker lookups (hot/brewing/search by id)
+        // keep the JSON they read.
+        if (!filters.id && (where.status === 'booked' || args.table === true)) {
+            const tblLimit = Math.min(Math.max(1, parseInt(args.limit, 10) || 200), 200);
+            const offset = Math.max(0, parseInt(args.offset, 10) || 0);
+            const totalMatched = await prisma.booking.count({ where });
+            const ordered = await prisma.booking.findMany({
+                where, orderBy: [{ startDate: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }], take: tblLimit, skip: offset,
+                include: { client: { select: { id: true, name: true, company: true, email: true, phone: true, segment: true } } }
+            });
+            return createUserVisibleResponse(id, await numberedTable(ordered, totalMatched, offset));
         }
 
         const bookings = await prisma.booking.findMany({
@@ -236,6 +259,41 @@ function createFindHandlers(deps) {
             }
         });
         return createSuccessResponse(id, safeJson(bookings));
+    }
+
+    // NUMBERED BY THE SERVER (2026-11-20). The user works these lists row by row
+    // ("draft 6-10", "mark 1-5 sent"). The model used to renumber them itself and
+    // silently dropped 11 of 41 rows, so "row 23" meant a different client each time.
+    // Rows are now fixed here, with the ids, and shown verbatim.
+    async function numberedTable(ordered, totalMatched, offset = 0) {
+            if (!ordered.length) return 'NO ROWS MATCH this search. Tell the user exactly that; do not invent rows.';
+            const sentRows = await prisma.client.findMany({
+                where: { id: { in: ordered.filter(r => r.clientId).map(r => r.clientId) } },
+                select: { id: true, sentAt: true, draftStatus: true }
+            });
+            const sent = new Map(sentRows.map(c => [c.id, c]));
+            const cut = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').replace(/\|/g, '/').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
+            const lines = ordered.filter(r => !r._truncated).map((r, i) => {
+                r.row = offset + i + 1;
+                const c = r.client || {}, s = sent.get(r.clientId) || {};
+                const mail = !c.email || !String(c.email).includes('@') ? 'no email'
+                    : (s.sentAt || s.draftStatus === 'sent') ? `contacted ${s.sentAt ? new Date(s.sentAt).toISOString().slice(0, 10) : ''}`.trim()
+                    : 'ready';
+                return `| ${r.row} | ${r.startDate ? new Date(r.startDate).toISOString().slice(0, 10) : ''} | ${cut(c.name, 28)} | ${cut(r.title, 44)} | ${mail} | ${r.id} | ${r.clientId || ''} |`;
+            });
+            // Remember row -> bookingId so "draft rows 6-10" resolves on the SERVER (mcp_server
+            // DRAFT_OUTREACH), never by the chat model re-reading the table.
+            if (lastRows) {
+                if (offset === 0) lastRows.ids = [];
+                for (const r of ordered.filter(x => !x._truncated)) lastRows.ids[r.row - 1] = r.id;
+            }
+            const last = offset + lines.length;
+            const tail = totalMatched > last ? `\n${totalMatched} rows match; these are rows ${offset + 1}-${last}. Say "next rows" for more.` : '';
+            // Printed to the user by the client itself (createUserVisibleResponse): table only.
+            const table = `| # | Date | Client | Event | Email | bookingId | clientId |\n|---|---|---|---|---|---|---|\n${lines.join('\n')}${tail}`;
+            // Table only: the old 58KB JSON dump is what made the model build its own,
+            // shorter, wrong table. Details of any row: find bookings filters.id.
+            return table;
     }
 
     async function findFactlets(id, args) {

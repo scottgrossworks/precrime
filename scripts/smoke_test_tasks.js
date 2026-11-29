@@ -967,7 +967,7 @@ async function call(action, args = {}) {
             path.join(PRECRIME_ROOT, 'templates', 'skills', 'share-skill.md'),
             path.join(PRECRIME_ROOT, 'templates', 'skills', 'headless_flow.md'),
             path.join(PRECRIME_ROOT, 'templates', 'GOOSE.md'),
-            path.join(PRECRIME_ROOT, 'DOCS',      'FOUNDATION.md')
+            path.join(PRECRIME_ROOT, 'templates', 'docs', 'FOUNDATION.md')
         ];
         for (const docPath of docScans) {
             const r = scanForPositiveCreateLeed(docPath);

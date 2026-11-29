@@ -36,7 +36,11 @@ class Last30DaysWorker extends ProceduralWorker {
         // --- run the CLI; it writes data/<slug>-raw.json itself (clean UTF-8) ---
         const startedAt = Date.now();
         try {
-            await this.runCli('python', [SCRIPT, topic, '--deep', '--emit=json', '--save-dir', 'data']);
+            // llm.models.last30days in precrime_config.json pins the CLI's planner+rerank model
+            // (its own default is google/gemini-3.1-flash-lite-preview, 5x deepseek-flash's price).
+            const m = ((require('../runtime').RUNTIME_CONFIG || {}).llmModels || {}).last30days;
+            const env = m ? { ...process.env, LAST30DAYS_PLANNER_MODEL: m, LAST30DAYS_RERANK_MODEL: m } : process.env;
+            await this.runCli('python', [SCRIPT, topic, '--deep', '--emit=json', '--save-dir', 'data'], { env });
         } catch (e) {
             return { status: 'failed', error: e.message, summary: `last-30-days "${topic}": CLI failed` };
         }

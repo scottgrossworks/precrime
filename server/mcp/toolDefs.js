@@ -15,7 +15,7 @@ const TOOL_DEFS = [
                         '',
                         'action="browse": Fetch a page THROUGH THE USER\'S OWN LOGGED-IN CHROME (mcp-chrome bridge, transient session). Pass url (http/https). Returns { url, text } — the rendered page text, lean-capped. This is THE way to reach Facebook, Instagram, or any signed-in site when the user asks you to look at one; use tavily for public web. Serialized with background chrome scrape workers; on "bridge busy" simply retry in a moment.',
                         '',
-                        'action="pause": USER BRAKE. Pass minutes (default 10). Trips the conductor\'s soft-rest: in-flight workers finish, NO new dispatch until expiry or action="resume". When the user says "pause", "stop for a while", "hold off" — call this, never claim you cannot pause the system. action="resume" (or the pause expiring) resumes with a fresh work window.',
+                        'action="pause": USER BRAKE. Pass minutes (default 10). Trips the conductor\'s soft-rest: in-flight workers finish, NO new dispatch until expiry or action="resume". When the user says "pause", "stop for a while", "hold off" — call this, never claim you cannot pause the system. action="resume" (or the pause expiring) resumes with a fresh work window. action="shutdown": QUIT. Only when the user says quit / exit / shut down: stops the scheduler, kills every in-flight worker, and stops this server. Afterwards tell the user to type exit.',
                         '',
                         'action="signal": BIRD-DOG a demand post you cannot attribute yet. When you see someone ASKING for an event vendor/planner/entertainment (an "ask" post) but cannot capture their name or contact, call signal with url (the post/page) and note (the VERBATIM demand text + any date/venue mentioned; channel optional, auto-detected for fb/ig). The server queues a DRILL_DOWN task; a worker chases the poster to a real person + booking. NEVER save a sparse/unnamed client instead, and NEVER drop the demand on the floor — signal it.',
                         '',
@@ -64,7 +64,7 @@ const TOOL_DEFS = [
                         properties: {
                             action: {
                                 type: 'string',
-                                enum: ['status', 'configure', 'get_config', 'get_task', 'next', 'save', 'delete', 'rescore', 'resolve_dates', 'share_booking', 'dismiss_booking', 'ignore', 'report_session', 'audit_session', 'next_source', 'mark_source', 'add_sources', 'import_sources', 'work_status', 'judge_affected', 'plan_tasks', 'enqueue', 'claim_task', 'complete_task', 'tasks', 'recycler', 'bounce_sweep', 'browse', 'web_search', 'signal', 'pause', 'resume', 'mark_sent', 'mark_bounced'],
+                                enum: ['status', 'configure', 'get_config', 'get_task', 'next', 'save', 'delete', 'rescore', 'resolve_dates', 'share_booking', 'dismiss_booking', 'ignore', 'report_session', 'audit_session', 'next_source', 'mark_source', 'add_sources', 'import_sources', 'work_status', 'judge_affected', 'plan_tasks', 'enqueue', 'claim_task', 'complete_task', 'tasks', 'recycler', 'bounce_sweep', 'browse', 'web_search', 'signal', 'pause', 'resume', 'shutdown', 'mark_sent', 'mark_bounced'],
                                 description: 'Which pipeline operation to run.'
                             },
                             term: {
@@ -74,6 +74,10 @@ const TOOL_DEFS = [
                             report: {
                                 type: 'boolean',
                                 description: 'For action=status: true returns ONLY the pre-formatted human report text (no JSON). Always pass true when answering a user status request; echo the result verbatim.'
+                            },
+                            outreachAll: {
+                                type: 'boolean',
+                                description: 'For action=status with report=true: list EVERY OUTREACH-READY row, not just the first 8 ("show all outreach rows").'
                             },
                             key: {
                                 type: 'string',
@@ -419,12 +423,12 @@ const TOOL_DEFS = [
                             clientIds: {
                                 type: 'array',
                                 items: { type: 'string' },
-                                description: 'For action=judge_affected. Client ids to (re-)judge. Pass the array DIRECTLY (e.g. ["school-013"]), NOT a JSON string and NOT wrapped in another object.'
+                                description: 'For action=mark_sent: ALL the rows in ONE call ("mark 31-34 sent"): the clientIds, OR the row numbers exactly as the user said them (["31-34"]); the server maps row numbers to the table it last printed. For action=judge_affected. Client ids to (re-)judge. Pass the array DIRECTLY (e.g. ["school-013"]), NOT a JSON string and NOT wrapped in another object.'
                             },
                             bookingIds: {
                                 type: 'array',
                                 items: { type: 'string' },
-                                description: 'For action=judge_affected: Booking ids to (re-)judge. For action=dismiss_booking: Booking ids to permanently skip in ONE batch call (preferred for "dismiss all" — never loop one-id status writes). Pass the array DIRECTLY, NOT a JSON string.'
+                                description: 'For action=enqueue type=DRAFT_OUTREACH: ALL the rows in ONE call ("draft rows 36-40"), max 10 per call: the bookingIds, OR the row numbers exactly as the user said them (["36-40"]); the server maps row numbers to the table it last printed. Never search for rows yourself. For action=judge_affected: Booking ids to (re-)judge. For action=dismiss_booking: Booking ids to permanently skip in ONE batch call (preferred for "dismiss all" — never loop one-id status writes). Pass the array DIRECTLY, NOT a JSON string.'
                             },
                             reason: {
                                 type: 'string',
@@ -468,7 +472,7 @@ const TOOL_DEFS = [
                         '',
                         'action="clients": Search clients by name, email, company, segment, draftStatus, warmth range. Default summary=true returns slim records (no dossier/draft/targetUrls). Pass summary=false only when you need full records. Default limit 10. Sorted by dossierScore descending.',
                         '',
-                        'action="bookings": Search bookings by status, trade, keyword (checks title, description, notes, location). Returns bookings with slim client stub. Default limit 20. Sorted by createdAt descending. CALENDAR (any year, ignores the year entirely): filters.monthIn:[9,10] returns every booking whose start month is September or October in ANY year, calendar-ordered; filters.anniversaryWithinDays:60 returns bookings whose month/day falls within 60 days of TODAY (cyclic, wraps Dec->Jan), soonest first -- use this for "who should I proactively re-contact" / upcoming-anniversary requests. These do the month math in code; never estimate or filter by year yourself when the user asked for "any year" or "anniversaries" -- there is no other way to answer that correctly. If the result array\'s last element has _truncated:true, more matches exist than were returned (totalMatched in that element) -- say so, do not claim the list is complete.',
+                        'action="bookings": Search bookings by status, trade, keyword (checks title, description, notes, location, client name/company/email). PAST CLIENTS ("who hired me", any criteria: year, keyword, month) = status:"booked": returns a SERVER-NUMBERED table, show it verbatim. Otherwise returns bookings with slim client stub. Default limit 20. Sorted by createdAt descending. CALENDAR (any year, ignores the year entirely): filters.monthIn:[9,10] returns every booking whose start month is September or October in ANY year, calendar-ordered; filters.anniversaryWithinDays:60 returns bookings whose month/day falls within 60 days of TODAY (cyclic, wraps Dec->Jan), soonest first -- use this for "who should I proactively re-contact" / upcoming-anniversary requests. These do the month math in code; never estimate or filter by year yourself when the user asked for "any year" or "anniversaries" -- there is no other way to answer that correctly. If the result array\'s last element has _truncated:true, more matches exist than were returned (totalMatched in that element) -- say so, do not claim the list is complete.',
                         '',
                         'action="factlets": Get factlets. Pass filters.sinceTimestamp (ISO string) for queue checking, or filters.clientId for a specific client. Returns factlets sorted by createdAt ascending.',
                         '',
@@ -523,6 +527,10 @@ const TOOL_DEFS = [
                                         type: 'string',
                                         description: 'bookings only: ISO date string, only bookings starting on or after this date.'
                                     },
+                                    startDateLte: {
+                                        type: 'string',
+                                        description: 'bookings only: ISO date, on or before this date. "clients from 2024" = startDateGte "2024-01-01" + startDateLte "2024-12-31".'
+                                    },
                                     monthIn: {
                                         type: 'array', items: { type: 'number' },
                                         description: 'bookings only: calendar months 1-12, any year (e.g. [9,10] for Sept/Oct across all years).'
@@ -540,6 +548,14 @@ const TOOL_DEFS = [
                             limit: {
                                 type: 'number',
                                 description: 'Max results. Default 10 for clients/drafts, 20 for bookings.'
+                            },
+                            offset: {
+                                type: 'number',
+                                description: 'bookings numbered table only: next page. The table tail says "call the SAME search again with offset:200".'
+                            },
+                            table: {
+                                type: 'boolean',
+                                description: 'bookings only: return the server-numbered row table for ANY list (status:"booked" and monthIn searches always do).'
                             }
                         },
                         required: ['action']

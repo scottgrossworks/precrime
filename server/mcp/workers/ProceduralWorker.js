@@ -42,7 +42,7 @@ class ProceduralWorker extends Worker {
             let child;
             try {
                 child = spawn(bin, args, {
-                    cwd: REPO_ROOT, env: process.env,
+                    cwd: REPO_ROOT, env: (opts && opts.env) || process.env,
                     stdio: ['ignore', 'ignore', 'pipe']
                 });
             } catch (e) {

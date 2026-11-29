@@ -39,7 +39,7 @@ Fold only facts about THIS client into the dossier; invent nothing. Format:
   arrived from a container drill-down (convention/expo/festival/fair/tournament) already carrying a thin
   inherited booking. Scan the summary for
   evidence of a fit between THIS exhibitor and the seller's service (read VALUE_PROP's RELEVANCE SIGNALS):
-  have they used a service like ours before — e.g. a photo booth / caricaturist / entertainer at a prior
+  have they used a service like ours before — e.g. a vendor of the VALUE_PROP trade or an adjacent service at a prior
   booth or event? Do they draw the kind of crowd our service serves? If so, record it as a prominent
   `[PERMANENT] synergy: <specific evidence>` line — this is the strongest warm signal the Judge reads,
   so make it concrete and verifiable from the summary. Invent NOTHING; no evidence → add no synergy line.

@@ -11,5 +11,5 @@
     "{containerLine}",
     "No new facts -> {\"lines\":[],\"email\":null,\"phone\":null}. JSON only, no prose."
   ],
-  "containerVendorRule": "This client is a container-event vendor: if the SOURCE shows fit evidence for the vendor above (prior photo booth / caricature / live-entertainment use, crowd type that buys it), add a line \"[PERMANENT] synergy: <specific evidence>\". No evidence, no synergy line."
+  "containerVendorRule": "This client is a container-event vendor: if the SOURCE shows fit evidence for the vendor above (prior use of the VALUE_PROP trade or an adjacent service, a crowd type that buys it), add a line \"[PERMANENT] synergy: <specific evidence>\". No evidence, no synergy line."
 }

@@ -29,7 +29,9 @@ const { maybeGenerateReasons, REASON_SOURCE_PREFIX } = require('./ReasonGenerato
 // so "drills stay live during mining" in practice meant "keep working the
 // trade-show backlog." Mining is STRICTLY first; drills resume the moment the
 // mining lane drains -- a real hot lead waits minutes, not days.
-const OUTBOUND_LANES = ['DRILL_DOWN', 'SCRAPE_SOURCE', 'DISCOVER_SOURCES', 'DRILL_CONTAINER', 'LAST_30_DAYS'];
+// DRILL_DOWN REMOVED 2026-11-27: a bud being drilled toward a hot leed outranks mining.
+// Mining never suppresses a drill; drills suppress the horizontal lanes (plan_tasks).
+const OUTBOUND_LANES = ['SCRAPE_SOURCE', 'DISCOVER_SOURCES', 'DRILL_CONTAINER', 'LAST_30_DAYS', 'FIND_CLIENT_SOURCES'];
 
 // RE-HUNT CADENCE (2026-08-10). A hunt harvests at most 8 clients (skills/
 // mine-reason.md Step 3) out of a ~2,900-client book, and the worker drops

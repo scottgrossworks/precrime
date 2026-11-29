@@ -11,6 +11,13 @@
 // FORBIDDEN PHRASES.
 // ============================================================================
 
+function _block(lines) {
+    const l = (lines || []).map(x => x.replace(/\s+$/, ''));
+    while (l.length && !l[0].trim()) l.shift();
+    while (l.length && !l[l.length - 1].trim()) l.pop();
+    return l.join('\n');
+}
+
 function _sections(md) {
     const lines = String(md).replace(/\r\n/g, '\n').split('\n');
     const sec = {};
@@ -120,7 +127,8 @@ function parse(md) {
         // whose identity text contains one of these terms (case-insensitive substring).
         bannedTerms: _bullets(((sec['RELEVANCE SIGNALS'] || { sub: {} }).sub || {})['Banned Terms']),
         forbiddenPhrases: _bullets((sec['FORBIDDEN PHRASES'] || {}).intro),
-        signature:        _joinNonEmpty(outreach['Signature']),
+        // Signature keeps the seller's own blank lines (only leading/trailing ones are cut).
+        signature:        _block(outreach['Signature']),
         sampleEmail:      _joinNonEmpty(outreach['Sample Email']),
         // '### Style Rules' (2026-11-20): the user's own drafting rubric, injected verbatim into DRAFT_PROMPT.
         styleRules:       _joinNonEmpty(outreach['Style Rules'])

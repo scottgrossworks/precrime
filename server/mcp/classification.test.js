@@ -57,7 +57,8 @@ test('missing name -> brewing (client_name)', () => {
 });
 
 test('no zip -> brewing (location_with_zip)', () => {
-    const b = { ...hotBooking(), zip: '' };
+    // bookingZip also reads "ST 12345" from location, so the location must lack one too.
+    const b = { ...hotBooking(), zip: '', location: '1060 W Addison St, Chicago' };
     const r = classify(hotClient(), b, opts);
     assert.equal(r.state, 'brewing');
     assert.ok(r.missing.includes('location_with_zip'));

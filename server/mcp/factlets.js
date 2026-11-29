@@ -301,7 +301,12 @@ const LLM_TIMEOUT_MS = 30000;
 //            it gets the most thinking. Cheapest possible place to buy quality.
 //   apply -- factlet/enrichment JSON. Structured extraction; needs enough room to
 //            reason then emit valid JSON, which is exactly what it kept failing at.
-const REASONING_EFFORT = { draft: 'high', apply: 'medium' };
+// 2026-11-22: every role except draft now asks for reasoning OFF. deepseek-v4.1-flash at
+// 'medium' spent all 2048 tokens thinking on a real apply prompt and returned EMPTY
+// (finish=length, 2048 reasoning tokens) -> every APPLY_FACTLET "unparseable". With
+// reasoning off: valid JSON in 3s, $0.0004. A model that cannot disable reasoning answers
+// HTTP 400 ("Reasoning is mandatory") -- _llmComplete retries that once at 'low'.
+const REASONING_EFFORT = { draft: 'high' };
 
 // role (2026-08-06): optional key into cfg.llmModels ({judge, gate, apply, draft,
 // reason} from precrime_config.json llm.models) so the ~150 one-word judge/gate
@@ -363,7 +368,7 @@ async function _llmComplete(prompt, cfg, maxTokens = 64, role = null) {
         // a reasoning model instructed not to think, and `apply` (structured JSON) kept
         // coming back "unparseable": both were being starved, not misconfigured.
         // Short verdict roles stay cheap and fast; thinking roles get to think.
-        const effort = REASONING_EFFORT[role] || 'low';
+        const effort = REASONING_EFFORT[role] || 'off';
         // Reasoning tokens count toward max_tokens on OpenRouter, so raising effort
         // WITHOUT raising headroom just relocates the original bug -- the model thinks
         // until the budget is gone and the visible answer truncates mid-sentence. Each
@@ -372,15 +377,24 @@ async function _llmComplete(prompt, cfg, maxTokens = 64, role = null) {
         const body = {
             model,
             max_tokens: Math.max(maxTokens || 0, floor),
-            messages: [{ role: 'user', content: prompt }]
+            messages: [{ role: 'user', content: prompt }],
+            // DETERMINISTIC verdicts (2026-11-28): no temperature meant the provider default
+            // (~1.0), so the same booking flipped hot/brewing between identical judge passes.
+            // Draft keeps the default (wording variety is wanted there).
+            ...(role === 'draft' ? {} : { temperature: 0 })
         };
-        if (provider === 'openrouter') body.reasoning = { effort };
-        const res = await fetch(url, {
+        if (provider === 'openrouter') body.reasoning = effort === 'off' ? { enabled: false } : { effort };
+        const post = () => fetch(url, {
             method: 'POST',
             headers,
             body: JSON.stringify(body),
             signal: AbortSignal.timeout(LLM_TIMEOUT_MS)
         });
+        let res = await post();
+        if (res.status === 400 && effort === 'off' && provider === 'openrouter') {   // reasoning mandatory for this model
+            body.reasoning = { effort: 'low' };
+            res = await post();
+        }
         if (!res.ok) { console.error(`[judge-llm] http ${res.status}`); return null; }
         const j = await res.json();
         return (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content || '').trim();
@@ -438,6 +452,21 @@ async function judgeLeed(vp, dossier, booking, mode, cfg) {
     const word = out.trim().toLowerCase();
     if (word.startsWith('hot')) return { state: 'hot', reason: out.trim().slice(0, 200) };
     return { state: 'brewing', reason: out.trim().slice(0, 200) || 'judge_not_hot' };
+}
+
+// MAJORITY OF 3 (2026-11-28, Scott): identical judge passes disagreed on 4-6 of 22 borderline
+// bookings even at temperature 0 (provider routing), so one call made hot a coin flip. Two
+// calls in parallel; when they agree that is the verdict, otherwise a third breaks the tie.
+// Unavailable votes never promote: an infra failure still ends brewing.
+async function judgeLeedMajority(vp, dossier, booking, mode, cfg) {
+    const [a, b] = await Promise.all([
+        judgeLeed(vp, dossier, booking, mode, cfg),
+        judgeLeed(vp, dossier, booking, mode, cfg)
+    ]);
+    if (a.state === b.state) return a;
+    const c = await judgeLeed(vp, dossier, booking, mode, cfg);
+    const hot = [a, b, c].filter(v => v.state === 'hot');
+    return hot.length >= 2 ? hot[0] : ([a, b, c].find(v => v.state !== 'hot') || c);
 }
 
 // CHEAP per-exhibitor fit gate for container expansion (call (a) of the two-tier drill).
@@ -517,6 +546,7 @@ async function computeBookingTargetScore(bookingId) {
         genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
         bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],   // banned categories are cold forever (retro-enforced in classify)
         serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],   // out-of-area zips are cold forever (same choke point)
+        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // events before the BOOKING WINDOW are cold forever
         orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || []
     });
 
@@ -526,7 +556,7 @@ async function computeBookingTargetScore(bookingId) {
     // Only a procedurally hot-eligible leed reaches the LLM. judgeLeed is the sole
     // promote-gate to hot, judging product-market fit (mode-aware).
     if (proc.state === 'hot_eligible') {
-        const verdict = await judgeLeed(VALUE_PROP, (client && client.dossier) || '', booking, mode, cfg);
+        const verdict = await judgeLeedMajority(VALUE_PROP, (client && client.dossier) || '', booking, mode, cfg);
         status = verdict.state;          // 'hot' or 'brewing'
         reason = verdict.reason || reason;
     }
@@ -576,6 +606,7 @@ function classifyBookingProcedural(booking, client) {
         genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
         bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],   // banned categories are cold forever (retro-enforced in classify)
         serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],   // out-of-area zips are cold forever (same choke point)
+        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // events before the BOOKING WINDOW are cold forever
         orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || []
     });
 }
@@ -590,6 +621,8 @@ module.exports = {
     judgeContainerFit,
     gateContainerVendor,
     classifyBookingProcedural,
+    judgeLeed,
+    judgeLeedMajority,
     bookingActionToMode,
     factletMentionsValueProp,
     factletEventPassed,

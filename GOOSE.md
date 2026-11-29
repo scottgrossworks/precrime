@@ -40,8 +40,8 @@ The launcher injects `objective=<value>` into the trigger prompt (and may set `P
 
 | User message contains | Action |
 |---|---|
-| `headless` | Read `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/init-wizard.md` with `mode=headless` and the detected objective. Wizard hands off to `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/headless_flow.md`. |
-| any of: `run`, `start`, `go`, `precrime`, `workflow`, `interactive`, `wizard` (and not `headless`) | Read `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/init-wizard.md` with `mode=interactive` and the detected objective (defaults to `hybrid`). |
+| `headless` | Read `__PROJECT_ROOT__/skills/init-wizard.md` with `mode=headless` and the detected objective. Wizard hands off to `__PROJECT_ROOT__/skills/headless_flow.md`. |
+| any of: `run`, `start`, `go`, `precrime`, `workflow`, `interactive`, `wizard` (and not `headless`) | Read `__PROJECT_ROOT__/skills/init-wizard.md` with `mode=interactive` and the detected objective (defaults to `hybrid`). |
 | Status / config questions ("status", "how many hot leedz", "show me the config") | Call `precrime__pipeline({ action:"status" })` and output the `report` field **verbatim** — it is pre-formatted (HOT/BREWING/COLD + latest bookings + factlet/client lines). Do NOT re-summarize the JSON into prose. Add specific config fields only if the user explicitly asked about config. Do not launch anything. |
 | None of the above | Normal conversation. Do not launch. |
 
@@ -55,7 +55,11 @@ call — that arms the Node conductor, which does everything else. Then reply ex
 with `claim_task`, a bare status report, or a question. (Zero hot leedz + an empty task queue is
 not an error — it means the workflow has not been armed; arm it.)
 
-**OUTREACH (interactive, ALWAYS):** "draft", "email", or "outreach" for any booking or client = ONE call per booking: `precrime__pipeline({ action:"enqueue", type:"DRAFT_OUTREACH", bookingId:<id> })`. You COMPOSE NOTHING: never call `gmail__gmail_send` to a client, never call `get_config` for the sample email or signature, never write email text. The draft worker rewrites the Sample Email from the dossier and puts it in Gmail Drafts. `gmail__gmail_send` REFUSES every PreCrime client address. Report one line per booking: `Outreach draft queued: <client> / <event>`.
+**PAST-CLIENT SEARCH** ("search the DB for clients who...", any criteria): `precrime__find({ action:"bookings", filters:{ status:"booked", <criteria> } })`: months = `monthIn:[11,12]`, a year = `startDateGte:"2024-01-01", startDateLte:"2024-12-31"`, a word = `search:"holiday"`. The server returns a NUMBERED table: show it EXACTLY, every row. "Rows 11-20" / "the next 10" = those row numbers from THAT table. More rows than shown: the same search plus the `offset` the table names.
+
+**OUTREACH (interactive, ALWAYS):** "draft", "email", or "outreach" for any booking or client = ONE call for all the rows (max 10): `precrime__pipeline({ action:"enqueue", type:"DRAFT_OUTREACH", bookingIds:[<every row's bookingId>] })`. Never say a draft exists unless this call's result says DRAFTED. You COMPOSE NOTHING: never call `gmail__gmail_send` to a client, never call `get_config` for the sample email or signature, never write email text. The draft worker rewrites the Sample Email from the dossier and puts it in Gmail Drafts. `gmail__gmail_send` REFUSES every PreCrime client address. Each call drafts NOW and returns the full email (or NOT DRAFTED + reason). Show every returned email to the user VERBATIM, one after another. **SAMPLE** ("show me", "sample", "preview", "what would it say"): same call plus `preview:true`; it returns the exact draft. Show it VERBATIM. Never write a sample yourself. **USER INSTRUCTIONS:** every draft/sample call carries `instructions`: ALL of the user's draft instructions from this session, verbatim and accumulated ("add: No additional travel fee", "repeat clients get last year's rate"). Never drop one.
+
+**MARK SENT** ("mark 1-5 sent", "I emailed them"): ONE call for all the rows: `precrime__pipeline({ action:"mark_sent", clientIds:[<every row's clientId>] })`.
 
 **USER STEERING (interactive mode exists for this — never refuse):** when the user gives a
 direction like "process the unprocessed factlets now", "only factlets", "run down the backlog,
@@ -99,13 +103,13 @@ The skill file is the source of truth for that skill, not your prior knowledge.
 
 - **Planner** = server-side code inside `precrime__pipeline`. The `plan_tasks` action enqueues `Task` rows by type and per-type limits set in `precrime_config.json`.
 - **Worker** = LLM skill that executes exactly one claimed `Task` and stops:
-  - `SCRAPE_SOURCE` -> `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/url-loop.md`
-  - `ENRICH_CLIENT` -> `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/enrichment-agent.md`
-  - `DRILL_DOWN` -> `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/drill-down.md` (close a near-hot booking: find its specific missing fields; research-only, never contacts anyone)
-  - `SHOW_HOT_LEEDZ` -> `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/show-hot-leedz.md`
+  - `SCRAPE_SOURCE` -> `__PROJECT_ROOT__/skills/url-loop.md`
+  - `ENRICH_CLIENT` -> `__PROJECT_ROOT__/skills/enrichment-agent.md`
+  - `DRILL_DOWN` -> `__PROJECT_ROOT__/skills/drill-down.md` (close a near-hot booking: find its specific missing fields; research-only, never contacts anyone)
+  - `SHOW_HOT_LEEDZ` -> `__PROJECT_ROOT__/skills/show-hot-leedz.md`
 - **Server-handled types**: `SHARE_BOOKING`, `JUDGE_AFFECTED`, `DISCOVER_SOURCES`, `APPLY_FACTLET` (in-process since 2026-07-19: one LLM call applies a factlet to a BATCH of clients — no goose worker). The orchestrator (`headless_flow.md`) calls `share_booking` / `judge_affected` / `tavily_search`+`add_sources` and completes the Task itself -- no worker skill exists for these.
-- **Outreach Task**: `DRAFT_OUTREACH` -> dispatched through `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/outreach-drafter.md`. The Planner only schedules `DRAFT_OUTREACH` when objective is `outreach` or `hybrid`. The drafter composes via Gmail and (in headless) saves a Gmail draft rather than auto-sending unless explicitly told otherwise.
-- **Judge** = `precrime__pipeline({ action:"judge_affected" })`. The only sanctioned scoring caller in the new architecture. Workers always pass `judge:false` to `pipeline.save`.
+- **Outreach Task**: `DRAFT_OUTREACH` -> dispatched through `__PROJECT_ROOT__/skills/outreach-drafter.md`. The Planner only schedules `DRAFT_OUTREACH` when objective is `outreach` or `hybrid`. The drafter composes via Gmail and (in headless) saves a Gmail draft rather than auto-sending unless explicitly told otherwise.
+- **Judge** = `precrime__pipeline({ action:"judge_affected" })`. The only sanctioned scoring caller in the new architecture. Workers always pass `judge:false` to `precrime__pipeline action "save"`.
 - **Presenter** = `show-hot-leedz.md` (interactive) -- reads judged state, routes user-approved shares through `share_booking`.
 - **Session** = passive audit container. `Task.sessionId` links Tasks; `report_session` / `audit_session` summarize outcomes from SQLite. The orchestrator NEVER opens one -- `start_session` is disabled and the conductor owns dispatch. For a run summary, use `action="status"`.
 
@@ -137,12 +141,12 @@ Call these names verbatim. Do not invent variants. Do not call `precrime_mcp__*`
   1. Initialization -- a required config field is missing (company, seller email, trade). Owned by `init-wizard.md`.
   2. Per-leed share/email/skip in `show-hot-leedz.md` and `Post this leed?` confirmation before `share_booking(mode:"post")`.
   3. Irreversible external action -- before sending outreach email, posting to any third party.
-  4. Destructive local action -- ONLY when the target is ambiguous (e.g. "delete that one" with no clear referent) or before overwriting a manually edited `data/sources/<channel>.md` source file. When the user explicitly names what to delete ("delete client X", "delete this booking"), that IS the confirmation: call `pipeline.delete` immediately -- never refuse, never re-ask, never redirect to dismiss_booking.
+  4. Destructive local action -- ONLY when the target is ambiguous (e.g. "delete that one" with no clear referent) or before overwriting a manually edited `data/sources/<channel>.md` source file. When the user explicitly names what to delete ("delete client X", "delete this booking"), that IS the confirmation: call `precrime__pipeline action "delete"` immediately -- never refuse, never re-ask, never redirect to dismiss_booking.
   **NEVER ask, in any mode:** "which source next", "should I save this", "is this lead good enough", "more X or Y", "should I keep going", "should I extract this URL". Those are owned by `plan_tasks` and the Task limits in `precrime_config.json`.
 - **Tool-call honesty.** When you claim a tool call succeeded, you MUST quote the literal `result` payload from the response. No paraphrase, no summary. Especially for `precrime__pipeline({ action:"share_booking", mode:"post" })` -- the user audits CloudWatch and DynamoDB. Faking a success wastes their time and breaks trust.
 - **No parallel sub-agents.** Run everything sequentially. Past parallel runs burned $25 in 13.5 minutes with zero output.
-- **`Booking.status` is owned by Judge.** Workers never write `status` directly except for terminal operational states owned elsewhere (`shared` from `share_booking`, `cancelled`, `expired`). Workers pass `judge:false` to `pipeline.save`; the Planner then enqueues a `JUDGE_AFFECTED` Task from the completed Task's `output.clientIds` / `output.bookingIds`.
-- **Source lists** are the single source of truth in `data/sources/<channel>.md` (deployment data; the server reads them into an in-memory index at startup and is the SOLE writer). Discovery (`DISCOVER_SOURCES`) and scrape-time recursion call `pipeline.add_sources`; the server appends to the markdown and dedups on URL. The Planner enqueues `SCRAPE_SOURCE` Tasks from the loaded sources. Never hand-edit the files mid-run -- runtime writes go through `add_sources`.
+- **`Booking.status` is owned by Judge.** Workers never write `status` directly except for terminal operational states owned elsewhere (`shared` from `share_booking`, `cancelled`, `expired`). Workers pass `judge:false` to `precrime__pipeline action "save"`; the Planner then enqueues a `JUDGE_AFFECTED` Task from the completed Task's `output.clientIds` / `output.bookingIds`.
+- **Source lists** are the single source of truth in `data/sources/<channel>.md` (deployment data; the server reads them into an in-memory index at startup and is the SOLE writer). Discovery (`DISCOVER_SOURCES`) and scrape-time recursion call `precrime__pipeline action "add_sources"`; the server appends to the markdown and dedups on URL. The Planner enqueues `SCRAPE_SOURCE` Tasks from the loaded sources. Never hand-edit the files mid-run -- runtime writes go through `add_sources`.
 - **Config is truth.** Interactive mode never re-asks a value that is already set.
 
 ---
@@ -158,7 +162,7 @@ Call these names verbatim. Do not invent variants. Do not call `precrime_mcp__*`
 
 ## Key paths
 
-- Product identity: `C:\Users\Scott\Desktop\WKG\TDS\precrime/DOCS/VALUE_PROP.md`
-- Runtime config: `C:\Users\Scott\Desktop\WKG\TDS\precrime/precrime_config.json` (apiKeys, llm, tasks.limits, tasks.sessionBudgets, tasks.workflowStrategy, recycler, paths)
-- Skills: `C:\Users\Scott\Desktop\WKG\TDS\precrime/skills/`
-- Logs: `C:\Users\Scott\Desktop\WKG\TDS\precrime/logs/ROUNDUP.md`
+- Product identity: `__PROJECT_ROOT__/DOCS/VALUE_PROP.md`
+- Runtime config: `__PROJECT_ROOT__/precrime_config.json` (apiKeys, llm, tasks.limits, tasks.sessionBudgets, tasks.workflowStrategy, recycler, paths)
+- Skills: `__PROJECT_ROOT__/skills/`
+- Logs: `__PROJECT_ROOT__/logs/ROUNDUP.md`

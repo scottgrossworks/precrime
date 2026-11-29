@@ -36,7 +36,7 @@ precrime__pipeline({ action: "save", judge: false, id: clientId, patch: {
 ```
 
 The server resolves `dateText` into `startDate` / `endDate` procedurally. The Judge classifies the booking server-side as `cold` / `brewing` / `hot`. Do not set status or scores. A booking stays `brewing` until it is enriched enough to act on, which the Judge decides from contact, zip, end date, source URL, and fresh relevant factlet evidence.
-`sourceUrl` must be the live page that proves the booking. `pipeline.save` rejects 404s, homepage redirects, pages that do not mention the detected booking terms/year, and event dates not proven on the source page.
+`sourceUrl` must be the live page that proves the booking. `precrime__pipeline action "save"` rejects 404s, homepage redirects, pages that do not mention the detected booking terms/year, and event dates not proven on the source page.
 
 Do not invent ISO dates or epoch values. The model's job is to copy raw date text from the source; the MCP server computes exact Leedz wall-clock epoch values.
 

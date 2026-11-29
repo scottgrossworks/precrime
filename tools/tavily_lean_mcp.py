@@ -117,6 +117,10 @@ def _browse_via_chrome(url: str):
     inner = _pipeline_rpc({"action": "browse", "url": url}, "browse-first")
     if inner is None:
         return None
+    if inner.get("skipped"):
+        # Server's token-ROI guard refused the page (already read / competitor / out of area).
+        # Hand the refusal to the worker as-is; never fall back to a billed fetch of it.
+        return inner
     text = inner.get("text") or ""
     if len(text.strip()) < 200:
         # Near-empty render (JS wall, interstitial). Tavily's fetcher may do better.
@@ -133,6 +137,10 @@ def _search_via_chrome(query: str, max_results: int):
     inner = _pipeline_rpc({"action": "web_search", "query": query, "max_results": max_results}, "chrome-search")
     if inner is None:
         return None
+    if inner.get("skipped"):
+        # Refused server-side (seller-trade query): pass the reason through, no Tavily fallback.
+        return {"query": query, "skipped": True, "reason": inner.get("skipped"), "hits": [],
+                "stats": {"source": "chrome_duckduckgo", "credits": 0, "hits": 0}}
     hits = []
     for r in (inner.get("results") or [])[:max_results]:
         content = r.get("content") or ""
@@ -200,6 +208,26 @@ def _find_client_sources_worker() -> bool:
     env and goose passes it through to this stdio child, so we can enforce snippet-first
     (no extract) here rather than trusting skill prose."""
     return (os.environ.get("PRECRIME_TASK_TYPE") or "").strip() == "FIND_CLIENT_SOURCES"
+
+
+# SEARCH BUDGET PER TASK (2026-11-27). This MCP child lives for ONE worker task, so a module
+# counter is a per-task budget. drill-down.md says "1-4 bounded searches"; workers ran 20
+# (~50s each through the paced Chrome queue) and hit the conductor's 15-min ceiling with
+# nothing saved. Enforced here, in code. After the cap the worker is told to save and stop.
+_TASK_TYPE = (os.environ.get("PRECRIME_TASK_TYPE") or "").strip()
+_SEARCH_CAP = {"DRILL_DOWN": 6, "DRILL_CONTAINER": 6}.get(_TASK_TYPE, 10)
+_EXTRACT_CAP = {"DRILL_DOWN": 4, "DRILL_CONTAINER": 4}.get(_TASK_TYPE, 8)
+_used = {"tavily_search": 0, "tavily_extract": 0}
+
+
+def _over_budget(name):
+    cap = _SEARCH_CAP if name == "tavily_search" else _EXTRACT_CAP
+    _used[name] += 1
+    if _used[name] <= cap:
+        return None
+    log(f"budget: {name} #{_used[name]} refused (cap {cap} for {_TASK_TYPE or 'this task'})")
+    return {"skipped": True, "reason": "research_budget_spent",
+            "hint": f"This task's {cap} {name.split('_')[1]}es are used. Do not search again: save every field you found with pipeline save, complete the task, and stop."}
 
 
 def ok(req_id, result):
@@ -304,6 +332,10 @@ def handle_tools_call(req_id, params):
     args = params.get("arguments") or {}
 
     try:
+        if name in _used:
+            spent = _over_budget(name)
+            if spent:
+                return ok(req_id, {"content": [{"type": "text", "text": json.dumps(spent, separators=(",", ":"))}]})
         if name == "tavily_search":
             query = args.get("query")
             if not query:
@@ -367,6 +399,9 @@ def handle_tools_call(req_id, params):
             # to the billed Tavily extract so work never stalls.
             if BROWSE_FIRST:
                 page_text = _browse_via_chrome(url)
+                if isinstance(page_text, dict):
+                    log(f"browse-first: page refused ({page_text.get('reason')}) | {url[:120]}")
+                    return ok(req_id, {"content": [{"type": "text", "text": json.dumps(page_text, ensure_ascii=False, separators=(",", ":"))}]})
                 if page_text is not None:
                     result = lean_from_page_text(
                         url=url,

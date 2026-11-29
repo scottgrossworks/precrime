@@ -54,4 +54,4 @@ The server dedups by company automatically: if the company already exists, the s
 
 ## Classification
 
-Classification is computed server-side by the Judge. Workers pass `judge:false` to `pipeline.save` and never set `status` or any score. Booking states are only `cold` / `brewing` / `hot`.
+Classification is computed server-side by the Judge. Workers pass `judge:false` to `precrime__pipeline action "save"` and never set `status` or any score. Booking states are only `cold` / `brewing` / `hot`.

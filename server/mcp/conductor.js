@@ -12,7 +12,7 @@ const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { conductorGetReadyTasks, conductorGetReadyInProcessTasks, conductorClaimTask, conductorFailTask, conductorFailIfClaimed, WORKER_SKILL_MAP, CHANNEL_SKILL_OVERRIDES } = require('./db');
+const { prisma, conductorGetReadyTasks, conductorGetReadyInProcessTasks, conductorClaimTask, conductorFailTask, conductorFailIfClaimed, WORKER_SKILL_MAP, CHANNEL_SKILL_OVERRIDES } = require('./db');
 const { WORKER_MANIFEST } = require('./workerManifest');
 
 const PRECRIME_ROOT = path.resolve(__dirname, '..', '..');
@@ -126,10 +126,10 @@ const _RSS_ARG    = _fwd(path.join(PRECRIME_ROOT, 'rss', 'rss-scorer-mcp', 'inde
 // Tavily (login-wall chrome, not posts), so shipping the tavily schema would be
 // per-turn token waste. The bridge is single-client; the dispatch loop serializes
 // these workers to one at a time.
-function recipeExtLines(taskType, browserChannel) {
+function recipeExtLines(taskType, browserChannel, taskId) {
     const precrime = [
         '  - type: streamable_http', '    name: precrime',
-        `    uri: "http://127.0.0.1:5179/mcp?scope=${taskType}"`, '    timeout: 60',
+        `    uri: "http://127.0.0.1:5179/mcp?scope=${taskType}${taskId ? `&task=${taskId}` : ''}"`, '    timeout: 60',
     ];
     const developer = ['  - type: builtin', '    name: developer'];
     const tavily = [
@@ -161,7 +161,7 @@ function recipeExtLines(taskType, browserChannel) {
 // Build a full recipe: named+scoped extensions + the skill (with injected packet) as the
 // instructions block scalar. Block scalar (|) needs every line indented; content needs no
 // YAML escaping. `prompt` auto-starts the run.
-function buildWorkerRecipe(taskType, instructions, browserChannel) {
+function buildWorkerRecipe(taskType, instructions, browserChannel, taskId) {
     // goose recipes treat {{name}} as template PARAMETERS. Deployed skills are rendered
     // ({{...}}-free), but neutralize any residual "{{" defensively -- a rendering miss then
     // degrades to slightly-off text instead of failing recipe validation and orphaning the worker.
@@ -173,7 +173,7 @@ function buildWorkerRecipe(taskType, instructions, browserChannel) {
         'description: "Scoped one-shot PRECRIME worker (named + pruned extensions)."',
         'prompt: "Begin the assigned task now. Follow the instructions exactly, then stop."',
         'extensions:',
-        ...recipeExtLines(taskType, browserChannel),
+        ...recipeExtLines(taskType, browserChannel, taskId),
         'instructions: |',
         indented,
         '',
@@ -238,6 +238,10 @@ function conductorStatus() { return _reportStatus(); }
 // resumes immediately with a fresh work window.
 let _pauseControl = () => ({ ok: false, note: 'conductor not started' });
 function conductorPause(minutes) { return _pauseControl(minutes); }
+// QUIT: disarm and kill every in-flight worker tree. Returns the killed task ids so the
+// caller can put them back to ready (next launch lists them as unfinished work).
+let _stopControl = () => [];
+function conductorStop() { return _stopControl(); }
 function armConductor(opts) {
     // A targeted (re)arm sets the goal and resets the counter for a fresh run.
     // targetHot N>0 = auto-stop after N NEW hot leedz. An EXPLICIT targetHot 0 =
@@ -393,6 +397,23 @@ async function conductorLoop(cfg, hooks) {
         console.error('[conductor] USER RESUME — rest cleared; fresh work window.');
         return { ok: true, paused: false, resumed: wasResting };
     };
+    _stopControl = () => {
+        armed = false;
+        const ids = [];
+        for (const [taskId, a] of active.entries()) {
+            clearTimeout(a.killTimer);
+            if (a.proc && a.proc.pid) {
+                try {
+                    if (process.platform === 'win32') spawn('taskkill', ['/PID', String(a.proc.pid), '/T', '/F'], { stdio: 'ignore' });
+                    else a.proc.kill('SIGTERM');
+                } catch (_) {}
+            }
+            ids.push(taskId);
+        }
+        active.clear();
+        console.error(`[conductor] STOP — disarmed, ${ids.length} in-flight worker(s) killed.`);
+        return ids;
+    };
     // LLM provider says credits/quota are gone -> every worker will 403; this one is a TRUE halt.
     // Match ONLY genuine LLM-provider credit/quota exhaustion. The bare "quota exceeded" was too
     // broad -- a Tavily/RSS "API quota exceeded" line tripped this and PERMANENTLY halted the whole
@@ -415,7 +436,9 @@ async function conductorLoop(cfg, hooks) {
     while (true) {
         // Dormant until armed. No claim, no spawn, no self-feed before the user
         // (or a headless launch) actually starts the workflow. See armConductor().
-        if (!armed) { await sleep(pollMs); continue; }
+        // Dormant time is not work time: reset the window so a re-arm hours later
+        // does not trip the run-time ceiling on its first spawn.
+        if (!armed) { firstSpawnAt = 0; workersSpawned = 0; await sleep(pollMs); continue; }
 
         // Circuit breaker tripped: freeze ALL new work (in-process LLM, worker spawn, replan).
         // Let any in-flight workers finish, then idle. Restart the process to resume.
@@ -664,7 +687,7 @@ async function conductorLoop(cfg, hooks) {
                 // for schema pruning. Claude / flag-off uses the plain --instructions path below.
                 const useRecipe = EXT_SCOPE;
                 const tmpRecipe = useRecipe ? path.join(os.tmpdir(), `precrime-${task.id}.yaml`) : null;
-                if (useRecipe) fs.writeFileSync(tmpRecipe, buildWorkerRecipe(task.type, skillContent, task.browserChannel), 'utf8');
+                if (useRecipe) fs.writeFileSync(tmpRecipe, buildWorkerRecipe(task.type, skillContent, task.browserChannel, task.id), 'utf8');
                 if (process.platform === 'win32') {
                     const tmpMd  = path.join(os.tmpdir(), `precrime-${task.id}.md`);
                     const tmpBat = path.join(os.tmpdir(), `precrime-${task.id}.bat`);
@@ -693,7 +716,7 @@ async function conductorLoop(cfg, hooks) {
                         console.error(`[conductor] cmd task=${task.id.slice(-6)}: ${cmdLine.slice(0, 160)}${cmdLine.length > 160 ? '…' : ''}`);
                     }
                     proc = spawn('cmd.exe', ['/c', tmpBat], {
-                        env:   { ...process.env, PRECRIME_TASK_ID: task.id, PRECRIME_TASK_TYPE: task.type },
+                        env:   { ...process.env, ...workerModelEnv(), PRECRIME_TASK_ID: task.id, PRECRIME_TASK_TYPE: task.type },
                         stdio: ['ignore', 'pipe', 'pipe']
                     });
                     const _clean = () => setTimeout(() => {
@@ -713,7 +736,7 @@ async function conductorLoop(cfg, hooks) {
                     // GUARD: log argv (skill body elided unless recipe) so the active flag is visible.
                     console.error(`[conductor] spawn → task=${task.id} cmd=${workerBin} ${argv.slice(0, useRecipe ? argv.length : -1).join(' ')}${useRecipe ? '' : ' <skill>'}`);
                     proc = spawn(workerBin, argv, {
-                        env:   { ...process.env, PRECRIME_TASK_ID: task.id, PRECRIME_TASK_TYPE: task.type },
+                        env:   { ...process.env, ...workerModelEnv(), PRECRIME_TASK_ID: task.id, PRECRIME_TASK_TYPE: task.type },
                         stdio: ['ignore', 'pipe', 'pipe']
                     });
                     if (tmpRecipe) {
@@ -722,18 +745,38 @@ async function conductorLoop(cfg, hooks) {
                     }
                 }
 
-                const killTimer = setTimeout(async () => {
+                // HUNG = NO OUTPUT for hungWorkerKillMs (2026-11-21). This used to be a flat 5 min
+                // from spawn: 131 of 327 workers (40%) were killed mid-work. And on Windows
+                // proc.kill only killed the cmd.exe wrapper -- goose kept running, saved after its
+                // task was already failed ("already terminal"), while a replacement redid (and
+                // re-paid for) the same work. Now: the timer re-arms on every line of worker output,
+                // a hard ceiling of 3x stops a worker that chatters forever, and the kill takes
+                // the whole process tree.
+                const spawnedAt = Date.now();
+                let killTimer = null;
+                const onHung = async () => {
                     console.error(`[conductor] hung worker killed — ${task.type}: ${taskDesc(task)} (no progress for ${Math.round(hungWorkerKillMs / 60000)} min; task failed, will be re-planned)`);
-                    try { proc.kill('SIGTERM'); } catch (_) {}
+                    try {
+                        if (process.platform === 'win32') spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+                        else proc.kill('SIGTERM');
+                    } catch (_) {}
                     await conductorFailTask(task.id, 'hung_worker_timeout');
                     active.delete(task.id);
-                }, hungWorkerKillMs);
+                };
+                const armKill = () => {
+                    clearTimeout(killTimer);
+                    const hardLeft = spawnedAt + hungWorkerKillMs * 3 - Date.now();
+                    killTimer = setTimeout(onHung, Math.max(1000, Math.min(hungWorkerKillMs, hardLeft)));
+                    const a = active.get(task.id);
+                    if (a) a.killTimer = killTimer;
+                };
+                armKill();
 
                 // Capture worker output (stdout+stderr) into a small rolling buffer so a
                 // failure reports WHY, not just an exit code. goose prints its errors to
                 // stdout, which is why earlier code=1 failures showed no reason.
                 let outTail = '';
-                const capture = (chunk) => { outTail = (outTail + chunk.toString()).slice(-600); };
+                const capture = (chunk) => { outTail = (outTail + chunk.toString()).slice(-600); armKill(); };
                 if (proc.stdout) proc.stdout.on('data', capture);
                 if (proc.stderr) proc.stderr.on('data', capture);
 
@@ -748,6 +791,13 @@ async function conductorLoop(cfg, hooks) {
                     // Per-minute rate limit: soft-rest instead of spawning more workers into
                     // the same closed rpm window (2026-07-19: tencent/hy3:free 50rpm produced
                     // an ORPHAN stampede -- every replacement worker died on its first call).
+                    // DAILY free-model cap (2026-11-28): OpenRouter's "free-models-per-day" is
+                    // not a per-minute window. Resting 65s and retrying burned one drill attempt
+                    // per minute on failures that never ran. HALT until restart instead.
+                    if (!haltReason && /free-models-per-day/i.test(outTail)) {
+                        haltReason = 'free_model_daily_cap (OpenRouter free-models-per-day; resets 00:00 UTC, or set llm.models.worker to a paid model)';
+                        haltLogged = false;
+                    }
                     if (!haltReason && !restReason && RATE_LIMIT_RE.test(outTail)) {
                         restReason = 'llm_rate_limited (provider rpm cap)';
                         restUntil = Date.now() + rateLimitBackoffMs;
@@ -766,8 +816,25 @@ async function conductorLoop(cfg, hooks) {
                         // of turns, silently errored, skipped the final call). Finalize it as failed
                         // instead of leaving it a zombie until the 10-min stale-reclaim -- otherwise
                         // it churns: claimed -> reclaimed -> retried -> exits-without-complete, forever.
-                        const orphaned = await conductorFailIfClaimed(task.id, 'worker_exited_without_complete_task');
-                        if (orphaned) {
+                        // SALVAGE (2026-11-28): cheap worker models often do the work (saves went
+                        // through their own tool calls) and then PRINT the complete_task payload as
+                        // text instead of calling it. Failing those re-queued the same hunt and
+                        // repeated the work. If the worker's last words say it finished, record the
+                        // task done with its own summary.
+                        const tail = outTail.replace(/\s+/g, ' ').trim().slice(-400);
+                        let salvaged = false;
+                        if (/\btask (is )?complete(d)?\b|["']?summary["']?\s*:/i.test(tail)) {
+                            const r = await prisma.task.updateMany({
+                                where: { id: task.id, status: 'claimed' },
+                                data: { status: 'done', output: JSON.stringify({ summary: tail, salvaged: true }), finishedAt: new Date() }
+                            }).catch(() => ({ count: 0 }));
+                            salvaged = r.count > 0;
+                        }
+                        if (salvaged) console.error(`[conductor] SALVAGED — ${label}: worker printed its completion instead of calling complete_task; marked done.`);
+                        const orphaned = !salvaged && await conductorFailIfClaimed(task.id, 'worker_exited_without_complete_task');
+                        if (salvaged) {
+                            // recorded above
+                        } else if (orphaned) {
                             // Surface the worker's own stdout/stderr so we can SEE why it exited
                             // without completing (bad provider/key, MCP connect fail, no turns, etc).
                             const why = outTail.replace(/\s+/g, ' ').trim().slice(-400) || '(no worker output captured)';
@@ -861,4 +928,12 @@ function startConductor(cfg, hooks) {
     conductorLoop(cfg, hooks).catch(e => console.error('[conductor] fatal loop crash:', e));
 }
 
-module.exports = { startConductor, armConductor, isArmed, buildWorkerRecipe, recipeExtLines, conductorStatus, conductorPause };
+// WORKER MODEL (2026-11-21): llm.models.worker in precrime_config.json runs the background
+// workers on their own model (GOOSE_MODEL env wins over the goose config file), so a free or
+// rate-capped chat model is not also carrying every worker turn. Unset = same model as chat.
+function workerModelEnv() {
+    const m = ((require('./runtime').RUNTIME_CONFIG || {}).llmModels || {}).worker;
+    return m ? { GOOSE_MODEL: m } : {};
+}
+
+module.exports = { startConductor, armConductor, isArmed, buildWorkerRecipe, recipeExtLines, conductorStatus, conductorPause, conductorStop };

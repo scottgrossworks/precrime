@@ -55,7 +55,9 @@ async function buildActedVetoSets() {
     };
     const sel = { email: true, name: true, company: true, website: true };
     const acted = await prisma.client.findMany({
-        where: { OR: [{ draftStatus: 'sent' }, { draftStatus: 'ready' }, { sentAt: { not: null } }] },
+        // 'ready' = draft text written but NOT confirmed in Gmail (a Gmail failure leaves it): not
+        // contacted, so it must not veto the client forever. Only a real draft/send counts.
+        where: { OR: [{ draftStatus: 'sent' }, { sentAt: { not: null } }] },
         select: sel
     });
     for (const c of acted) addClient(c);

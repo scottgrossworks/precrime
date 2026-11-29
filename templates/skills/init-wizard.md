@@ -57,7 +57,7 @@ If any mandatory field in `cfg` is empty/null:
 
 - **Both modes:** do NOT try to write it -- `configure` is retired. STOP with: `CONFIG_INCOMPLETE: missing <comma-separated field names>. Fill the matching markers in DOCS/VALUE_PROP.md (Seller / Email / THE PITCH / Trade / signature heading) and restart.` Exit.
 
-Drafting skills that need identity / signature call `pipeline.get_config({ key })` (served from the in-memory config), not re-reading VALUE_PROP.md for those fields.
+Drafting skills that need identity / signature call `precrime__pipeline action "get_config"({ key })` (served from the in-memory config), not re-reading VALUE_PROP.md for those fields.
 
 ## Step 1.7: Trade gate (BLOCKING)
 

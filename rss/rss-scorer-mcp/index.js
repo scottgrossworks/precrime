@@ -73,9 +73,28 @@ function loadKeywordsFromValueProp() {
     return block.split(/\r?\n/)
       .map(l => (l.match(/^\s*-\s+(.+?)\s*$/) || [])[1])       // bullet text only
       .filter(Boolean)
-      .map(s => s.toLowerCase());                             // as-is, no mangling
+      // TERMS, not whole bullets (2026-11-28): "weddings and wedding receptions" or
+      // "milestone birthdays (all ages)" never occur verbatim in an article, so every feed
+      // scored ~0 and nothing passed the threshold. Split each bullet on "and"/"or",
+      // drop parentheticals, singularize each word, dedupe. kwRe matches singular OR plural.
+      .flatMap(s => s.toLowerCase().replace(/\([^)]*\)/g, ' ').split(/\s+and\s+|\s+or\s+|\s*&\s*/))
+      .map(t => t.replace(/\s+/g, ' ').trim().split(' ').map(singular).join(' '))
+      .filter(t => t.length >= 4 && !['state', 'county', 'city', 'local', 'father'].includes(t))
+      .filter((t, i, arr) => arr.indexOf(t) === i);
   } catch { return []; }
 }
+function singular(w) {
+  if (/[^aeiou]ies$/.test(w)) return w.slice(0, -3) + 'y';      // parties -> party
+  if (/(ches|shes|sses|xes)$/.test(w)) return w.slice(0, -2);    // lunches -> lunch
+  if (/[^su]s$/.test(w) && w.length > 4) return w.slice(0, -1);  // weddings -> wedding (not campus)
+  return w;
+}
+// Whole-word, regex-safe matcher accepting each word's plural ("party" hits "parties",
+// "prom" hits "proms" but never "promotion"; a "(" in a term is literal).
+const kwRe = (kw) => new RegExp('\\b' + kw.toLowerCase().split(' ').map(w => {
+  const e = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return /[^aeiou]y$/.test(w) ? e.slice(0, -1) + '(?:y|ies)' : e + '(?:s|es)?';
+}).join('\\s+') + '\\b', 'gi');
 const vpKeywords = loadKeywordsFromValueProp();
 if (vpKeywords.length) CONFIG.keywords.global = vpKeywords;
 CONFIG._keywordSource = vpKeywords.length ? 'VALUE_PROP.md' : 'rss_config.json fallback';
@@ -159,12 +178,12 @@ function filterAndScoreItems(items, feedConfig) {
     let score = 0;
 
     (CONFIG.keywords?.global || []).forEach(kw => {
-      const matches = Math.min((text.match(new RegExp(kw.toLowerCase(), 'gi')) || []).length, sc.maxKeywordMatches);
+      const matches = Math.min((text.match(kwRe(kw)) || []).length, sc.maxKeywordMatches);
       score += matches * sc.globalKeywordWeight * sc.multiplier;
     });
 
     (feedConfig.keywords || []).forEach(kw => {
-      const matches = Math.min((text.match(new RegExp(kw.toLowerCase(), 'gi')) || []).length, sc.maxKeywordMatches);
+      const matches = Math.min((text.match(kwRe(kw)) || []).length, sc.maxKeywordMatches);
       score += matches * sc.feedKeywordWeight * sc.multiplier;
     });
 

@@ -26,16 +26,17 @@ add_sources → complete. You never save clients/bookings. Only the tools advert
 ## Step 1 — Read VALUE_PROP (what to search for)
 `precrime__pipeline({action:"get_config"})` — returns the full VALUE_PROP profile (trade, geography, buyerRoles, audienceSegments, pitch). You have no shell tool; get_config is the only read you need.
 Pull out, for query building:
-- **trade** (e.g. caricatures) — also available via `precrime__trades` if you want the canonical name
+- **trade** (from VALUE_PROP) — also available via `precrime__trades` if you want the canonical name
 - **buyer types** the pitch names (parties, schools, corporate, conventions, festivals, fairs, brand activations, weddings, …)
 - **geography** (cities/regions)
 Do NOT invent a business it isn't. Search for who books THIS trade in THIS area.
+NEVER put the trade name (or a synonym for it) in a search query: "<region> <trade> blog" finds COMPETITORS (other sellers of this trade), not buyers. Query the BUYERS, their segments and their events; the trade only guides which buyers you pick.
 
 ## Step 2 — Build 3–5 bounded queries across channels
 Aim each query at SOURCE-BEARING pages (feeds, accounts, directories, listings) — NOT
 individual leads. Deliberately cover the channels recursion never finds: **RSS feeds,
 social handles, directories.** Combine trade/buyer/geography from Step 1. Templates:
-- **rss / blog (PRIORITIZE — feeds are chronically under-discovered; spend 2+ queries here when `data/sources/rss.md` is thin):** hunt ACTUAL feed URLs, not just pages. `<region> <buyer type> blog inurl:feed OR inurl:rss` · `<segment> events OR wedding OR party blog "/feed/"` · `<region> <trade> OR event entertainment blog rss` · `<buyer type> newsletter OR blog subscribe rss`. Most event/wedding/party blogs are WordPress and expose their feed at `<site>/feed/` — if a query surfaces a promising blog HOME page but no explicit feed link, register the blog URL with `/feed/` appended as an `rss` source (the scorer skips a feed that 404s, so a wrong guess is harmless).
+- **rss / blog (PRIORITIZE — feeds are chronically under-discovered; spend 2+ queries here when `data/sources/rss.md` is thin):** hunt ACTUAL feed URLs, not just pages. `<region> <buyer type> blog inurl:feed OR inurl:rss` · `<segment> events OR wedding OR party blog "/feed/"` · `<region> <segment> party OR event planning blog rss` · `<buyer type> newsletter OR blog subscribe rss`. Most event/wedding/party blogs are WordPress and expose their feed at `<site>/feed/` — if a query surfaces a promising blog HOME page but no explicit feed link, register the blog URL with `/feed/` appended as an `rss` source (the scorer skips a feed that 404s, so a wrong guess is harmless).
 - **directory:** `<region> event vendor directory`  ·  `<region> <buyer type> association OR vendors list`
 - **reddit:** `site:reddit.com <region> events OR <buyer type>`
 - **fb:** `site:facebook.com groups <region> <buyer type> OR events` — public groups/pages

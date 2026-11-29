@@ -111,7 +111,7 @@ const sourceStore = createSourceStore({ root: PRECRIME_ROOT });
 const { startConductor, armConductor, conductorStatus } = require('./conductor');
 const dates = require('./dates');
 const { resolveEventDates, normalizeBookingDatesForSave } = dates;
-const { createSuccessResponse, createErrorResponse, safeJson } = require('./responses');
+const { createSuccessResponse, createUserVisibleResponse, createErrorResponse, safeJson } = require('./responses');
 console.error(`[MCP] Database: ${dbPath}`);
 
 // ============================================================================
@@ -317,8 +317,13 @@ async function handlePipeline(id, params) {
             if (!/^https?:\/\//i.test(url)) {
                 return createErrorResponse(id, -32602, 'browse requires url (http/https).');
             }
+            // Token ROI guard (urlLedger.js): never open a competitor / banned / out-of-area
+            // page, never reopen one read recently. force = the user named this URL.
+            const skip = urlLedger.checkPage(url, args.force === true || args.force === 'true');
+            if (skip) return createSuccessResponse(id, JSON.stringify(skip));
             const r = await require('./chromeBridge').browseUrl(url);
             if (!r.ok) return createErrorResponse(id, -32603, `browse failed: ${r.error}`);
+            urlLedger.recordPage(url);
             return createSuccessResponse(id, JSON.stringify({ url: r.url, text: r.text }));
         }
         case 'web_search': {
@@ -328,9 +333,28 @@ async function handlePipeline(id, params) {
             // tavily_lean MCP wrapper can serve them to workers unchanged.
             const query = args && args.query ? String(args.query).trim() : '';
             if (!query) return createErrorResponse(id, -32602, 'web_search requires query.');
-            const r = await require('./chromeBridge').searchWeb(query, args.max_results);
-            if (!r.ok) return createErrorResponse(id, -32603, `web_search failed: ${r.error}`);
-            return createSuccessResponse(id, JSON.stringify({ query: r.query, results: r.results }));
+            // NO SELF-TRADE QUERIES (2026-11-28): "los angeles caricature artist blog" returns
+            // competitors, never buyers. A query naming the seller's own trade or a Competitor
+            // Trade is refused before it costs a fetch; the worker re-aims at buyers.
+            {
+                const { banText } = classification;
+                const q = banText(query);
+                const own = banText(String((VALUE_PROP && VALUE_PROP.trade) || '')).replace(/s$/, '');
+                const terms = [own, ...((VALUE_PROP && VALUE_PROP.competitorTrades) || []).map(banText)].filter(t => t.length >= 4);
+                const hit = terms.find(t => q.includes(t));
+                if (hit) return createSuccessResponse(id, JSON.stringify({ query, results: [], skipped: `query names a seller trade ("${hit}"): that finds competitors, not buyers. Search the buyers, their events or the client by name instead.` }));
+            }
+            // Same query inside the ledger window = the stored hits, no new fetch. Hits that
+            // must not be opened (competitor / banned / out of area / already read) are dropped.
+            let results = urlLedger.cachedSearch(query);
+            if (!results) {
+                const r = await require('./chromeBridge').searchWeb(query, args.max_results);
+                if (!r.ok) return createErrorResponse(id, -32603, `web_search failed: ${r.error}`);
+                results = r.results;
+                urlLedger.recordSearch(query, results);
+            }
+            const { kept, dropped } = urlLedger.filterHits(results);
+            return createSuccessResponse(id, JSON.stringify({ query, results: kept, ...(dropped ? { dropped } : {}) }));
         }
         case 'signal': {
             // DEMAND SIGNAL -> DRILL_DOWN (2026-07-20, bird-dog rule). A scraper or the
@@ -347,6 +371,13 @@ async function handlePipeline(id, params) {
             const note = args && args.note ? String(args.note).trim().slice(0, 2000) : '';
             if (!note) {
                 return createErrorResponse(id, -32602, 'signal requires note: the VERBATIM demand text (what was asked, by whom, where, any date/venue mentioned).');
+            }
+            // A signal must quote demand the worker actually READ (2026-11-28): a scraper blocked
+            // by reddit filed "user asking for party rentals... cannot extract full content due
+            // to Reddit blocking" off a 2022 thread title, and the drill hit the same wall.
+            if (/\b(cannot|can't|could not|couldn't|unable to)\s+(extract|read|access|load|see|view)\b|\b(blocked|login wall|bot protection)\b/i.test(note)) {
+                return createSuccessResponse(id, JSON.stringify({ created: false,
+                    note: 'Not queued: the note says the post itself was not read. A signal needs the verbatim demand text; a drill would hit the same wall.' }));
             }
             const channel = /(?:^|\.)facebook\.com|fb\.com/i.test(url) ? 'fb'
                           : /instagram\.com/i.test(url) ? 'ig'
@@ -382,12 +413,28 @@ async function handlePipeline(id, params) {
         }
         case 'resume':
             return createSuccessResponse(id, JSON.stringify(require('./conductor').conductorPause(0)));
+        case 'shutdown': {
+            // QUIT (launcher [Q] / goose exit): stop the scheduler, kill in-flight workers,
+            // put their tasks back to ready so the next launch lists them as unfinished,
+            // then exit through the normal signal path (releases the Chrome bridge).
+            const ids = require('./conductor').conductorStop();
+            if (ids.length) {
+                await prisma.task.updateMany({
+                    where: { id: { in: ids }, status: 'claimed' },
+                    data: { status: 'ready', claimedAt: null, claimedBy: null }
+                }).catch(() => {});
+            }
+            setTimeout(() => process.emit('SIGTERM'), 300);
+            return createSuccessResponse(id, JSON.stringify({ ok: true, workersStopped: ids.length }));
+        }
         case 'ignore':         return await pipelineIgnore(id, args);
-        case 'mark_sent':      return await pipelineMarkSent(id, args);
+        case 'mark_sent':      return Array.isArray(args.clientIds) && args.clientIds.length
+                                   ? await markSentMany(id, args.clientIds)     // "mark 31-34 sent" = ONE call
+                                   : await pipelineMarkSent(id, args);
         case 'mark_bounced':   return await pipelineMarkBounced(id, args);
         case 'bounce_sweep':   return await pipelineBounceSweep(id, args);
         default:
-            return createErrorResponse(id, -32602, `Unknown pipeline action: "${action}". Must be: status, configure, get_config, get_task, next, save, delete, rescore, resolve_dates, share_booking, dismiss_booking, ignore, mark_sent, mark_bounced, bounce_sweep, browse, web_search, signal, pause, resume, report_session, audit_session, next_source, mark_source, add_sources, import_sources, work_status, judge_affected, plan_tasks, claim_task, complete_task, tasks, recycler.`);
+            return createErrorResponse(id, -32602, `Unknown pipeline action: "${action}". Must be: status, configure, get_config, get_task, next, save, delete, rescore, resolve_dates, share_booking, dismiss_booking, ignore, mark_sent, mark_bounced, bounce_sweep, browse, web_search, signal, pause, resume, shutdown, report_session, audit_session, next_source, mark_source, add_sources, import_sources, work_status, judge_affected, plan_tasks, claim_task, complete_task, tasks, recycler.`);
     }
 }
 
@@ -396,7 +443,8 @@ async function handlePipeline(id, params) {
 // ============================================================================
 // next/mark/add/import_source + URL-verify helpers. sourceStore injected; isHttpUrl
 // is returned so the save path shares one definition. See sourceQueue.js.
-const { isHttpUrl, pipelineNextSource, pipelineMarkSource, pipelineAddSources, pipelineImportSources } = require('./sourceQueue').createSourceQueue({ sourceStore });
+const { isHttpUrl, admissionHit, pipelineNextSource, pipelineMarkSource, pipelineAddSources, pipelineImportSources } = require('./sourceQueue').createSourceQueue({ sourceStore });
+const urlLedger = require('./urlLedger').createUrlLedger({ root: PRECRIME_ROOT, admissionHit, isSource: (u) => sourceStore.has(u) });
 
 /**
  * Delete records by target type -- single id, id list, or search term.
@@ -643,6 +691,12 @@ async function pipelineRescore(id, scope, procedural = false) {
     }, null, 2));
 }
 
+// ROW NUMBERS ARE RESOLVED BY THE SERVER (2026-11-27). The last numbered table the server
+// printed (status report OUTREACH-READY, or a find bookings table) maps row N -> bookingId.
+// "draft outreach for rows 1-8" arrived as bookingIds [1..8]; the chat model then ran its
+// own search and drafted 4 different clients. Row numbers now resolve here, in code.
+const LAST_ROWS = { ids: [] };
+
 async function pipelineStatus(id, args) {
     // Config -- in-memory runtime config (see buildRuntimeConfig)
     const cfg = RUNTIME_CONFIG;
@@ -714,22 +768,43 @@ async function pipelineStatus(id, args) {
         status: { in: ['hot', 'brewing'] },
         shared: false,
         startDate: { gte: bookingWindowStart() },
-        client: { email: { not: null } },
+        // Not already contacted: a client emailed in an earlier run is not re-listed.
+        client: { email: { not: null }, sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }] },
         NOT: { title: { contains: '(seed)' } }
     };
-    const [outreachReadyCount, outreachReady, brewingSeedStubs] = await Promise.all([
-        prisma.booking.count({ where: outreachWhere }),
+    // ONE ROW PER CLIENT (soonest booking): one email per person -- a client with two
+    // bookings used to take two rows. LAST_ROWS holds EVERY row so "draft rows 9-12"
+    // works past the 8 shown; outreachAll=true prints them all.
+    const showAll = !!(args && (args.outreachAll === true || args.outreachAll === 'true'));
+    const [outreachAllRows, brewingSeedStubs] = await Promise.all([
         prisma.booking.findMany({
             where: outreachWhere,
             orderBy: { startDate: 'asc' },   // soonest event first = most urgent to write
-            take: 8,
-            select: { id: true, title: true, startDate: true,
+            select: { id: true, clientId: true, title: true, startDate: true, zip: true, location: true,
                       client: { select: { name: true, company: true } } }
+        }).then(rows => {
+            // IN THE SERVICE AREA: a real event row needs a zip inside the VALUE_PROP
+            // prefixes (no zip = not yet known to be in area: "Mariposa, CA" was listed and
+            // drafted). Re-engagement rows are past clients, area-checked when they hired us.
+            const pfx = (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [];
+            const { bookingZip } = require('./classification');
+            const inArea = (r) => { const z = bookingZip(r); return /^Re-engagement:/.test(r.title || '')
+                || (z && (!pfx.length || pfx.some(p => z.startsWith(p)))); };
+            // Banned terms apply at once, not only after the next judge pass turns the row cold.
+            const { banText } = require('./classification');
+            const banned = ((VALUE_PROP && VALUE_PROP.bannedTerms) || []).map(banText).filter(Boolean);
+            const isBanned = (r) => { const t = banText(`${r.title || ''} ${(r.client && r.client.name) || ''} ${(r.client && r.client.company) || ''}`); return banned.some(b => t.includes(b)); };
+            const seen = new Set();
+            const one = rows.filter(r => inArea(r) && !isBanned(r) && !seen.has(r.clientId) && seen.add(r.clientId));
+            LAST_ROWS.ids = one.map(r => r.id);
+            return one;
         }),
         // BREWING honesty: how much of the brewing pile is auto-minted seed stubs
         // (placeholder booking created with every new client) vs real prospect work.
         prisma.booking.count({ where: { status: 'brewing', title: { contains: '(seed)' } } })
     ]);
+    const outreachReadyCount = outreachAllRows.length;
+    const outreachReady = showAll ? outreachAllRows : outreachAllRows.slice(0, 8);
 
     // Factlet processing visibility. The raw factlet.count() is a rolling
     // ~staleDays window (evidence already folded into dossiers but not yet aged
@@ -768,7 +843,7 @@ async function pipelineStatus(id, args) {
     const outreachLines = outreachReady.length
         ? outreachReady.map(outreachRow).join('\n')
           + (outreachReadyCount > outreachReady.length
-              ? `\n  … ${outreachReadyCount - outreachReady.length} more (find bookings status:brewing shared:false future:true)`
+              ? `\n  … rows ${outreachReady.length + 1}-${outreachReadyCount} not shown (say "show all outreach rows")`
               : '')
         : '  (none -- no unshared future booking with a client email)';
     const factletLine = unprocessedFactlets == null
@@ -780,7 +855,52 @@ async function pipelineStatus(id, args) {
     // 'booked' row is imported Square/Gmail/Calendar history. Printing it as the goal
     // claimed credit for the user's own past work and buried the only actionable list
     // under three sections of archive. Actionable first, archive last, one line.
+    // HOT LEEDZ + UNFINISHED WORK (2026-11-27): the launcher prints this report at
+    // startup, so the user sees the leedz and the leftovers without asking for them.
+    const [hotRows, openTasks, openDrills] = await Promise.all([
+        prisma.booking.findMany({
+            where: { status: 'hot', shared: false, startDate: { gte: new Date() } },
+            orderBy: { startDate: 'asc' },
+            take: 20,
+            select: { id: true, title: true, startDate: true, startTime: true, location: true,
+                      client: { select: { name: true, company: true, email: true } } }
+        }),
+        prisma.task.groupBy({ by: ['type', 'status'], where: { status: { in: ['ready', 'claimed'] } }, _count: { _all: true } }),
+        prisma.task.findMany({
+            where: { type: 'DRILL_DOWN', status: { in: ['ready', 'claimed'] } },
+            orderBy: { createdAt: 'asc' }, take: 5,
+            select: { targetType: true, targetId: true, input: true }
+        })
+    ]);
+    const hotLines = hotRows.length
+        ? hotRows.map((b, i) => {
+            const who = (b.client && (b.client.name || b.client.company)) || 'Unknown';
+            const when = new Date(b.startDate).toISOString().slice(0, 10) + (b.startTime ? ' ' + b.startTime : '');
+            return `  ${i + 1}. ${pad(clip(who, 22), 22)}  ${pad(clip(b.title || '—', 30), 30)}  ${when}\n` +
+                   `     ${clip(b.location || '—', 50)}  ·  ${(b.client && b.client.email) || '—'}  ·  ${b.id}`;
+        }).join('\n')
+        : '  (none yet)';
+    const taskAgg = {};
+    for (const r of openTasks) {
+        const a = taskAgg[r.type] || (taskAgg[r.type] = { ready: 0, claimed: 0 });
+        a[r.status] += r._count._all;
+    }
+    const unfinishedLines = Object.keys(taskAgg).length
+        ? Object.entries(taskAgg).map(([t, a]) => `  ${pad(t, 20)} ${a.ready} queued${a.claimed ? `, ${a.claimed} in flight` : ''}`).join('\n')
+          + (openDrills.length ? '\n  open drills (buds being worked):\n' + openDrills.map(d => {
+              let note = '';
+              try { const inp = typeof d.input === 'string' ? JSON.parse(d.input) : d.input; note = inp && (inp.note || (inp.missing && 'missing ' + inp.missing.join(','))) || ''; } catch (_) {}
+              return `    - ${d.targetType} ${clip(d.targetId, 60)}${note ? '  ' + clip(note, 60) : ''}`;
+          }).join('\n') : '')
+        : '  (nothing left over)';
+
     const report = [
+        `HOT LEEDZ  ${hotRows.length}   <- THE GOAL   (say "draft outreach for <bookingId>" or "share <bookingId>")`,
+        hotLines,
+        '',
+        'UNFINISHED FROM LAST SESSION',
+        unfinishedLines,
+        '',
         `OUTREACH-READY  ${outreachReadyCount}   <- ACT ON THESE   (say "draft outreach for <bookingId>")`,
         outreachLines,
         '',
@@ -801,7 +921,7 @@ async function pipelineStatus(id, args) {
     // sentence, and the blob burned ~1% of session context per status request. When
     // the tool result IS the finished report, echoing it is the lazy path.
     if (args && (args.report === true || args.report === 'true')) {
-        return createSuccessResponse(id, report);
+        return createUserVisibleResponse(id, report);
     }
 
     // Completeness: check if config has the fields needed for current mode
@@ -1081,6 +1201,123 @@ async function pipelineNextBooking(id, criteria, dossierLimit, factletLimit) {
 // (still mcp_server-local until sourceQueue.js). See saveClient.js.
 const { pipelineSave } = require('./saveClient').createSaveHandler({ isHttpUrl });
 
+function bookingWindowStart() {
+    const now = new Date();
+    const e = VALUE_PROP.earliestBookingDate ? new Date(VALUE_PROP.earliestBookingDate) : null;
+    return e && e > now ? e : now;
+}
+
+async function pipelineMarkSent(id, args) {
+    const email = args && args.email ? String(args.email).trim().toLowerCase() : '';
+    const clientId = args && args.clientId ? String(args.clientId) : '';
+    if (!email && !clientId) {
+        return createErrorResponse(id, -32602, 'mark_sent requires email or clientId.');
+    }
+    // Match by explicit id, else by email CASE-INSENSITIVELY. SQLite `=` is case-sensitive, so a
+    // stored "Capke@AVMA.org" silently escaped a lowercased "capke@avma.org" match and stayed hot.
+    let clients;
+    if (clientId) {
+        clients = await prisma.client.findMany({ where: { id: clientId }, select: { id: true } });
+    } else {
+        const withEmail = await prisma.client.findMany({ where: { email: { not: null } }, select: { id: true, email: true } });
+        clients = withEmail.filter(c => String(c.email).trim().toLowerCase() === email);
+    }
+    // probe: read-only lookup for the gmail_send client gate -- writes nothing.
+    if (args.probe) return createSuccessResponse(id, JSON.stringify({ matched: clients.length }));
+    if (clients.length === 0) {
+        // Not an error: the recipient may not be a tracked client (manual email, cc, etc.).
+        return createSuccessResponse(id, JSON.stringify({ marked: 0, note: `no client matches ${email || clientId}` }, null, 2));
+    }
+    const ids = clients.map(c => c.id);
+    // Demote EVERY client at this address. Emailing an address reaches everyone at it, so all
+    // matching leedz are contacted and must go cold -- INCLUDING the duplicate rows the same org
+    // accumulates (the #1 cause of "I already emailed them but they're hot again"). The old
+    // "ambiguous -> skip" guard left those duplicates hot forever; over-demoting a shared inbox is
+    // far better than a contacted leed resurrecting. The email-level judge veto backs this up.
+    // Contacted = done (standing rule 2026-07-13): mark sent AND reset the dossier signal
+    // so the client drops out of the high-dossier bucket -- the user never wants to see a
+    // contacted leed resurface. The email-level judge veto keeps it out of hot; this keeps
+    // it out of the priority lists too.
+    await prisma.client.updateMany({
+        where: { id: { in: ids } },
+        data: { draftStatus: 'sent', sentAt: new Date(), dossierScore: 0, intelScore: 0 }
+    });
+    const bk = await prisma.booking.updateMany({
+        // NEVER touch paid history (2026-11-20: this flipped every 'booked' gig to cold).
+        where: { clientId: { in: ids }, shared: false, status: { notIn: ['booked'] } },
+        data: actedOnData('email_user')
+    });
+    logInfo(`mark_sent: ${email || clientId} -> ${ids.length} client(s) sent, ${bk.count} booking(s) reset out of hot.`);
+    return createSuccessResponse(id, JSON.stringify({ marked: ids.length, bookingsReset: bk.count }, null, 2));
+}
+
+async function markSentMany(id, clientIds) {
+    // "mark 1-5 sent": row numbers -> the last printed table's bookings -> their clients.
+    if (clientIds.every(s => /^\d+(-\d+)?$/.test(String(s).trim()))) {
+        const rows = clientIds.flatMap(s => { const [x, y] = String(s).split('-').map(Number); return y ? Array.from({ length: y - x + 1 }, (_, i) => x + i) : [x]; });
+        const missing = rows.filter(n => !LAST_ROWS.ids[n - 1]);
+        if (missing.length) return createErrorResponse(id, -32602, `Rows ${missing.join(', ')} are not in the last table shown. Show the table again, then mark by row.`);
+        const bks = await prisma.booking.findMany({ where: { id: { in: rows.map(n => LAST_ROWS.ids[n - 1]) } }, select: { clientId: true } });
+        clientIds = bks.map(b => b.clientId).filter(Boolean);
+    }
+    const lines = [];
+    for (const cid of [...new Set(clientIds.map(String))]) {
+        const r = await pipelineMarkSent(id, { clientId: cid });
+        const c = await prisma.client.findUnique({ where: { id: cid }, select: { name: true, company: true, email: true } }).catch(() => null);
+        const who = (c && (c.name || c.company || c.email)) || cid;
+        lines.push(`${who}: ${r.error ? 'ERROR ' + r.error.message : (/"marked": 0/.test(r.result.content[0].text) ? 'NOT FOUND' : 'marked contacted')}`);
+    }
+    return createUserVisibleResponse(id, `mark_sent ran for ${lines.length} client(s):\n` + lines.join('\n'));
+}
+
+async function draftOneBooking(bookingId, args) {
+    {
+        let booking = await prisma.booking.findUnique({
+            where: { id: bookingId },
+            include: { client: { select: { company: true, name: true } } }
+        });
+        if (!booking) return `NOT DRAFTED: no booking with id "${bookingId}".`;
+        // RESOLVE, DON'T REFUSE (2026-11-18). A client has several bookings: the past gig they
+        // paid for, and the upcoming one outreach is about. The chat model routinely grabs
+        // the past one (a lookup by client returns it first). The old guard refused and said
+        // "dismiss it instead" -- and the model OBEYED, dismissing Abigail Munson's real $500
+        // 2025 gig (and zeroing her scores) when the user only asked for a sample email.
+        // Now: if the given booking is before the window, draft for this client's own
+        // upcoming in-window booking. If there is none, say so and tell the model to change nothing.
+        if (booking.startDate && booking.startDate < bookingWindowStart()) {
+            const live = await prisma.booking.findFirst({
+                where: { clientId: booking.clientId, shared: false, status: { in: ['hot', 'brewing'] },
+                         startDate: { gte: bookingWindowStart() } },
+                orderBy: { startDate: 'asc' },
+                include: { client: { select: { company: true, name: true } } }
+            });
+            // No upcoming row: draft from the past gig itself (re-hire letter). Past clients
+            // ARE the CRM use case; refusing them was wrong.
+            if (live) {
+                logInfo(`enqueue: "${booking.title}" is past; drafting for this client's upcoming "${live.title}" (${live.startDate.toISOString().slice(0, 10)}) instead.`);
+                booking = live;
+                bookingId = live.id;
+            }
+        }
+        const bLabel = `${booking.title || bookingId} (${(booking.client && (booking.client.company || booking.client.name)) || 'no client'})`;
+        // SAMPLE (2026-11-20): same worker, same prompt, same LLM -- returns the exact
+        // draft instead of saving it / putting it in Gmail / marking contacted.
+        // ONE MECHANISM, RUN NOW, SHOWN NOW (2026-11-20): sample and real draft both run the
+        // worker inline and return the full email. Real = also saved + Gmail Drafts + contacted.
+        const { run } = require('./workers/DraftOutreachWorker');
+        const r = await run({ targetId: bookingId, input: JSON.stringify({ instructions: args.instructions || '' }) },
+                            args.preview ? { preview: true } : { pipelineSave, pipelineMarkSent });
+        const p = r.preview;
+        // DRAFTED means IN GMAIL. A Gmail failure is NOT IN GMAIL, never counted as drafted.
+        const head = args.preview ? 'SAMPLE DRAFT (nothing saved, nothing in Gmail)'
+                   : /Gmail draft FAILED/.test(r.summary || '') ? `NOT IN GMAIL: ${r.summary}`
+                   : `DRAFTED: ${r.summary}`;
+        return p ? `${head}\n\nTo: ${p.to}\nSubject: ${p.subject}\n\n${p.body}`
+                 : `NOT DRAFTED (${bLabel}): ${r.summary}`;
+    }
+}
+
+
 // ============================================================================
 // JUDGE -- extracted to judge.js
 // ============================================================================
@@ -1270,8 +1507,11 @@ async function computeWorkflowIntakeState() {
     const claimableSources = Object.values(sourceStore.counts().byChannel)
         .reduce((s, c) => s + (c.ready || 0), 0);
     const [liveFactlets, terminalAppliedFactletIds] = await Promise.all([
+        // Reason factlets are mined by MINE_REASON and never APPLY_FACTLET'd (the apply stage
+        // excludes them too), so counting them made the backlog grow forever and would flip
+        // the strategy to consume_factlets with nothing to consume (2026-11-28).
         prisma.factlet.findMany({
-            where: { createdAt: { gte: factletCutoff } },
+            where: { createdAt: { gte: factletCutoff }, NOT: { source: { startsWith: REASON_SOURCE_PREFIX } } },
             orderBy: { createdAt: 'desc' },
             select: { id: true }
         }),
@@ -1678,61 +1918,38 @@ async function pipelineEnqueue(id, args) {
     // chat model composing -- the in-process draft worker rewrites the Sample
     // Email from the dossier on the config `draft` model and puts the result in
     // the user's Gmail Drafts folder. The chat model composes NOTHING.
+    // BATCH (2026-11-21): "draft rows 36-40" = ONE call with bookingIds[]. The chat model made
+    // one call, then INVENTED an "ENQUEUED" table for 15 rows; zero drafts existed. One call,
+    // one server-written result per row -- nothing left for the model to make up.
     if (type === 'DRAFT_OUTREACH') {
-        let bookingId = String(args.bookingId || '').trim();
-        if (!bookingId) return createErrorResponse(id, -32602, 'enqueue DRAFT_OUTREACH requires bookingId.');
-        let booking = await prisma.booking.findUnique({
-            where: { id: bookingId },
-            include: { client: { select: { company: true, name: true } } }
-        });
-        if (!booking) return createErrorResponse(id, -32602, `enqueue: no booking with id "${bookingId}".`);
-        // RESOLVE, DON'T REFUSE (2026-11-18). A client has several bookings: the past gig they
-        // paid for, and the upcoming one outreach is about. The chat model routinely grabs
-        // the past one (a lookup by client returns it first). The old guard refused and said
-        // "dismiss it instead" -- and the model OBEYED, dismissing Abigail Munson's real $500
-        // 2025 gig (and zeroing her scores) when the user only asked for a sample email.
-        // Now: if the given booking is before the window, draft for this client's own
-        // upcoming in-window booking. If there is none, say so and tell the model to change nothing.
-        if (booking.startDate && booking.startDate < bookingWindowStart()) {
-            const live = await prisma.booking.findFirst({
-                where: { clientId: booking.clientId, shared: false, status: { in: ['hot', 'brewing'] },
-                         startDate: { gte: bookingWindowStart() } },
-                orderBy: { startDate: 'asc' },
-                include: { client: { select: { company: true, name: true } } }
-            });
-            if (!live) {
-                return createErrorResponse(id, -32602, `enqueue: "${booking.title || bookingId}" (${booking.startDate.toISOString().slice(0, 10)}) is past or before the BOOKING WINDOW (${VALUE_PROP.earliestBookingDate || 'today'}), and this client has no upcoming booking to draft for. Nothing to do. Do NOT dismiss, delete or change any booking -- just tell the user.`);
-            }
-            logInfo(`enqueue: "${booking.title}" is past; drafting for this client's upcoming "${live.title}" (${live.startDate.toISOString().slice(0, 10)}) instead.`);
-            booking = live;
-            bookingId = live.id;
+        let ids = [...new Set([].concat(args.bookingIds || [], args.bookingId || [], args.rows || []).map(s => String(s).trim()).filter(Boolean))];
+        if (!ids.length) return createErrorResponse(id, -32602, 'enqueue DRAFT_OUTREACH requires bookingIds[] (or bookingId).');
+        // Row numbers ("1", "2-5" expanded by the model or not) -> the last printed table's ids.
+        if (ids.every(s => /^\d+(-\d+)?$/.test(s))) {
+            const rows = ids.flatMap(s => { const [a, b] = s.split('-').map(Number); return b ? Array.from({ length: b - a + 1 }, (_, i) => a + i) : [a]; });
+            const missing = rows.filter(n => !LAST_ROWS.ids[n - 1]);
+            if (missing.length) return createErrorResponse(id, -32602, `Rows ${missing.join(', ')} are not in the last table shown. Show the table again (status, or the same find search), then draft by row.`);
+            ids = [...new Set(rows.map(n => LAST_ROWS.ids[n - 1]))];
         }
-        const bLabel = `${booking.title || bookingId} (${(booking.client && (booking.client.company || booking.client.name)) || 'no client'})`;
-        // SAMPLE (2026-11-20): same worker, same prompt, same LLM -- returns the exact
-        // draft instead of saving it / putting it in Gmail / marking contacted.
-        if (args.preview) {
-            const { run } = require('./workers/DraftOutreachWorker');
-            const r = await run({ targetId: bookingId, input: JSON.stringify({ instructions: args.instructions || '' }) }, { preview: true });
-            const p = r.preview;
-            return createSuccessResponse(id, p
-                ? `SAMPLE DRAFT (nothing saved, nothing in Gmail). Show it to the user EXACTLY as written, do not edit it:\n\nTo: ${p.to}\nSubject: ${p.subject}\n\n${p.body}`
-                : `No sample: ${r.summary}`);
+        const parts = [];
+        const rest = ids.splice(10);   // ~15s per draft; 10 per call stays under the client tool timeout
+        for (const bid of ids) {
+            try { parts.push(await draftOneBooking(bid, args)); }
+            catch (e) { parts.push(`NOT DRAFTED (${bid}): ${e.message}`); }
         }
-        const dup = await prisma.task.findFirst({
-            where: { type, targetType: 'Booking', targetId: bookingId, status: { in: ['ready', 'claimed'] } }
-        });
-        const input = JSON.stringify({ userOrdered: true, instructions: args.instructions || '' });
-        const row = dup
-            ? await prisma.task.update({ where: { id: dup.id }, data: { input } })
-            : await prisma.task.create({ data: { type, status: 'ready', targetType: 'Booking', targetId: bookingId, input } });
-        const cond = conductorStatus();
-        if (!(cond && cond.armed)) armConductor({ targetHot: 1 });
-        logInfo(`enqueue: user-ordered DRAFT_OUTREACH for ${bLabel} -> ${dup ? 'already queued' : 'queued'} [${row.id}].`);
-        return createSuccessResponse(id, JSON.stringify({
-            status: dup ? 'ALREADY_QUEUED' : 'ENQUEUED', taskId: row.id, type, booking: bLabel,
-            note: 'The draft worker rewrites the VALUE_PROP Sample Email from this client\'s dossier and puts the draft in the Gmail Drafts folder within moments.'
-        }, null, 2));
+        if (rest.length) parts.push(`NOT RUN YET (${rest.length} more): call again with bookingIds ${JSON.stringify(rest)}`);
+        const made = parts.filter(p => p.startsWith('DRAFTED') || p.startsWith('SAMPLE')).length;
+        const noGmail = parts.filter(p => p.startsWith('NOT IN GMAIL'));
+        const gmailLine = noGmail.length
+            ? `\nWARNING: ${noGmail.length} written but NOT in Gmail Drafts, clients NOT marked contacted. Reason: ${(noGmail[0].match(/Gmail draft FAILED \(([^)]*)\)/) || [])[1] || 'see below'}.`
+            : '';
+        return createUserVisibleResponse(id, `${made} of ${ids.length + rest.length} ${args.preview ? 'sampled' : 'in Gmail Drafts'}${rest.length ? ` (${rest.length} not run yet, see the end)` : ''}.${gmailLine}\n\n` + parts.join('\n\n==========\n\n'));
     }
+    return await enqueueClientTask(id, args, type);
+}
+
+
+async function enqueueClientTask(id, args, type) {
     // Resolve the target client: exact id wins; else substring match on
     // name/company/email (SQLite LIKE -- case-insensitive for ASCII).
     let client = null;
@@ -2047,7 +2264,7 @@ async function pipelinePlanTasksInner(id, args) {
             where: { type: 'DRILL_DOWN', status: { in: ['ready', 'claimed'] } }
         });
         if (openDrills > 0) {
-            for (const t of ['SCRAPE_SOURCE', 'DISCOVER_SOURCES', 'ENRICH_CLIENT', 'LAST_30_DAYS']) {
+            for (const t of ['SCRAPE_SOURCE', 'DISCOVER_SOURCES', 'ENRICH_CLIENT', 'FIND_CLIENT_SOURCES', 'DRILL_CONTAINER', 'LAST_30_DAYS']) {
                 suppressed.add(t);
             }
             console.error(`[plan] DRILL-FOCUS — ${openDrills} open DRILL_DOWN task(s); horizontal stages (scrape/discover/enrich/last30) suppressed this pass.`);
@@ -2086,12 +2303,18 @@ async function pipelinePlanTasksInner(id, args) {
         const doneTasks = await prisma.task.findMany({
             where: {
                 status: 'done',
-                type:   { in: ['SCRAPE_SOURCE', 'ENRICH_CLIENT', 'APPLY_FACTLET'] }
+                // DRILL_DOWN / DRILL_CONTAINER / MINE_REASON added (2026-11-28): a drill that
+                // completed a booking (email + zip + date) was never judged, so it sat brewing.
+                type:   { in: ['SCRAPE_SOURCE', 'ENRICH_CLIENT', 'APPLY_FACTLET', 'DRILL_DOWN', 'DRILL_CONTAINER', 'MINE_REASON'] }
             },
             orderBy: { finishedAt: 'desc' },
             take: 50
         });
         const judgeNeededInputs = [];
+        // A source already handed to an open judge (the immediate path in complete_task).
+        const judgingSources = new Set((await prisma.task.findMany({
+            where: { type: 'JUDGE_AFFECTED', status: { in: ['ready', 'claimed'] } }, select: { input: true }
+        })).map(t => (safeJsonParse(t.input || '{}') || {}).sourceTaskId).filter(Boolean));
         // Cross-entry dedup: several done worker tasks often name the SAME booking/client
         // (drill + apply + scrape all touching one org). Each source task still gets its own
         // JUDGE task (its judgedAt stamp requires one), but a booking/client is JUDGED by
@@ -2101,7 +2324,7 @@ async function pipelinePlanTasksInner(id, args) {
         const seenB = new Set(), seenC = new Set();
         for (const t of doneTasks) {
             const out = t.output ? safeJsonParse(t.output) : null;
-            if (!out || out.judgedAt) continue;
+            if (!out || out.judgedAt || judgingSources.has(t.id)) continue;
             const { clientIds: cIds, bookingIds: bIds } = extractAffectedIds(out);
             if (cIds.length === 0 && bIds.length === 0) continue;
             const novelC = cIds.filter(id => !seenC.has(id));
@@ -2535,6 +2758,25 @@ async function pipelinePlanTasksInner(id, args) {
                     select: { targetId: true }
                 });
                 const skipB = new Set(openDrill.map(t => t.targetId).filter(Boolean));
+                // PER-CLIENT CAP FOR CLIENT FIELDS (2026-11-28): the email belongs to the CLIENT,
+                // so a client with 3 bookings was drilled up to 3x6 times for one address (New
+                // Scene Live: 5 drills, same pages, same dead end). When every missing field is
+                // client-level, count and skip by client across all of its bookings.
+                const CLIENT_FIELDS = new Set(['client_email', 'client_email_generic']);
+                const drillBookingIds = [...drillCounts.keys(), ...skipB];
+                const bookingClient = new Map();
+                if (drillBookingIds.length) {
+                    for (const r of await prisma.booking.findMany({
+                        where: { id: { in: drillBookingIds } }, select: { id: true, clientId: true }
+                    })) bookingClient.set(r.id, r.clientId);
+                }
+                const clientDrillCounts = new Map();
+                for (const [bid, n] of drillCounts) {
+                    const c = bookingClient.get(bid);
+                    if (c) clientDrillCounts.set(c, (clientDrillCounts.get(c) || 0) + n);
+                }
+                const skipC = new Set([...skipB].map(b => bookingClient.get(b)).filter(Boolean));
+                const clientLevel = (nh) => nh.missing.length && nh.missing.every(m => CLIENT_FIELDS.has(m));
                 // Tiered attempt cap by closeness: closer bookings earn more tries.
                 const capFor = (n) => n <= 1 ? 6 : (n <= 2 ? 3 : 1);
                 // Two-tier container fit-gate. Vendor bookings minted by a DRILL_CONTAINER
@@ -2558,6 +2800,11 @@ async function pipelinePlanTasksInner(id, args) {
                     if ((await createBudget('DRILL_DOWN')).eff <= 0) break;
                     if (skipB.has(nh.bookingId)) continue;
                     if ((drillCounts.get(nh.bookingId) || 0) >= capFor(nh.missingCount)) continue;
+                    if (clientLevel(nh) && nh.clientId) {
+                        if (skipC.has(nh.clientId)) continue;
+                        if ((clientDrillCounts.get(nh.clientId) || 0) >= capFor(nh.missingCount)) continue;
+                        skipC.add(nh.clientId);
+                    }
                     const meta = nhMeta.get(nh.bookingId);
                     if (meta && typeof meta.source === 'string' && meta.source.startsWith('container:')) {
                         // UNDECIDED IS PERMANENT (2026-08-06): an unclear LLM verdict used to
@@ -2867,6 +3114,14 @@ async function pipelinePlanTasksInner(id, args) {
                     select: { targetId: true, status: true, input: true }
                 });
                 const skipUrls = planned.map(p => p.targetId).filter(Boolean);
+                // A scrape that FAILED in the last 24h without mark_source left no cooldown
+                // stamp, so the same URL was re-queued at once (2026-11-28: a 2018 reddit
+                // thread, reddit_blocked at 01:38, scraped again at 01:46). Skip those too.
+                for (const t of await prisma.task.findMany({
+                    where: { type: 'SCRAPE_SOURCE', status: { in: ['failed', 'cancelled'] },
+                        createdAt: { gte: new Date(Date.now() - 24 * 3600000) } },
+                    select: { targetId: true }
+                })) if (t.targetId) skipUrls.push(t.targetId);
                 // Is a browser-channel (fb/ig) scrape already queued or running?
                 const browserOpen = planned.some(p =>
                     (p.status === 'ready' || p.status === 'claimed') &&
@@ -2883,6 +3138,29 @@ async function pipelinePlanTasksInner(id, args) {
                 // regardless: it has a Tavily site:x.com fallback that works headless.
                 // Social demand (ig/tiktok/threads/x) also flows through LAST_30_DAYS.
                 // Sources come from the markdown-backed store (the URL is the key).
+                // CHANNEL CIRCUIT BREAKER (2026-11-28): reddit answered every read with a login
+                // wall / bot block (~3.5 worker-minutes each) and the reserved reddit slot kept
+                // re-queuing it. A channel whose last 3 scrapes in 24h ALL failed on access
+                // (blocked, login wall, browser unavailable) is skipped until one succeeds or
+                // the 24h window passes.
+                const ACCESS_FAIL_RE = /blocked|login_wall|browser_unavailable/i;
+                const recentScrapes = await prisma.task.findMany({
+                    where: { type: 'SCRAPE_SOURCE', status: { in: TASK_TERMINAL_STATUSES },
+                        finishedAt: { gte: new Date(Date.now() - 24 * 3600000) } },
+                    orderBy: { finishedAt: 'desc' },
+                    select: { input: true, status: true, error: true }
+                });
+                const byChannel = new Map();
+                for (const t of recentScrapes) {
+                    let ch = null;
+                    try { ch = JSON.parse(t.input || '{}').channel || null; } catch (_) {}
+                    if (!ch) continue;
+                    const arr = byChannel.get(ch) || [];
+                    if (arr.length < 3) arr.push(t.status === 'failed' && ACCESS_FAIL_RE.test(t.error || ''));
+                    byChannel.set(ch, arr);
+                }
+                const accessBlocked = [...byChannel].filter(([, a]) => a.length >= 3 && a.every(Boolean)).map(([c]) => c);
+                if (accessBlocked.length) logInfo(`scrape circuit breaker: skipping channel(s) ${accessBlocked.join(', ')} (last 3 scrapes in 24h all access-blocked)`);
                 const chromeScrape = CHROME_SCRAPE_ACTIVE === true;
                 // chromeScrape: keep exactly ONE fb/ig source in flight, planned AHEAD
                 // of the web picks (planned first -> earliest createdAt -> dispatched
@@ -2891,9 +3169,10 @@ async function pipelinePlanTasksInner(id, args) {
                 // Chrome continuously busy from boot -- recency sort alone buries
                 // 40 fb/ig sources behind ~280 never-scraped web sources -- while
                 // never piling up browser tasks or eating the web scrape slots.
-                const sources = (chromeScrape && !browserOpen)
+                const browserChannels = ['fb', 'ig'].filter(c => !accessBlocked.includes(c));
+                const sources = (chromeScrape && !browserOpen && browserChannels.length)
                     ? sourceStore.readySources({
-                          limit: 1, onlyChannels: ['fb', 'ig'], excludeUrls: skipUrls })
+                          limit: 1, onlyChannels: browserChannels, excludeUrls: skipUrls })
                     : [];
                 // PRIVATE-DEMAND RESERVATION (2026-08-10). readySources orders
                 // never-scraped-first, which sounds fair but starves the one channel that
@@ -2911,17 +3190,24 @@ async function pipelinePlanTasksInner(id, args) {
                 const redditOpen = planned.some(p =>
                     (p.status === 'ready' || p.status === 'claimed') &&
                     /"channel"\s*:\s*"reddit"/.test(p.input || ''));
-                if (!redditOpen && ckScrape.eff > sources.length) {
+                if (!redditOpen && !accessBlocked.includes('reddit') && ckScrape.eff > sources.length) {
                     sources.push(...sourceStore.readySources({
                         limit: 1, onlyChannels: ['reddit'], excludeUrls: skipUrls }));
                 }
                 sources.push(...sourceStore.readySources({
                     limit: Math.max(0, ckScrape.eff - sources.length),
-                    excludeChannels: ['fb', 'ig'],
+                    excludeChannels: ['fb', 'ig', ...accessBlocked],
                     excludeUrls: skipUrls
                 }));
                 for (const s of sources) {
                     if (scrapePlanned >= ckScrape.eff) break;
+                    // A stored source that now fails admission (competitor, marketplace,
+                    // banned, out of area) is benched, never scraped (urlLedger.js rule).
+                    const refusal = admissionHit(s, s.url, null);
+                    if (refusal) {
+                        sourceStore.markSource(s.url, { clientsFound: 0, failedReason: `admission_refused:${refusal}` });
+                        continue;
+                    }
                     const row = await createTask('SCRAPE_SOURCE', {
                         targetType: 'Source',
                         targetId:   s.url,
@@ -2957,8 +3243,14 @@ async function pipelinePlanTasksInner(id, args) {
             const AUDIT_MIN_READY = 3;      // fewer scrapeable sources than this = thin
             const AUDIT_WINDOW_DAYS = 14;   // no clients from the channel in this window = barren
             const health = sourceStore.channelHealth(AUDIT_WINDOW_DAYS);
+            // Open OR finished in the last 24h (2026-11-28): a barren channel was re-audited
+            // on every pass (rss, fb, ig, reddit: six discovery runs in 45 minutes, sources
+            // piling up while those channels kept yielding 0). One audit per channel per day.
             const openDisc = await prisma.task.findMany({
-                where: { type: 'DISCOVER_SOURCES', status: { in: ['ready', 'claimed'] } },
+                where: { type: 'DISCOVER_SOURCES', OR: [
+                    { status: { in: ['ready', 'claimed'] } },
+                    { createdAt: { gte: new Date(Date.now() - 24 * 3600000) } }
+                ] },
                 select: { input: true }
             });
             const openChannels = new Set(openDisc.map(t => {
@@ -2970,7 +3262,10 @@ async function pipelinePlanTasksInner(id, args) {
                 if (h.ready < AUDIT_MIN_READY) {
                     gaps.push({ ch, why: `only ${h.ready} source(s) ready to scrape `
                         + `(floor ${AUDIT_MIN_READY}; ${h.cooling} cooling, ${h.total} total)` });
-                } else if (h.foundInWindow === 0) {
+                } else if (h.foundInWindow === 0 && h.scrapedInWindow >= AUDIT_MIN_READY) {
+                    // Barren only once its sources were actually READ (2026-11-28): while drills
+                    // hold scrapes back, an unscraped channel showed 0 found and re-triggered
+                    // discovery every pass, piling up sources nobody read.
                     gaps.push({ ch, why: `${h.total} source(s) but 0 clients found in ${AUDIT_WINDOW_DAYS}d` });
                 }
             }
@@ -3204,11 +3499,6 @@ async function pipelineGetTask(id, args) {
 }
 
 // Earliest event date worth outreach: the later of NOW and VALUE_PROP '## BOOKING WINDOW'.
-function bookingWindowStart() {
-    const now = new Date();
-    const e = VALUE_PROP.earliestBookingDate ? new Date(VALUE_PROP.earliestBookingDate) : null;
-    return e && e > now ? e : now;
-}
 
 // mark_sent -- DETERMINISTIC outreach record. Called by the gmail send tool itself the moment
 // an email goes out OR a Gmail draft is created for the recipient -- a draft counts as consumed
@@ -3217,48 +3507,7 @@ function bookingWindowStart() {
 // and flips that client's live bookings OUT of the hot queue (shared=true, cold) -- the same
 // acted-on flag dismiss/share use. This is the "mark data consumed" step: emailed => reset => never
 // shown as hot again. Idempotent; a client already "sent" is left as-is (no double work).
-async function pipelineMarkSent(id, args) {
-    const email = args && args.email ? String(args.email).trim().toLowerCase() : '';
-    const clientId = args && args.clientId ? String(args.clientId) : '';
-    if (!email && !clientId) {
-        return createErrorResponse(id, -32602, 'mark_sent requires email or clientId.');
-    }
-    // Match by explicit id, else by email CASE-INSENSITIVELY. SQLite `=` is case-sensitive, so a
-    // stored "Capke@AVMA.org" silently escaped a lowercased "capke@avma.org" match and stayed hot.
-    let clients;
-    if (clientId) {
-        clients = await prisma.client.findMany({ where: { id: clientId }, select: { id: true } });
-    } else {
-        const withEmail = await prisma.client.findMany({ where: { email: { not: null } }, select: { id: true, email: true } });
-        clients = withEmail.filter(c => String(c.email).trim().toLowerCase() === email);
-    }
-    // probe: read-only lookup for the gmail_send client gate -- writes nothing.
-    if (args.probe) return createSuccessResponse(id, JSON.stringify({ matched: clients.length }));
-    if (clients.length === 0) {
-        // Not an error: the recipient may not be a tracked client (manual email, cc, etc.).
-        return createSuccessResponse(id, JSON.stringify({ marked: 0, note: `no client matches ${email || clientId}` }, null, 2));
-    }
-    const ids = clients.map(c => c.id);
-    // Demote EVERY client at this address. Emailing an address reaches everyone at it, so all
-    // matching leedz are contacted and must go cold -- INCLUDING the duplicate rows the same org
-    // accumulates (the #1 cause of "I already emailed them but they're hot again"). The old
-    // "ambiguous -> skip" guard left those duplicates hot forever; over-demoting a shared inbox is
-    // far better than a contacted leed resurrecting. The email-level judge veto backs this up.
-    // Contacted = done (standing rule 2026-07-13): mark sent AND reset the dossier signal
-    // so the client drops out of the high-dossier bucket -- the user never wants to see a
-    // contacted leed resurface. The email-level judge veto keeps it out of hot; this keeps
-    // it out of the priority lists too.
-    await prisma.client.updateMany({
-        where: { id: { in: ids } },
-        data: { draftStatus: 'sent', sentAt: new Date(), dossierScore: 0, intelScore: 0 }
-    });
-    const bk = await prisma.booking.updateMany({
-        where: { clientId: { in: ids }, shared: false },
-        data: actedOnData('email_user')
-    });
-    logInfo(`mark_sent: ${email || clientId} -> ${ids.length} client(s) sent, ${bk.count} booking(s) reset out of hot.`);
-    return createSuccessResponse(id, JSON.stringify({ marked: ids.length, bookingsReset: bk.count }, null, 2));
-}
+
 
 // ignore -- the user's PERMANENT BLACKLIST for a specific company or person
 // (2026-08-05, "no more Rivian"). Distinct from VALUE_PROP Banned Terms (product
@@ -3304,7 +3553,7 @@ async function pipelineIgnore(id, args) {
     const bIds = matches.map(m => m.id);
     const cIds = Array.from(new Set(matches.map(m => m.clientId).filter(Boolean)));
     if (bIds.length) {
-        await prisma.booking.updateMany({ where: { id: { in: bIds } }, data: actedOnData('dismissed') });
+        await prisma.booking.updateMany({ where: { id: { in: bIds }, status: { notIn: ['booked'] } }, data: actedOnData('dismissed') });
     }
     if (cIds.length) {
         await prisma.client.updateMany({ where: { id: { in: cIds } }, data: { dossierScore: 0, intelScore: 0 } });
@@ -3447,6 +3696,23 @@ async function pipelineCompleteTask(id, args) {
             finishedAt: new Date()
         }
     });
+    // JUDGE NOW (2026-11-28): a vertical worker that filled a booking's missing fields
+    // asks for a judge (needsJudge). Waiting for the next replan left it unjudged while
+    // the queue stayed busy; the hot leed is the point of the drill, so judge at once.
+    if (updated.status === 'done' && ['DRILL_DOWN', 'DRILL_CONTAINER', 'MINE_REASON'].includes(updated.type)) {
+        try {
+            const out = output ? safeJsonParse(output) : null;
+            if (out && out.needsJudge) {
+                const { clientIds, bookingIds } = extractAffectedIds(out);
+                if (clientIds.length || bookingIds.length) {
+                    await require('./db').createTaskRow('JUDGE_AFFECTED', {
+                        sessionId: updated.sessionId || null, targetType: 'none',
+                        input: { sourceTaskId: updated.id, clientIds, bookingIds }
+                    });
+                }
+            }
+        } catch (e) { logInfo(`complete_task immediate judge failed for ${updated.id}: ${e.message}`); }
+    }
     // Stamp the source worker Task as judged so pipelinePlanTasks does not
     // re-spawn JUDGE_AFFECTED for it on subsequent passes. Fires only after a
     // successful JUDGE_AFFECTED that carries input.sourceTaskId. Missing /
@@ -3558,6 +3824,7 @@ const { logSessionEvent, enforceSessionWatchdog, pipelineStartSession, pipelineR
 // helpers below are injected; everything else (prisma, response builders) the
 // module pulls in itself. See find.js.
 const { handleFind } = require('./find').createFindHandlers({
+    lastRows: LAST_ROWS,
     logInfo,
     summarizeToolArgs,
     enforceSessionWatchdog,
@@ -3729,7 +3996,7 @@ async function startMcpServer() {
     try { initScoringFingerprint(); }
     catch (e) { logError(`scoring fingerprint init error: ${e.message}`); }
 
-    const PORT = (PRECRIME_CONFIG.workers && PRECRIME_CONFIG.workers.port) || 5179;
+    const PORT = Number(process.env.PRECRIME_PORT) || (PRECRIME_CONFIG.workers && PRECRIME_CONFIG.workers.port) || 5179;   // env override: a test server beside a live one
     const HOST = '127.0.0.1';
 
     // HTTP Streamable MCP transport. Each POST carries one JSON-RPC request;
@@ -3760,6 +4027,17 @@ async function startMcpServer() {
                 // worker's MCP URL; tools/list uses it to advertise a pruned pipeline schema.
                 let scope = null;
                 try { scope = new URL(req.url, 'http://localhost').searchParams.get('scope'); } catch (_) {}
+                // ?task=<id> (2026-11-28): the conductor puts the worker's own task id on its
+                // connection URL. Workers (qwen) called save+completeTask / complete_task WITHOUT
+                // a taskId, so the task orphaned and the hunt re-ran. Fill it in when omitted.
+                let urlTask = null;
+                try { urlTask = new URL(req.url, 'http://localhost').searchParams.get('task'); } catch (_) {}
+                if (urlTask && request && request.method === 'tools/call' && request.params
+                    && request.params.arguments && typeof request.params.arguments === 'object') {
+                    const a = request.params.arguments;
+                    if (a.action === 'complete_task' && !a.taskId && !a.id) a.taskId = urlTask;
+                    if (a.completeTask && typeof a.completeTask === 'object' && !a.completeTask.taskId) a.completeTask.taskId = urlTask;
+                }
                 const response = await processJsonRpcRequest(request, scope);
 
                 // Echo or issue Mcp-Session-Id per Streamable HTTP spec.

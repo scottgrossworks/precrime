@@ -434,7 +434,7 @@ def cli_benchmark() -> None:
     queries = [
         "Anime Expo 2026 exhibitor list",
         "VidCon 2026 marketing director email",
-        "Los Angeles Convention Center upcoming events 2026",
+        "convention center upcoming events 2026",
     ]
     print("=" * 72)
     print("TAVILY_LEAN BENCHMARK")

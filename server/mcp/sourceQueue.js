@@ -127,7 +127,11 @@ async function verifyEvidenceUrl(url, options = {}) {
 // ============================================================================
 const SELLER_LIST_URL_SHAPES = [
     /find[-_]?(a[-_]?)?vendors?/i, /vendor[-_]?director(y|ies)/i, /vendor[-_]?list/i,
-    /preferred[-_]?vendors?/i, /wedding[-_]?vendors?/i, /\/vendors?(\/|$)/i, /\/suppliers?(\/|$)/i
+    /preferred[-_]?vendors?/i, /wedding[-_]?vendors?/i, /\/vendors?(\/|$)/i, /\/suppliers?(\/|$)/i,
+    // Social groups named for vendors (LAPartyVendors, ...): sellers promoting to each other (2026-11-28).
+    /\/groups\/[^\/?#]*vendors?/i,
+    // Vendor marketplaces list SELLERS for hire, never buyers, for every trade (2026-11-27).
+    /^https?:\/\/([a-z0-9-]+\.)*(thebash|gigsalad|thumbtack|bark)\.com(\/|$)/i
 ];
 
 function admissionHit(entry, url, pageText) {
@@ -346,7 +350,7 @@ async function pipelineImportSources(id) {
     }, null, 2));
 }
 
-    return { isHttpUrl, pipelineNextSource, pipelineMarkSource, pipelineAddSources, pipelineImportSources };
+    return { isHttpUrl, admissionHit, pipelineNextSource, pipelineMarkSource, pipelineAddSources, pipelineImportSources };
 }
 
 module.exports = { createSourceQueue };

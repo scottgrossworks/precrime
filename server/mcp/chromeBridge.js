@@ -85,11 +85,10 @@ function toolText(rpc) {
 
 // One browse at a time: chain every call onto this promise.
 let _queue = Promise.resolve();
-// The ONE tab PRECRIME works in (opened in the background on first use, reused after).
-let _workTab = null;
 
 async function _browse(url, contentArgs) {
     let sid = null;
+    let tabId = null;
     try {
         const init = await bridgePost(null, {
             jsonrpc: '2.0', id: 1, method: 'initialize',
@@ -102,8 +101,8 @@ async function _browse(url, contentArgs) {
         // BACKGROUND TAB (2026-11-18). Every navigate used to ACTIVATE the tab and focus the
         // window, so each PRECRIME fetch yanked the cursor out of whatever the user was
         // typing -- and it navigated the user's ACTIVE tab, replacing their page. Now PRECRIME
-        // opens ONE dedicated window the first time (background: true = never focused) and
-        // reuses that tab for every fetch. The user's own tabs are never touched.
+        // opens its own window (background: true = never focused). The user's own tabs are
+        // never touched.
         const navTo = async (args) => {
             const r = await bridgePost(sid, {
                 jsonrpc: '2.0', id: 2, method: 'tools/call',
@@ -117,21 +116,17 @@ async function _browse(url, contentArgs) {
             }
             return info;
         };
-        let info;
-        if (_workTab) {
-            try { info = await navTo({ tabId: _workTab }); }
-            catch (_) { _workTab = null; }   // user closed the PRECRIME window -- open a fresh one
-        }
-        if (!_workTab) {
-            info = await navTo({ newWindow: true });
-            _workTab = info.tabs && info.tabs[0] && info.tabs[0].tabId;
-            if (!_workTab) throw new Error('navigate: bridge did not return a tab id');
-        }
+        // OPEN, READ, CLOSE (2026-11-29). Reusing one tab leaked a new window every time the
+        // reuse navigate failed, so Chrome filled with dozens of windows. Each fetch now opens
+        // its own background window and the finally block closes it after the page is read.
+        const info = await navTo({ newWindow: true });
+        tabId = info.tabs && info.tabs[0] && info.tabs[0].tabId;
+        if (!tabId) throw new Error('navigate: bridge did not return a tab id');
         // Give the page a moment to render before extracting text.
         await new Promise(r => setTimeout(r, 2000));
         const content = await bridgePost(sid, {
             jsonrpc: '2.0', id: 3, method: 'tools/call',
-            params: { name: 'chrome_get_web_content', arguments: { ...(contentArgs || { textContent: true }), tabId: _workTab, background: true } }
+            params: { name: 'chrome_get_web_content', arguments: { ...(contentArgs || { textContent: true }), tabId, background: true } }
         });
         if (content.json && content.json.error) throw new Error(`get_content: ${content.json.error.message}`);
         // HTML mode (web search) needs the whole page to parse result links; text mode stays capped.
@@ -139,6 +134,15 @@ async function _browse(url, contentArgs) {
         const text = contentArgs && contentArgs.htmlContent ? raw : raw.slice(0, MAX_TEXT_CHARS);
         return { ok: true, url, text };
     } finally {
+        // Close the tab this fetch opened (its window goes with it), success or failure.
+        if (sid && tabId) {
+            try {
+                await bridgePost(sid, {
+                    jsonrpc: '2.0', id: 4, method: 'tools/call',
+                    params: { name: 'chrome_close_tabs', arguments: { tabIds: [tabId] } }
+                });
+            } catch (e) { console.error(`[browse] could not close tab ${tabId}: ${e.message}`); }
+        }
         // Always release the bridge session so background workers can connect.
         if (sid) {
             try {
@@ -165,7 +169,7 @@ async function releaseBridge() {
 }
 
 // Pacing wrapper: cooldown check -> jittered same-domain gap -> fetch -> block scan.
-async function _pacedBrowse(url, contentArgs) {
+async function _pacedBrowse(url, contentArgs, enqueuedAt) {
     const domain = _domainOf(url);
     const st = _domainState.get(domain) || { lastHitAt: 0, coolUntil: 0 };
     _domainState.set(domain, st);
@@ -175,6 +179,12 @@ async function _pacedBrowse(url, contentArgs) {
     }
     const gap = PACING_MS * (0.7 + Math.random() * 0.6);   // ±30% jitter
     const wait = st.lastHitAt + gap - Date.now();
+    // QUEUE DEADLINE: the caller (a worker tool call) gives up at 60s. If this request
+    // cannot start in time, refuse it now; running it anyway helps no one and makes
+    // every later caller wait behind it.
+    if (enqueuedAt && Date.now() - enqueuedAt + Math.max(0, wait) > QUEUE_WAIT_MAX_MS) {
+        return { ok: false, url, error: 'browser queue busy (other workers are using Chrome) -- skip this lookup and work with what you have' };
+    }
     if (wait > 0) await new Promise(r => setTimeout(r, wait));
     st.lastHitAt = Date.now();
     const r = await _browse(url, contentArgs);
@@ -231,8 +241,18 @@ async function searchWeb(query, max) {
     return { ok: true, query, results: parseDdg(r.text, n) };
 }
 
+// QUEUE DEADLINE (2026-11-27). Worker tool calls time out at 60s, but a request still sitting
+// in this queue used to run anyway once its turn came: nobody was waiting for it, and every
+// later caller waited behind it. Two drills searching the same paced domain snowballed into
+// 60s timeouts on every call. A request that cannot START within QUEUE_WAIT_MAX_MS (its
+// queue wait plus the pacing gap it still needs) is refused instead, so the queue only ever
+// holds calls someone is still waiting on.
+const QUEUE_WAIT_MAX_MS = 45000;   // queue wait + pacing wait; + a normal fetch stays under the 60s tool timeout
 function browseUrlWith(url, contentArgs) {
-    const run = _queue.then(() => _pacedBrowse(url, contentArgs)).catch(e => ({
+    const enqueuedAt = Date.now();
+    const run = _queue.then(() => {
+        return _pacedBrowse(url, contentArgs, enqueuedAt);
+    }).catch(e => ({
         ok: false, url,
         error: /ECONNREFUSED|fetch failed/i.test(e.message)
             ? 'mcp-chrome bridge not running (start Chrome with the mcp-chrome extension + mcp-chrome-bridge)'

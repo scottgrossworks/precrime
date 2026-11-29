@@ -16,7 +16,7 @@ Exactly 2-3 sentences. No more.
 2. Never mention the product in the factlet. The factlet is intelligence -- the composer connects it to the product later.
 3. Only broadly applicable findings. Client-specific intel goes in the client's dossier, not a factlet.
 4. Two articles about the same story produce ONE factlet. Check existing factlets before creating.
-5. Source must be the live URL that proves the claim. `pipeline.save` rejects dead URLs, homepage redirects, and pages that do not mention the factlet terms/year.
+5. Source must be the live URL that proves the claim. `precrime__pipeline action "save"` rejects dead URLs, homepage redirects, and pages that do not mention the factlet terms/year.
 
 ## Good Example
 

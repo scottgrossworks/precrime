@@ -76,7 +76,7 @@ This skill assumes the caller has already obtained user approval (interactive vi
 
 `share_booking(mode:"post")` already writes `leedId`, `sharedAt`, `sharedTo: "leedz_api"`, and returns the leed to `cold` server-side. Do not write these fields by hand from the LLM.
 
-For `email_share` or `email_user` paths (gmail-based, no marketplace post), record the share via the Client-rooted `bookings[]` patch. `pipeline.save`'s `id` is the CLIENT id; the Booking goes inside `patch.bookings[]`. The server auto-mirrors `Client.draftStatus="sent"` + `Client.sentAt=<now>` whenever it sees a Booking returned to `cold` after a share with `sharedTo` in `{ "email_share", "email_user" }`, so you do NOT have to write the Client marker by hand:
+For `email_share` or `email_user` paths (gmail-based, no marketplace post), record the share via the Client-rooted `bookings[]` patch. `precrime__pipeline action "save"`'s `id` is the CLIENT id; the Booking goes inside `patch.bookings[]`. The server auto-mirrors `Client.draftStatus="sent"` + `Client.sentAt=<now>` whenever it sees a Booking returned to `cold` after a share with `sharedTo` in `{ "email_share", "email_user" }`, so you do NOT have to write the Client marker by hand:
 
 ```
 precrime__pipeline({ action: "save", id: clientId, judge: false, patch: {

@@ -13,8 +13,9 @@
 // (wedding, birthday, quinceanera, mitzvah, shower, graduation...) is the ideal client
 // for ANY vendor -- a one-to-one booking beats working a booth at someone else's event.
 // Private occasions dominate the rotation ~3:1 over general/institutional topics, and
-// use demand-side phrasing ("<occasion> planning <geo>": hosts mid-plan) while general
-// topics use supply-side phrasing ("<occasion> vendors <geo>").
+// use demand-side phrasing ("<occasion> planning <geo>": hosts mid-plan). General topics
+// use it too (2026-11-28): "<occasion> vendors <geo>" returned vendor promo posts (a DJ's
+// "Holiday party season is coming up!" tweet became a client).
 //
 // nextTopic() rotates one topic per call via a module-local counter. LAST_30_DAYS is
 // serialized (limit 1), so the planner's Stage-8 for-loop only ever runs at i=0 -- a bare
@@ -56,10 +57,10 @@ const L30D_TOPICS = (() => {
     PRIVATE_OCCASIONS.forEach((occ, i) => {
         out.push(withGeo(`${occ} planning`));
         if (i % 3 === 2 && gi < GENERAL_OCCASIONS.length) {
-            out.push(withGeo(`${GENERAL_OCCASIONS[gi++]} vendors`));
+            out.push(withGeo(`${GENERAL_OCCASIONS[gi++]} planning`));
         }
     });
-    while (gi < GENERAL_OCCASIONS.length) out.push(withGeo(`${GENERAL_OCCASIONS[gi++]} vendors`));
+    while (gi < GENERAL_OCCASIONS.length) out.push(withGeo(`${GENERAL_OCCASIONS[gi++]} planning`));
     return out;
 })();
 

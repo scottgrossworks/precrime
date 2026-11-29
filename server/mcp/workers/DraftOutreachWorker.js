@@ -20,6 +20,9 @@
 
 const { prisma } = require('../db');
 const { RUNTIME_CONFIG, VALUE_PROP } = require('../runtime');
+// The seller's trade and first name, from VALUE_PROP (THE PRODUCT). Nothing here is per-user.
+const TRADE_WORD = String((VALUE_PROP && VALUE_PROP.trade) || 'events').trim().toLowerCase();
+const SELLER_FIRST = (String((VALUE_PROP && VALUE_PROP.seller) || '').trim().match(/^[A-Za-z][A-Za-z'-]+/) || [''])[0];
 const { llmComplete, isGenericEmail } = require('../factlets');
 const { fillPrompt } = require('../promptLoader');
 const DRAFT_PROMPT = require('./DRAFT_PROMPT.json');   // prompt text: edit the JSON, not this file
@@ -35,8 +38,23 @@ async function createGmailDraft(to, subject, bodyText) {
         const r = await fetch(TOKEN_URL, { signal: AbortSignal.timeout(3000) });
         if (r.ok) token = ((await r.json()) || {}).token || null;
     } catch (_) {}
-    if (!token) return { ok: false, why: 'no gmail token on :7000 (is the Gmail MCP running / authorized?)' };
-    const mime = [`To: ${to}`, `Subject: ${subject}`, 'Content-Type: text/plain; charset=utf-8', '', bodyText].join('\r\n');
+    const FIX = 'Gmail authorization expired or missing: click Authorize Gmail in the Leedz extension, then draft these rows again';
+    if (!token) return { ok: false, why: FIX };
+    // WRONG-ACCOUNT GATE (2026-11-22): the :7000 token is whichever Google account last clicked
+    // Authorize Gmail. Drafts landed in a personal account while the seller watched an empty
+    // business Drafts folder. Draft only into the VALUE_PROP **Email:** account.
+    const want = String((VALUE_PROP && VALUE_PROP.email) || '').trim().toLowerCase();
+    if (want) {
+        let got = '';
+        try {
+            const p = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile',
+                { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(10000) });
+            if (p.status === 401 || p.status === 403) return { ok: false, why: FIX };
+            got = String(((await p.json()) || {}).emailAddress || '').toLowerCase();
+        } catch (e) { return { ok: false, why: `gmail profile check failed: ${e.message}` }; }
+        if (got !== want) return { ok: false, why: `Gmail is authorized as ${got || 'an unknown account'}, not ${want}: click Authorize Gmail in the Leedz extension, sign in as ${want}, then draft these rows again` };
+    }
+    const mime = [`To: ${to}`, `Subject: ${subject}`, 'Content-Type: text/plain; charset=utf-8', '', String(bodyText).replace(/\r?\n/g, '\r\n')].join('\r\n');
     const raw = Buffer.from(mime, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     try {
         const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/drafts', {
@@ -45,7 +63,7 @@ async function createGmailDraft(to, subject, bodyText) {
             body: JSON.stringify({ message: { raw } }),
             signal: AbortSignal.timeout(10000)
         });
-        if (!res.ok) return { ok: false, why: `gmail api ${res.status}` };
+        if (!res.ok) return { ok: false, why: res.status === 401 || res.status === 403 ? FIX : `gmail api ${res.status}` };
         return { ok: true };
     } catch (e) {
         return { ok: false, why: e.message };
@@ -102,7 +120,7 @@ async function run(task, deps) {
     // Procedural outreach-ready gate (skips are normal, not failures).
     if (!client.email) return { status: 'done', output: out('skip: no direct email', clientId), summary: `draft "${label}": skip, no direct email` };
     if (isGenericEmail(client.email)) return { status: 'done', output: out('skip: generic email', clientId), summary: `draft "${label}": skip, generic inbox ${client.email}` };
-    if (client.draftStatus === 'sent' || client.sentAt) return { status: 'done', output: out('skip: already contacted', clientId), summary: `draft "${label}": skip, already contacted` };
+    if (!deps.preview && (client.draftStatus === 'sent' || client.sentAt)) return { status: 'done', output: out('skip: already contacted', clientId), summary: `draft "${label}": skip, already contacted` };
 
     const isoDate = booking.startDate ? new Date(booking.startDate).toISOString().slice(0, 10) : '';
     // Anniversary re-book (Stage 1, 2026-08-09): a PAST booking means this is a
@@ -127,85 +145,206 @@ async function run(task, deps) {
     // and sent even a $1,250 repeat customer down the seasonal path. Look up the real
     // past job and pitch THAT.
     const priorJobs = await prisma.booking.findMany({
-        where: { clientId, totalAmount: { gt: 0 }, startDate: { lt: new Date() } },
+        // A 'booked' gig with no amount on record (calendar/Gmail imports: "Drop-in Circle
+        // Meeting", "VIC Seniors Party") IS a gig he worked. Only tips are not.
+        where: { clientId, startDate: { lt: new Date() }, OR: [{ totalAmount: { gt: 0 } }, { status: 'booked' }] },
         orderBy: { startDate: 'desc' },
-        select: { title: true, startDate: true, totalAmount: true }
+        select: { title: true, startDate: true, totalAmount: true, location: true, status: true }
     });
+    const isJob = (b) => !/\btip\b/i.test(b.title || '') &&
+        (b.totalAmount == null || Number(b.totalAmount) === 0 ? b.status === 'booked' : Number(b.totalAmount) >= 26);
     const lifetime = priorJobs.reduce((n, b) => n + Number(b.totalAmount || 0), 0);
-    const lastJob = priorJobs.find(b => Number(b.totalAmount || 0) >= 26) || priorJobs[0] || null;
-    const hasRealPriorJob = lifetime >= 26 && !!lastJob;
+    const lastJob = priorJobs.find(isJob) || priorJobs[0] || null;
+    const hasRealPriorJob = !!lastJob && isJob(lastJob);
     const isRehire = hasRealPriorJob;
-    // Seasonal windows keyed off the booking's target month -- the occasions a buyer
-    // in that part of the year is actually planning for. Generic to any event trade.
+    // Salutation is CODE (2026-11-20): "Hi tduke," / "Dear A," came from junk names.
+    const nm = String(client.name || '').trim();
+    // An org name is not a person: "Dear City," (City of Los Angeles), "Dear The," (The Los
+    // Angeles Mission), "Dear SoCal," (a Reddit post title), "Dear Topps," -> "Hello,". 2026-11-22.
+    const isOrgName = /[@\d?!:]/.test(nm) || /^the\s/i.test(nm) || nm.split(/\s+/).length > 3 ||
+        (client.company && nm.toLowerCase() === String(client.company).trim().toLowerCase());
+    const first = isOrgName ? '' : (nm.split(/\s+/)[0] || '');
+    const salutation = first.length >= 2 ? `Dear ${first.charAt(0).toUpperCase()}${first.slice(1)},` : 'Hello,';
+    // FIXED-TEMPLATE DRAFT (2026-11-20). The model kept rewriting the seller's sentences
+    // into "AI slop" ("turn guests into stars", "instead of just a memory") and inventing
+    // facts ("Simon Law Group" on Snapchat's email, 2019 stated as 2021). So the model now
+    // writes ONLY the first paragraph. Every other line of the Sample Email is pasted
+    // VERBATIM, then the Signature. Sample lines (blank lines dropped by the parser):
+    //   [0] salutation (code)  [1] first paragraph (model)  [2..] the seller's fixed text.
+    const sampleLines = String(tpl).split('\n').map(l => l.trim()).filter(l => l && !/^-{3,}$/.test(l));   // drop the markdown --- divider
+    const sampleP1 = sampleLines[1] || '';
+    let fixedRest = sampleLines.slice(2).join('\n\n');
+    if (!isRehire) fixedRest = fixedRest.replace(/\banother\b/i, 'a');   // "Let's book another party" needs a first one
+    // WHEN, SAID LIKE A PERSON, BY CODE: "last December" only for last year.
+    let pastEvent = null;
+    if (isRehire && lastJob && lastJob.startDate) {
+        const d = new Date(lastJob.startDate), yrs = new Date().getFullYear() - d.getUTCFullYear();
+        const mon = d.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' });
+        const when = yrs <= 0 ? `this ${mon}` : yrs === 1 ? `last ${mon}` : yrs <= 3 ? 'a couple years ago' : 'a few years ago';
+        const t = String(lastJob.title || '');
+        // Payment-record titles ("$200 visit", "Re-engagement: X (tip)") are not event names:
+        // say the trade instead. Trade comes from VALUE_PROP, never a hardcoded word.
+        const what = /commission/i.test(t) ? `a commissioned ${TRADE_WORD.replace(/s$/, "")} piece`
+                   : /\$|visit|square|re-engagement|\bgig\b|\btip\b/i.test(t) || t.toLowerCase().includes(TRADE_WORD) ? TRADE_WORD : t;
+        const place = lastJob.location && !/\d/.test(lastJob.location) ? lastJob.location : null;
+        pastEvent = { what, when, ...(place ? { venueWhereItHappened: place } : {}) };
+    }
+    // Company: the record's, else the email's own domain ("cwatts@snapchat.com" -> snapchat).
+    const FREE_MAIL = /^(gmail|googlemail|yahoo|ymail|rocketmail|hotmail|outlook|live|msn|icloud|me|mac|aol|comcast|att|sbcglobal|verizon|cox|charter|earthlink|bellsouth|frontier|roadrunner|protonmail|proton|gmx|mail|zoho)$/i;
+    const domLabel = (String(client.email || '').split('@')[1] || '').split('.')[0] || '';
+    const company = client.company || (domLabel && !FREE_MAIL.test(domLabel)
+        ? domLabel.charAt(0).toUpperCase() + domLabel.slice(1) : null);   // "amwins" -> "Amwins"
+    const companyIsFromEmail = !client.company && !!company;
+    let instr = '';
+    try { instr = String(JSON.parse(task.input || '{}').instructions || '').trim(); } catch (_) {}
+    const isPrediction = /^\s*PREDICTED\b/i.test(booking.description || '') || /^square:forward/.test(booking.source || '');
+    // PRICE IS CODE, NOT LLM: re-hire = what they paid last time; else the standard rate.
+    const stdRate = ((String((VALUE_PROP && VALUE_PROP.rate) || '').match(/\$\d[\d,]*(\/hr)?/) || [])[0]) || '';
+    const paidBefore = isRehire && lastJob ? Number(lastJob.totalAmount || 0) : 0;
+    const priceToQuote = paidBefore > 0 ? `same as last time, $${paidBefore}` : stdRate;
+    // Occasions are phrased to finish Scott's sentence "are you planning a party of your own this
+    // year, <occasions>?" No religion-specific holidays (Hanukkah, Purim, Passover, High Holy Days):
+    // nothing in a client record says which a person observes. 2026-11-27.
     const SEASONS = [
-        { months: [1, 2],   name: 'late winter',   occasions: "Valentine's Day, Presidents Day weekend, Mardi Gras, Purim" },
-        { months: [3, 4],   name: 'spring',        occasions: 'Easter and Passover, spring break parties, proms, Cinco de Mayo' },
-        { months: [5, 6],   name: 'late spring',   occasions: "Mother's Day, graduations, Father's Day, end-of-school and summer kickoff parties" },
-        { months: [7, 8],   name: 'summer',        occasions: '4th of July, summer backyard parties, reunions, back-to-school events' },
-        { months: [9, 10],  name: 'fall',          occasions: 'Halloween, fall festivals and carnivals, Rosh Hashanah and Yom Kippur, Oktoberfest' },
-        { months: [11, 12], name: 'the holidays',  occasions: "Friendsgiving and Thanksgiving, Hanukkah, Christmas and holiday parties, New Year's Eve" }
+        { months: [1, 2],   name: 'late winter',   occasions: "for your company, Valentine's Day or a birthday" },
+        { months: [3, 4],   name: 'spring',        occasions: 'for your company, a spring party or a prom' },
+        { months: [5, 6],   name: 'late spring',   occasions: 'for your company, a graduation or a summer kickoff' },
+        { months: [7, 8],   name: 'summer',        occasions: 'for your company, a backyard party or a reunion' },
+        { months: [9, 10],  name: 'fall',          occasions: 'for your company, Halloween or a fall festival' },
+        { months: [11, 12], name: 'the holidays',  occasions: "for your company, Christmas or New Year's Eve" }
     ];
-    const targetMonth = (booking.startDate ? new Date(booking.startDate) : new Date()).getUTCMonth() + 1;
+    // TODAY's season, never the booking's: re-engagement rows carry placeholder dates a year
+    // out (2027-02-28 -> "Mardi Gras" emails sent in November). 2026-11-22.
+    const targetMonth = new Date().getMonth() + 1;
     const season = SEASONS.find(s => s.months.includes(targetMonth)) || SEASONS[0];
-    const isSeasonal = !isRehire && !booking.sourceUrl;   // no real prior job AND no scraped event of their own
-    // Booker template family (2026-08-14, build item #6): clientClass='booker'
-    // switches the rewrite mandate to the roster pitch. Same skeleton, same
-    // seller facts, different ask -- see DRAFT_PROMPT.bookerRule.
     const isBooker = client.clientClass === 'booker';
+    // A REAL dated upcoming event (not a re-engagement placeholder, not a prediction) is the
+    // pitch itself: "Star Wars Celebration in April", not "is a spring party on the calendar".
+    const upcomingEvent = (!isRehire && !isPrediction && booking.startDate && new Date(booking.startDate) > new Date() &&
+        !/^\s*re-?engagement\b/i.test(booking.title || '') && booking.title)
+        ? { name: String(booking.title).trim(), month: new Date(booking.startDate).toLocaleString('en-US', { month: 'long', timeZone: 'UTC' }) }
+        : null;
+    // TIPPERS ARE LEADS (Scott, 2026-11-27): a tipper met the seller as a guest at someone else's
+    // party. The email must say so, obliquely: "It's been a year since we partied together", then
+    // invite them to book for their own party. The old "seasonal" letter said nothing about who
+    // they are or why they were written to. When is CODE, from the date of that meeting.
+    let metWhen = null;
+    if (!isRehire && !upcomingEvent && lastJob && lastJob.startDate) {
+        const months = (Date.now() - new Date(lastJob.startDate).getTime()) / (30.44 * 86400000);
+        metWhen = months < 10 ? 'a few months' : months < 18 ? 'a year' : months < 30 ? 'a couple of years' : 'a few years';
+    }
+    // No past meeting, no hire, no event of their own: nothing true to say. Not drafted.
+    if (!isRehire && !upcomingEvent && !metWhen && !isBooker) {
+        return { status: 'done', output: out('not drafted: no reason to write (never met, never hired, no upcoming event)', clientId),
+                 summary: `draft "${label}": not drafted -- no reason to write: never met, never hired, no upcoming event` };
+    }
+    const facts = {
+        ...(upcomingEvent ? { upcomingEvent } : {}),
+        ...(metWhen ? { metAtSomeoneElsesParty: { when: metWhen } } : {}),
+        contactFirstName: first || null,
+        company,
+        ...(companyIsFromEmail ? { companyNote: 'taken from their email domain: write it as the name a person says ("Snapchat"), never a domain ("vic-la.org"); if it does not read as a name, leave it out' } : {}),
+        pastEvent,
+        season: season.name,
+        thisYearIsAGuess: isPrediction,
+        ...(instr ? { priceToQuote } : {})
+    };
+    const kindLine = [isRehire ? fillPrompt(DRAFT_PROMPT.rehireRule, { trade: TRADE_WORD })
+                    : upcomingEvent ? fillPrompt(DRAFT_PROMPT.eventRule, { trade: TRADE_WORD })
+                    : metWhen ? fillPrompt(DRAFT_PROMPT.tipperRule, { metWhen, season: season.name, seasonOccasions: season.occasions })
+                    : '',
+                      isBooker ? DRAFT_PROMPT.bookerRule : ''].filter(Boolean).join('\n');
     const prompt = fillPrompt(DRAFT_PROMPT.lines, {
-        trade:       (VALUE_PROP && VALUE_PROP.trade) || 'events',
-        rehireLine:  isRehire ? fillPrompt(DRAFT_PROMPT.rehireRule, {
-                         pastTitle: (lastJob && lastJob.title) || 'their event',
-                         pastDate:  (lastJob && lastJob.startDate) ? new Date(lastJob.startDate).toISOString().slice(0, 10) : '' })
-                   : isSeasonal ? fillPrompt(DRAFT_PROMPT.seasonalRule, { season: season.name, seasonOccasions: season.occasions })
-                   : '',
-        bookerLine:  isBooker ? DRAFT_PROMPT.bookerRule : '',
-        sampleEmail: tpl,
-        styleRules:  (VALUE_PROP && VALUE_PROP.styleRules) || '- Write about the client and their guests, not the seller.',
-        // The user's in-session instructions, verbatim (2026-11-20). They override everything.
-        userInstructions: (() => { try { return JSON.parse(task.input || '{}').instructions || 'none'; } catch (_) { return 'none'; } })(),
-        // Synthesis inputs (2026-11-18): the drafter used to see only the sample email and
-        // a record title, so it could only fill in blanks. It now gets today's date (the
-        // "why now"), what the seller actually offers, and the real past job.
-        today:       new Date().toISOString().slice(0, 10),
-        sellerFacts: JSON.stringify({
-            pitch: String((VALUE_PROP && VALUE_PROP.pitch) || '').replace(/\*\*/g, '').slice(0, 500),
-            whyUs: ((VALUE_PROP && VALUE_PROP.whyUs) || []).slice(0, 5),
-            rate:  (VALUE_PROP && VALUE_PROP.rate) || ''
-        }),
-        leadData:    JSON.stringify({
-            contactName: client.name, company: client.company, email: client.email,
-            clientClass: client.clientClass || 'host',
-            event: booking.title, date: isoDate, location: booking.location,
-            // A forward re-engagement booking is OUR GUESS from their history, not a gig.
-            eventIsPrediction: /^\s*PREDICTED\b/i.test(booking.description || '') || /^square:forward/.test(booking.source || ''),
-            lastJob: lastJob ? { title: lastJob.title, date: new Date(lastJob.startDate).toISOString().slice(0, 10),
-                                 paid: Number(lastJob.totalAmount || 0) } : null,
-            dossierTail: String(client.dossier || '').slice(-1200)
-        })
+        trade: TRADE_WORD,
+        today: new Date().toISOString().slice(0, 10),
+        sampleP1, facts: JSON.stringify(facts), kindLine,
+        userInstructions: instr || 'none'
     });
 
-    const raw = await llmComplete(prompt, RUNTIME_CONFIG, 900, 'draft');
+    // CODE GATE on the model's subject + paragraph. One rewrite; still broken = NOT DRAFTED.
+    const squash = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const factText = squash(JSON.stringify({ ...facts, companyNote: undefined }) + ' ' + instr + ' ' + (VALUE_PROP && VALUE_PROP.trade || ''));
+    const OK_CAPS = new Set((`i dear ${TRADE_WORD} ${TRADE_WORD.replace(/s$/, '')} party parties holiday holidays event events season year years ` +
+        'celebration team staff office birthday wedding another your this the for and with when new eve christmas hanukkah chanukah ' +
+        'thanksgiving friendsgiving halloween easter passover valentine valentines purim mardi gras posadas las navidad kwanzaa ' +
+        'january february march april may june july august september october november december ' +
+        'monday tuesday wednesday thursday friday saturday sunday live').split(' '));
+    const breaks = (t) => {
+        const v = [];
+        const s = String(t);
+        const body = s.replace(/^SUBJECT:.*$/im, '');
+        const bad = s.match(/\bI'd (be delighted|love|be happy)\b|\bI would love\b|\bI want\b|\bI'll\b|\bpencil\b/gi);
+        if (new RegExp(`\b${TRADE_WORD}\s+would love\b`, 'i').test(s)) v.push(`seller-centered phrase: ${TRADE_WORD} would love`);
+        if (bad) v.push(`seller-centered phrases: ${[...new Set(bad)].join(', ')}`);
+        const push = s.match(/fill(s|ing)? (up )?(fast|quick(ly)?)|book(s|ing)? (up|solid|fast|quick(ly)?)|lock (it |in )|\bsoon\b|act (now|fast)/gi);
+        if (push) v.push(`pressure language: ${[...new Set(push)].join(', ')}`);
+        const words = body.split(/\s+/).filter(Boolean).length;
+        if (words > 60) v.push(`too long: ${words} words (one paragraph, under 45)`);
+        const dom = s.match(/\b[\w-]+\.(com|org|net|edu|co|us|gov)\b/gi);
+        if (dom) v.push(`web domain in the email: ${dom.join(', ')} (say the name, or leave it out)`);
+        // Never hired (tipped / drawn at someone else's event): "again"/"another" invents a past job.
+        if (!isRehire) { const ag = body.match(/\b(again|another)\b/gi); if (ag) v.push(`they never hired the seller: remove "${[...new Set(ag)].join('", "')}"`); }
+        if (SELLER_FIRST && new RegExp(`\b${SELLER_FIRST}\b`).test(body)) v.push('refers to the seller by name');
+        for (const f of ((VALUE_PROP && VALUE_PROP.forbiddenPhrases) || [])) if (f && s.toLowerCase().includes(String(f).toLowerCase())) v.push(`forbidden phrase "${f}"`);
+        const allowed = String(priceToQuote) + ' ' + instr;
+        const wrong = (s.match(/\$\s?\d[\d,]*/g) || []).filter(d => !allowed.includes(d.replace(/\s/g, '')));
+        if (wrong.length) v.push(`price not allowed: ${wrong.join(', ')}`);
+        // INVENTED FACTS: every year and every capitalized name must come from FACTS.
+        const yrs = (s.match(/\b(19|20)\d{2}\b/g) || []).filter(y => !factText.includes(y));
+        if (yrs.length) v.push(`year not in FACTS: ${yrs.join(', ')} (use pastEvent.when)`);
+        const invented = [];
+        for (const line of s.split('\n')) {
+            const txt = line.replace(/^SUBJECT:\s*/i, '');
+            txt.split(/(?<=[.!?])\s+/).forEach(sent => {
+                const toks = sent.match(/\b[A-Z][A-Za-z'’&]*/g) || [];
+                toks.forEach((tok, i) => {
+                    if (i === 0 && sent.trim().startsWith(tok)) return;          // sentence start
+                    const w = tok.replace(/['’]s$/i, '');
+                    if (OK_CAPS.has(w.toLowerCase()) || factText.includes(squash(w))) return;
+                    invented.push(tok);
+                });
+            });
+        }
+        if (invented.length) v.push(`names not in FACTS: ${[...new Set(invented)].join(', ')} (remove them)`);
+        return v;
+    };
+    let raw = await llmComplete(prompt, RUNTIME_CONFIG, 400, 'draft');
+    const v1 = raw ? breaks(raw) : [];
+    if (v1.length) {
+        const fixed = await llmComplete(`${prompt}\n\nYOUR ANSWER BELOW BROKE THESE RULES: ${v1.join('; ')}. Rewrite it fixing every one, same output format.\n\n${raw}`, RUNTIME_CONFIG, 400, 'draft');
+        if (fixed) raw = fixed;
+    }
     if (raw === null) {
         return { status: 'failed', error: 'llm_unavailable', output: out('LLM did not answer', clientId),
                  summary: `draft "${label}": the LLM did not answer -- will retry later` };
     }
-    // The LLM writes the subject too (first line "SUBJECT: ..."), short and punchy.
+    const v2 = breaks(raw);
+    if (v2.length && !/^\s*skip\s*:/im.test(raw)) {
+        return { status: 'done', output: out(`not drafted: ${v2.join('; ')}`, clientId),
+                 summary: `draft "${label}": rejected by the fact check (${v2.join('; ')})` };
+    }
     const subjM = raw.trim().match(/^SUBJECT:\s*(.+)\r?\n/i);
-    const subject = stripDashes(subjM ? subjM[1].trim().replace(/^["']|["']$/g, '')
-                                      : `Caricatures for your ${isBooker ? 'clients' : 'party'}`);
-    const text = subjM ? raw.trim().slice(subjM[0].length).trim() : raw.trim();
+    const subjRaw = stripDashes(subjM ? subjM[1].trim().replace(/^["']|["']$/g, '') : `${TRADE_WORD} for this year's party`);
+    const subject = subjRaw.charAt(0).toUpperCase() + subjRaw.slice(1);
+    let text = subjM ? raw.trim().slice(subjM[0].length).trim() : raw.trim();
+    // OCCASION fills the seller's "[OCCASION]" slot ("graphic design the paper with the
+    // block party info and the date"). Fact-checked above with the rest of the answer.
+    const occM = text.match(/^OCCASION:\s*(.+)\r?\n?/i);
+    const occasion = stripDashes(occM ? occM[1].trim().replace(/^["']|["']$/g, '').replace(/^the\s+/i, '') : '') || 'party';
+    if (occM) text = text.slice(occM[0].length).trim();
+    fixedRest = fixedRest.replace(/\[OCCASION\]/g, occasion);
     if (/^skip\s*:/i.test(text)) {
         return { status: 'done', output: out(text.slice(0, 160), clientId), summary: `draft "${label}": ${text.slice(0, 120)}` };
     }
-    if (text.length < 100) {
+    const p1 = stripSignoff(stripDashes(text), sig)
+        .replace(/^\s*(dear|hi|hello|hey)\b[^\n]*\n+/i, '')
+        .split('\n').map(l => l.trim()).filter(Boolean).join(' ');
+    if (p1.length < 40) {
         return { status: 'failed', error: 'llm_thin_output', output: out('draft too short', clientId),
-                 summary: `draft "${label}": LLM returned ${text.length} chars -- will retry later` };
+                 summary: `draft "${label}": LLM returned ${p1.length} chars -- will retry later` };
     }
-
-    // Assemble: dash-filtered body + VERBATIM signature (code appends it, so the
-    // model can neither reword it nor forget it).
-    const draft = `${stripSignoff(stripDashes(text), sig)}\n\n${sig}`;
+    // Two blank lines before the signature (Scott's rule): it must never jam against the text.
+    const draft = `${salutation}\n\n${p1}\n\n${fixedRest}\n\n\n${sig}`;
     // Sample request: the SAME draft that would go to Gmail Drafts, returned instead of saved.
     if (deps.preview) {
         return { status: 'done', output: out('preview', clientId), summary: `draft "${label}": preview`,
@@ -232,7 +371,7 @@ async function run(task, deps) {
         ? 'draft is in the Gmail Drafts folder; client marked CONTACTED'
         : `WARNING: Gmail draft FAILED (${g.why}) -- the draft text is saved on the client record; fix Gmail and re-run, client NOT marked contacted`;
     return { status: 'done', output: out(`drafted outreach (${draft.length} chars); ${note}`, clientId),
-             summary: `draft "${label}": ${note}` };
+             summary: `draft "${label}": ${note}`, preview: { to: client.email, subject, body: draft } };
 }
 
 module.exports = { run };

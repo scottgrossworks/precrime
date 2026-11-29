@@ -60,4 +60,24 @@ function safeJson(obj) {
     return JSON.stringify(obj, (key, val) => typeof val === 'bigint' ? Number(val) : val, 2);
 }
 
-module.exports = { looksLikeJson, createSuccessResponse, createErrorResponse, sendJsonRpcResponse, safeJson };
+/**
+ * SHOWN TO THE USER BY THE CLIENT ITSELF (2026-11-27). goose's terminal prints tool CALLS,
+ * not tool RESULTS: the user saw only what the chat model chose to repeat, and a cheap model
+ * answered a 55-row search with "The search returned 55 bookings." MCP audience annotations
+ * let the client print the text directly. content[0] stays the full text (launcher + scripts
+ * read content[0].text); the second block tells the model not to repeat it.
+ */
+function createUserVisibleResponse(id, text) {
+    return {
+        jsonrpc: '2.0',
+        id: id,
+        result: {
+            content: [
+                { type: 'text', text, annotations: { audience: ['user', 'assistant'], priority: 1.0 } },
+                { type: 'text', text: 'The text above is ALREADY ON THE SCREEN for the user. Do not repeat or summarize it. Reply in one short line at most, or say nothing.', annotations: { audience: ['assistant'], priority: 0.0 } }
+            ]
+        }
+    };
+}
+
+module.exports = { looksLikeJson, createSuccessResponse, createUserVisibleResponse, createErrorResponse, sendJsonRpcResponse, safeJson };

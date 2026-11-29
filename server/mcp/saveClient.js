@@ -43,9 +43,10 @@ function buildSeedBooking() {
 function bannedTermHit(text) {
     const terms = (VALUE_PROP && VALUE_PROP.bannedTerms) || [];
     if (!terms.length || !text) return null;
-    const hay = String(text).toLowerCase();
+    const { banText } = require('./classification');
+    const hay = banText(text);
     for (const t of terms) {
-        const needle = String(t || '').trim().toLowerCase();
+        const needle = banText(t);
         if (needle && hay.includes(needle)) return needle;
     }
     return null;
@@ -337,6 +338,20 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
             return createErrorResponse(id, -32602, 'save without id requires patch.name or patch.company to create a new client.');
         }
         if (!patch.name) patch.name = patch.company;
+        // A NAME, not a post (2026-11-28): a LAST_30_DAYS save used a DJ's whole promo tweet
+        // ("Holiday party season is coming up in Los Angeles! 🎧🎄\n\nCorporate events...") as
+        // name AND company. A real person or business name has no line break, no emoji and
+        // is short; anything else is post text and never becomes a client.
+        {
+            const bad = (v) => v && (/[\r\n]/.test(v) || String(v).length > 80
+                || /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(v));
+            if (bad(patch.name) || bad(patch.company)) {
+                console.error(`[save] NOT A NAME — refused new client "${String(patch.name).replace(/\s+/g, ' ').slice(0, 60)}..." (post text, not a person or business)`);
+                await logSessionEvent(sessionId, 'save_rejected_not_a_name', { name: String(patch.name).slice(0, 200) });
+                return createSuccessResponse(id, JSON.stringify({ created: false,
+                    note: 'Refused: name/company is post text, not a person or business name. Save the POSTER (their name or handle) as name, with the post text in content/notes.' }));
+            }
+        }
 
         // Server-side dedup: before creating, check for an exact company name match
         // (case-insensitive, trimmed). This is the last line of defense against
@@ -552,9 +567,12 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
         // live bookings acted-on with the SAME flag dismiss_booking uses (shared:true), so they
         // drop out of the hot presenter and never resurface. Without this a drafted leed stayed
         // status=hot/shared=false and was shown again every run (the "same leedz again" bug).
-        if (patch.draftStatus === 'ready' || patch.draftStatus === 'sent') {
+        // 'ready' (draft text saved, Gmail not yet confirmed) is NOT acting on it: a Gmail
+        // failure used to drop an un-contacted client off the outreach list for good.
+        // A confirmed Gmail draft goes through mark_sent, which does this same downgrade.
+        if (patch.draftStatus === 'sent') {
             await tx.booking.updateMany({
-                where: { clientId, shared: false },
+                where: { clientId, shared: false, status: { notIn: ['booked'] } },   // never paid history
                 data: actedOnData('drafted')
             });
         }
@@ -708,14 +726,26 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
                         const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
                         const wantT = norm(bookingData.title);
                         const wantD = bookingData.startDate ? +new Date(bookingData.startDate) : null;
-                        const siblings = await tx.booking.findMany({
-                            where: { clientId }, select: { id: true, title: true, startDate: true }
-                        });
+                        const siblings = await tx.booking.findMany({ where: { clientId } });
+                        // SAME DAY, not same instant (2026-11-28): a date-only save lands at 12:00Z;
+                        // the drill then found the real start (10:00) and the exact-ms compare made
+                        // a second "Mini Maker Faire" row instead of matching the first.
                         dup = siblings.find(s => norm(s.title) === wantT
-                            && (wantD === null || !s.startDate || +new Date(s.startDate) === wantD)) || null;
+                            && (wantD === null || !s.startDate || Math.abs(+new Date(s.startDate) - wantD) < 86400000)) || null;
                     }
                     if (dup) {
-                        console.error(`[save] booking dedup — "${(existing && (existing.company || existing.name)) || clientId}" already has "${bookingData.title}" on that date; duplicate create skipped.`);
+                        // Merge what the duplicate knew that the row lacks (zip, location, a real
+                        // start time over the 12:00Z date-only placeholder), instead of dropping it.
+                        const fill = {};
+                        for (const [k, v] of Object.entries(bookingData)) {
+                            if (v == null || v === '' || k === 'id' || k === 'clientId' || k === 'title' || k === 'status') continue;
+                            if (dup[k] == null || dup[k] === '') fill[k] = v;
+                        }
+                        if (bookingData.startDate && dup.startDate
+                            && new Date(dup.startDate).toISOString().endsWith('T12:00:00.000Z')
+                            && +new Date(bookingData.startDate) !== +new Date(dup.startDate)) fill.startDate = bookingData.startDate;
+                        if (Object.keys(fill).length) await tx.booking.update({ where: { id: dup.id }, data: fill });
+                        console.error(`[save] booking dedup — "${(existing && (existing.company || existing.name)) || clientId}" already has "${bookingData.title}" on that date; duplicate create skipped${Object.keys(fill).length ? `, merged ${Object.keys(fill).join(', ')}` : ''}.`);
                     } else {
                         await tx.booking.create({ data: bookingData });
                     }
