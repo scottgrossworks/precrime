@@ -65,7 +65,7 @@ asking and turn them into ONE verified Client + Booking. Track it down like a bi
 Work only the codes in `missing`. Per code:
 
 - **`client_email_generic` / `client_email`** (need a direct, non-role address — see the PRIME DIRECTIVE above; this is the code you work FIRST and hardest): search the org's official site → its `contact` / `about` / `team` / `staff` page (`tavily__tavily_extract`) → LinkedIn / socials for the named decision-maker (events director, booking manager, coordinator). Goal: a real personal/role address like `jane@company.com`, NOT `info@`/`events@`.
-- **`client_name` / `client_name_not_person`** (need a real PERSON, not an org/team): find the named decision-maker on the org's staff/about page or LinkedIn; capture their name (and email if it appears).
+- **`client_name` / `client_name_not_person`** (need a real PERSON, not an org/team): find the named decision-maker on the org's staff/about page or LinkedIn; capture their name (and email if it appears). Save the person's full name as `patch.name` ("Michele Knudtson"); the org stays in `company`. If the client already has a direct email like `mbattiato@`, search that exact address and the org's staff page for the person it belongs to. Never guess a first name from an initial.
 - **`start_date` / `start_time` / `start_date_not_future_enough`** (need the event date): find the event's OWN listing/registration page and copy the **verbatim** date/time text. Do not invent dates.
   **PREDICTED TIME (timing ONLY):** when the DATE is scraped but the page publishes no start
   time, and the event type has an obvious conventional time (school dance → evening, gala →

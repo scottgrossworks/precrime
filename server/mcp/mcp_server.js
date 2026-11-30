@@ -2011,10 +2011,12 @@ async function enqueueClientTask(id, args, type) {
         // a role address (info@/events@/...) -> hunt a DIRECT address + event;
         // a personal address -> just find the upcoming event that makes it hot.
         const ROLE_EMAIL = /^(info|contact|hello|hi|events?|office|sales|admin|bookings?|team|support|enquiries|inquiries|mail|area)@/i;
+        // No person on file (client saved under its org name): the drill finds the person too.
+        const noPerson = client.company && String(client.name || '').trim().toLowerCase() === String(client.company).trim().toLowerCase();
         const missing = (Array.isArray(args.missing) && args.missing.length) ? args.missing
-            : !client.email                  ? ['client_email', 'booking']
-            : ROLE_EMAIL.test(client.email)  ? ['client_email_generic', 'booking']
-            :                                  ['booking'];
+            : [...(noPerson ? ['client_name_not_person'] : []),
+               ...(!client.email ? ['client_email'] : ROLE_EMAIL.test(client.email) ? ['client_email_generic'] : []),
+               'booking'];
         row = await prisma.task.create({
             data: {
                 type, status: 'ready', targetType: 'Client', targetId: client.id,
@@ -2762,7 +2764,7 @@ async function pipelinePlanTasksInner(id, args) {
                 // so a client with 3 bookings was drilled up to 3x6 times for one address (New
                 // Scene Live: 5 drills, same pages, same dead end). When every missing field is
                 // client-level, count and skip by client across all of its bookings.
-                const CLIENT_FIELDS = new Set(['client_email', 'client_email_generic']);
+                const CLIENT_FIELDS = new Set(['client_email', 'client_email_generic', 'client_name', 'client_name_not_person']);
                 const drillBookingIds = [...drillCounts.keys(), ...skipB];
                 const bookingClient = new Map();
                 if (drillBookingIds.length) {

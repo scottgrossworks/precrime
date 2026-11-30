@@ -225,7 +225,12 @@ function classify(client, booking, opts) {
 
     const name = client && client.name ? String(client.name).trim() : '';
     if (!name) missing.push('client_name');
-    else if (isOrgName(name, orgTokens)) missing.push('client_name_not_person');
+    // A client saved under its organization's name (name == company: "Valencia Town Center")
+    // has no person on file either -- the org-word list cannot know every venue word.
+    // 2026-11-30: venue clients passed as "people", so drills never hunted the contact's name
+    // and every draft opened "Hello,".
+    else if (isOrgName(name, orgTokens) ||
+        (client.company && name.toLowerCase() === String(client.company).trim().toLowerCase())) missing.push('client_name_not_person');
 
     const email = client && client.email ? String(client.email).trim() : '';
     if (!email) missing.push('client_email');
