@@ -240,7 +240,7 @@ async function handlePipeline(id, params) {
     }
 
     switch (action) {
-        case 'status':         return await pipelineStatus(id, args);
+        case 'status':         return await pipelineStatus(id, { ...args, _worker: params._worker });
         case 'configure':      return await pipelineConfigure(id, args.patch || {});
         case 'get_config':     return await pipelineGetConfig(id, args);
         case 'get_task':       return await pipelineGetTask(id, args);
@@ -796,7 +796,7 @@ async function pipelineStatus(id, args) {
             const isBanned = (r) => { const t = banText(`${r.title || ''} ${(r.client && r.client.name) || ''} ${(r.client && r.client.company) || ''}`); return banned.some(b => t.includes(b)); };
             const seen = new Set();
             const one = rows.filter(r => inArea(r) && !isBanned(r) && !seen.has(r.clientId) && seen.add(r.clientId));
-            LAST_ROWS.ids = one.map(r => r.id);
+            if (!args || !args._worker) LAST_ROWS.ids = one.map(r => r.id);
             return one;
         }),
         // BREWING honesty: how much of the brewing pile is auto-minted seed stubs
@@ -3909,7 +3909,8 @@ async function processJsonRpcRequest(request, scope) {
         case 'tools/list':
             return handleToolsList(id, scope);
         case 'tools/call':
-            return await handleToolCall(id, params);
+            // A worker (connected with ?scope=<taskType>) never owns the user's row numbers.
+            return await handleToolCall(id, scope ? { ...params, _worker: scope } : params);
         case 'prompts/list':
             return handlePromptsList(id);
         case 'resources/list':

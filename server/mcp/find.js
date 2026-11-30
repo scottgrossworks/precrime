@@ -38,7 +38,7 @@ function createFindHandlers(deps) {
 
         switch (action) {
             case 'clients':  return await findClients(id, args);
-            case 'bookings': return await findBookings(id, args);
+            case 'bookings': return await findBookings(id, args, !params._worker);
             case 'factlets': return await findFactlets(id, args);
             case 'drafts':   return await findDrafts(id, args);
             default:
@@ -142,7 +142,8 @@ function createFindHandlers(deps) {
         return createSuccessResponse(id, JSON.stringify(clients));
     }
 
-    async function findBookings(id, args) {
+    // remember=false for a worker (?scope=...): only the user's own tables set row numbers.
+    async function findBookings(id, args, remember = true) {
         const filters = args.filters || {};
         const limit = capLimit(args.limit, 20);
         const where = {};
@@ -228,7 +229,7 @@ function createFindHandlers(deps) {
             // could otherwise hide it exactly the way it did here): append one
             // marker row rather than changing the response from array to object,
             // so every existing caller that iterates a bare array is unaffected.
-            return createUserVisibleResponse(id, await numberedTable(ordered, totalMatched, offset));
+            return createUserVisibleResponse(id, await numberedTable(ordered, totalMatched, offset, remember));
         }
 
         // PAST-CLIENT SEARCHES BY ANY CRITERIA (2026-11-21) get the same server-numbered
@@ -245,7 +246,7 @@ function createFindHandlers(deps) {
                 where, orderBy: [{ startDate: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }], take: tblLimit, skip: offset,
                 include: { client: { select: { id: true, name: true, company: true, email: true, phone: true, segment: true } } }
             });
-            return createUserVisibleResponse(id, await numberedTable(ordered, totalMatched, offset));
+            return createUserVisibleResponse(id, await numberedTable(ordered, totalMatched, offset, remember));
         }
 
         const bookings = await prisma.booking.findMany({
@@ -265,7 +266,7 @@ function createFindHandlers(deps) {
     // ("draft 6-10", "mark 1-5 sent"). The model used to renumber them itself and
     // silently dropped 11 of 41 rows, so "row 23" meant a different client each time.
     // Rows are now fixed here, with the ids, and shown verbatim.
-    async function numberedTable(ordered, totalMatched, offset = 0) {
+    async function numberedTable(ordered, totalMatched, offset = 0, remember = true) {
             if (!ordered.length) return 'NO ROWS MATCH this search. Tell the user exactly that; do not invent rows.';
             const sentRows = await prisma.client.findMany({
                 where: { id: { in: ordered.filter(r => r.clientId).map(r => r.clientId) } },
@@ -283,7 +284,7 @@ function createFindHandlers(deps) {
             });
             // Remember row -> bookingId so "draft rows 6-10" resolves on the SERVER (mcp_server
             // DRAFT_OUTREACH), never by the chat model re-reading the table.
-            if (lastRows) {
+            if (lastRows && remember) {
                 if (offset === 0) lastRows.ids = [];
                 for (const r of ordered.filter(x => !x._truncated)) lastRows.ids[r.row - 1] = r.id;
             }

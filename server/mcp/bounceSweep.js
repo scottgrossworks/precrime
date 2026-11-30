@@ -54,6 +54,13 @@ function extractHardBounces(text) {
 
 async function _getToken() {
     try {
+        // Bounces land in the seller's mailbox: ask for that account's token first (2026-11-30).
+        let want = '';
+        try { want = String((require('./runtime').VALUE_PROP || {}).email || '').trim().toLowerCase(); } catch (_) {}
+        if (want) {
+            const r = await fetch(`${TOKEN_URL}?account=${encodeURIComponent(want)}`, { signal: AbortSignal.timeout(3000) });
+            if (r.ok) { const j = await r.json(); if (j && j.token) return j.token; }
+        }
         const res = await fetch(TOKEN_URL, { signal: AbortSignal.timeout(3000) });
         if (!res.ok) return null;
         const j = await res.json();

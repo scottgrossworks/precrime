@@ -33,17 +33,29 @@ const DRAFT_PROMPT = require('./DRAFT_PROMPT.json');   // prompt text: edit the 
 // posts to /drafts, never /messages/send; the Gmail hard gate is untouched.
 const TOKEN_URL = process.env.PRECRIME_GMAIL_TOKEN_URL || 'http://127.0.0.1:7000/token';
 async function createGmailDraft(to, subject, bodyText) {
+    const want = String((VALUE_PROP && VALUE_PROP.email) || '').trim().toLowerCase();
     let token = null;
+    // ASK FOR THE SELLER'S ACCOUNT BY NAME (2026-11-30). The token server keeps one token per
+    // Google account (two Chrome profiles each refresh theirs every 15 min). An older token
+    // server without ?account= answers 404 "Not found": fall back to its single token.
     try {
-        const r = await fetch(TOKEN_URL, { signal: AbortSignal.timeout(3000) });
-        if (r.ok) token = ((await r.json()) || {}).token || null;
+        if (want) {
+            const r = await fetch(`${TOKEN_URL}?account=${encodeURIComponent(want)}`, { signal: AbortSignal.timeout(3000) });
+            const j = (await r.json().catch(() => ({}))) || {};
+            if (r.ok) token = j.token || null;
+            else if (j.error !== 'Not found') {
+                return { ok: false, why: `no Gmail token for ${want}${j.accounts && j.accounts.length ? ` (token server holds ${j.accounts.join(', ')})` : ''}: in the Chrome profile signed in as ${want}, click Authorize Gmail in the Leedz extension, then draft these rows again` };
+            }
+        }
+        if (!token) {
+            const r = await fetch(TOKEN_URL, { signal: AbortSignal.timeout(3000) });
+            if (r.ok) token = ((await r.json()) || {}).token || null;
+        }
     } catch (_) {}
     const FIX = 'Gmail authorization expired or missing: click Authorize Gmail in the Leedz extension, then draft these rows again';
     if (!token) return { ok: false, why: FIX };
-    // WRONG-ACCOUNT GATE (2026-11-22): the :7000 token is whichever Google account last clicked
-    // Authorize Gmail. Drafts landed in a personal account while the seller watched an empty
-    // business Drafts folder. Draft only into the VALUE_PROP **Email:** account.
-    const want = String((VALUE_PROP && VALUE_PROP.email) || '').trim().toLowerCase();
+    // WRONG-ACCOUNT GATE (2026-11-22): drafts go only into the VALUE_PROP **Email:** account.
+    // Still checked against Gmail itself, whatever the token server says.
     if (want) {
         let got = '';
         try {

@@ -190,7 +190,10 @@ ledger window.
 ### Interactive CRM flow (what Scott actually uses daily)
 1. **Search:** `precrime__find({action:"bookings", filters:{status:"booked", monthIn:[11,12] | startDateGte/Lte | search}})`.
    The **server** returns a numbered table (`find.js numberedTable`); `offset` pages it. The chat
-   model must show it verbatim.
+   model must show it verbatim. Row numbers ("draft rows 1-8") resolve on the server to the
+   last table the USER saw (status OUTREACH-READY or a find table). Workers connect with
+   `?scope=<taskType>` and their tables never change the user's row numbers (2026-11-30: a
+   MINE_REASON search between two user calls made "rows 1-8" draft the wrong 8 clients).
 2. **Draft:** `precrime__pipeline({action:"enqueue", type:"DRAFT_OUTREACH", bookingIds:[≤10]})`.
    This runs `draftOneBooking` → `workers/DraftOutreachWorker.js` synchronously and returns
    every email, or `NOT DRAFTED` with the reason.
@@ -213,6 +216,12 @@ ledger window.
 - **Gmail:** the draft goes only to the VALUE_PROP **Email:** account
   (drawingshowscott@gmail.com). If the :7000 token belongs to any other account, it refuses
   and says which account it found. It creates drafts only, never sends.
+- **One token per Google account** (2026-11-30). Each Chrome profile's Leedz extension
+  posts its own account's token to :7000 every 15 minutes. The token server
+  (INVOICER `server/mcp/mcp_gmail.js`) keeps each by account, and PRECRIME asks for
+  `GET /token?account=<VALUE_PROP email>` (drafts and the bounce sweep). Plain `/token`
+  still returns the latest token, for INVOICER. If the seller's account has no token, the
+  error names the accounts the server holds.
   `PRECRIME_GMAIL_ALLOW_SEND=1` is the only override, and no launcher sets it.
 
 ### Models (`precrime_config.json` → `llm`)
