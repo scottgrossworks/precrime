@@ -67,7 +67,9 @@ done), `dossierScore` and `intelScore`, and `clientClass`:
 (name == company, e.g. "Americana at Brand") has no person on file: classify flags
 `client_name_not_person`, and DRILL_DOWN finds the person behind the email and saves the full
 name (2026-11-30: DNesheiwat@ -> Doris Nesheiwat). The drafter writes "Dear <first>," only
-from a saved person name; it never parses names out of email addresses.
+from a saved person name; it never parses names out of email addresses. The status
+OUTREACH-READY list holds such clients back ("+ N more waiting for the contact's first
+name") until a drill saves the person.
 
 A source is never a client. A convention, venue, directory or event calendar reveals
 buyers; it does not buy. A competitor (anyone who SELLS event services) is refused at save,

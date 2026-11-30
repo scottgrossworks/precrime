@@ -776,6 +776,7 @@ async function pipelineStatus(id, args) {
     // bookings used to take two rows. LAST_ROWS holds EVERY row so "draft rows 9-12"
     // works past the 8 shown; outreachAll=true prints them all.
     const showAll = !!(args && (args.outreachAll === true || args.outreachAll === 'true'));
+    let outreachNeedName = 0;
     const [outreachAllRows, brewingSeedStubs] = await Promise.all([
         prisma.booking.findMany({
             where: outreachWhere,
@@ -794,8 +795,15 @@ async function pipelineStatus(id, args) {
             const { banText } = require('./classification');
             const banned = ((VALUE_PROP && VALUE_PROP.bannedTerms) || []).map(banText).filter(Boolean);
             const isBanned = (r) => { const t = banText(`${r.title || ''} ${(r.client && r.client.name) || ''} ${(r.client && r.client.company) || ''}`); return banned.some(b => t.includes(b)); };
-            const seen = new Set();
-            const one = rows.filter(r => inArea(r) && !isBanned(r) && !seen.has(r.clientId) && seen.add(r.clientId));
+            // OUTREACH NEEDS A PERSON (2026-11-30): a client saved under its org name has no
+            // contact name yet, so its draft would open "Hello,". It waits off this list while
+            // DRILL_DOWN finds the person (classify flags client_name_not_person).
+            const noPerson = (r) => !!(r.client && r.client.company &&
+                String(r.client.name || '').trim().toLowerCase() === String(r.client.company).trim().toLowerCase());
+            const seen = new Set(), waiting = new Set();
+            const one = rows.filter(r => inArea(r) && !isBanned(r) && !seen.has(r.clientId) && seen.add(r.clientId)
+                && (!noPerson(r) || (waiting.add(r.clientId), false)));
+            outreachNeedName = waiting.size;
             if (!args || !args._worker) LAST_ROWS.ids = one.map(r => r.id);
             return one;
         }),
@@ -903,6 +911,7 @@ async function pipelineStatus(id, args) {
         '',
         `OUTREACH-READY  ${outreachReadyCount}   <- ACT ON THESE   (say "draft outreach for <bookingId>")`,
         outreachLines,
+        ...(outreachNeedName ? [`  + ${outreachNeedName} more waiting for the contact's first name (DRILL_DOWN finds it when the workflow runs)`] : []),
         '',
         'LEEDZ PIPELINE',
         `  live / workable    ${bookingsBrewing - brewingSeedStubs}`,
