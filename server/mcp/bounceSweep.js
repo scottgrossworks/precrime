@@ -15,8 +15,9 @@
 // GET /token. Port 3001 was a second, separate token store nobody ever filled:
 // the extension's token landed on :7000 while this sweep polled :3001 forever.
 const TOKEN_URL = process.env.PRECRIME_GMAIL_TOKEN_URL || 'http://127.0.0.1:7000/token';
-// Search only recent daemon mail; a permanent bounce lands within minutes.
-const BOUNCE_QUERY = 'from:mailer-daemon@googlemail.com OR from:postmaster newer_than:2d';
+// Recent daemon mail. 7 days so a notice is still caught when PRECRIME was off for a few
+// days; clearing an already-cleared address is a no-op.
+const BOUNCE_QUERY = 'from:mailer-daemon@googlemail.com OR from:postmaster newer_than:7d';
 const GMAIL_API = 'https://gmail.googleapis.com/gmail/v1/users/me';
 
 function b64urlDecode(data) {
@@ -34,21 +35,23 @@ function collectText(payload) {
     return out;
 }
 
-// Extract PERMANENT-failure recipient addresses from one bounce message's text.
-// A DSN carries `Final-Recipient: rfc822; <addr>` + `Status: 5.x.x` (5 = permanent;
-// 4.x.x is a transient retry -> ignored). Falls back to `Action: failed` + address.
+// Extract failed recipient addresses from one bounce message's text.
+// PERMANENT (Status 5.x.x / Action: failed) AND TEMPORARY (Status 4.x.x / Action: delayed /
+// "temporary problem delivering") both count (Scott, 2026-12-01): an address Gmail could not
+// deliver to is not worth another draft. The address comes from the DSN `Final-Recipient`
+// line, or from Gmail's own sentence ("...delivering your message to x@y.com").
 function extractHardBounces(text) {
     if (!text) return [];
     const emails = new Set();
-    // Only treat as a hard bounce when a permanent 5.x.x status is present anywhere.
-    const permanent = /\bStatus:\s*5\.\d+\.\d+/i.test(text) || /Action:\s*failed/i.test(text);
-    if (!permanent) return [];
-    const re = /Final-Recipient:\s*rfc822;\s*<?([^\s<>]+@[^\s<>]+?)>?\s/gi;
+    const failed = /\bStatus:\s*[45]\.\d+\.\d+/i.test(text) || /Action:\s*(failed|delayed)/i.test(text)
+        || /temporary problem delivering|wasn.t delivered|could(n.t| not) be delivered|delivery (has )?failed/i.test(text);
+    if (!failed) return [];
+    const add = (a) => { const addr = String(a).trim().toLowerCase().replace(/[.,;]+$/, ''); if (addr.includes('@')) emails.add(addr); };
     let m;
-    while ((m = re.exec(text)) !== null) {
-        const addr = m[1].trim().toLowerCase().replace(/[.,;]+$/, '');
-        if (addr.includes('@')) emails.add(addr);
-    }
+    const re = /Final-Recipient:\s*rfc822;\s*<?([^\s<>]+@[^\s<>]+?)>?\s/gi;
+    while ((m = re.exec(text)) !== null) add(m[1]);
+    const said = /(?:delivering your message to|wasn.t delivered to|delivered to)\s+<?([^\s<>]+@[^\s<>]+)/gi;
+    while ((m = said.exec(text)) !== null) add(m[1]);
     return Array.from(emails);
 }
 
