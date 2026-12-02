@@ -129,10 +129,14 @@ async function run(task, deps) {
     if (!tpl) return { status: 'failed', error: 'MISSING_SAMPLE_EMAIL', output: out('no sample email in VALUE_PROP', clientId), summary: `draft "${label}": VALUE_PROP has no ### Sample Email` };
     if (!sig) return { status: 'failed', error: 'MISSING_SIGNATURE', output: out('no signature in VALUE_PROP', clientId), summary: `draft "${label}": VALUE_PROP has no signature` };
 
-    // Procedural outreach-ready gate (skips are normal, not failures).
+    // No address = nothing to draft to. Hard gate, always.
     if (!client.email) return { status: 'done', output: out('skip: no direct email', clientId), summary: `draft "${label}": skip, no direct email` };
-    if (isGenericEmail(client.email)) return { status: 'done', output: out('skip: generic email', clientId), summary: `draft "${label}": skip, generic inbox ${client.email}` };
-    if (!deps.preview && (client.draftStatus === 'sent' || client.sentAt)) return { status: 'done', output: out('skip: already contacted', clientId), summary: `draft "${label}": skip, already contacted` };
+    // The SELLER ORDERED THIS DRAFT (Scott, 2026-12-02): his order is the reason to write.
+    // Generic inbox / already contacted / "no reason to write" only filter the workflow's
+    // own automatic drafts; they never override the seller.
+    const ordered = !!deps.userOrdered;
+    if (!ordered && isGenericEmail(client.email)) return { status: 'done', output: out('skip: generic email', clientId), summary: `draft "${label}": skip, generic inbox ${client.email}` };
+    if (!ordered && !deps.preview && (client.draftStatus === 'sent' || client.sentAt)) return { status: 'done', output: out('skip: already contacted', clientId), summary: `draft "${label}": skip, already contacted` };
 
     const isoDate = booking.startDate ? new Date(booking.startDate).toISOString().slice(0, 10) : '';
     // Anniversary re-book (Stage 1, 2026-08-09): a PAST booking means this is a
@@ -246,7 +250,7 @@ async function run(task, deps) {
         metWhen = months < 10 ? 'a few months' : months < 18 ? 'a year' : months < 30 ? 'a couple of years' : 'a few years';
     }
     // No past meeting, no hire, no event of their own: nothing true to say. Not drafted.
-    if (!isRehire && !upcomingEvent && !metWhen && !isBooker) {
+    if (!ordered && !isRehire && !upcomingEvent && !metWhen && !isBooker) {
         return { status: 'done', output: out('not drafted: no reason to write (never met, never hired, no upcoming event)', clientId),
                  summary: `draft "${label}": not drafted -- no reason to write: never met, never hired, no upcoming event` };
     }
@@ -263,14 +267,15 @@ async function run(task, deps) {
     };
     const kindLine = [isRehire ? fillPrompt(DRAFT_PROMPT.rehireRule, { trade: TRADE_WORD })
                     : upcomingEvent ? fillPrompt(DRAFT_PROMPT.eventRule, { trade: TRADE_WORD })
-                    : metWhen ? fillPrompt(DRAFT_PROMPT.tipperRule, { metWhen, season: season.name, seasonOccasions: season.occasions })
+                    : metWhen ? fillPrompt(DRAFT_PROMPT.tipperRule, { trade: TRADE_WORD, metWhen, season: season.name, seasonOccasions: season.occasions })
                     : '',
                       isBooker ? DRAFT_PROMPT.bookerRule : ''].filter(Boolean).join('\n');
     const prompt = fillPrompt(DRAFT_PROMPT.lines, {
         trade: TRADE_WORD,
         today: new Date().toISOString().slice(0, 10),
         sampleP1, facts: JSON.stringify(facts), kindLine,
-        userInstructions: instr || 'none'
+        userInstructions: instr || 'none',
+        skipRule: ordered ? DRAFT_PROMPT.orderedRule : DRAFT_PROMPT.skipRule
     });
 
     // CODE GATE on the model's subject + paragraph. One rewrite; still broken = NOT DRAFTED.
@@ -288,6 +293,8 @@ async function run(task, deps) {
         const bad = s.match(/\bI'd (be delighted|love|be happy)\b|\bI would love\b|\bI want\b|\bI'll\b|\bpencil\b/gi);
         if (new RegExp(`\b${TRADE_WORD}\s+would love\b`, 'i').test(s)) v.push(`seller-centered phrase: ${TRADE_WORD} would love`);
         if (bad) v.push(`seller-centered phrases: ${[...new Set(bad)].join(', ')}`);
+        // Scott 2026-11-30: never ask a question whose answer can be "no"; propose.
+        if (s.includes('?')) v.push(`asks a question (it invites "no"): state a proposal, like "Let's make live ${TRADE_WORD} part of the event."`);
         const push = s.match(/fill(s|ing)? (up )?(fast|quick(ly)?)|book(s|ing)? (up|solid|fast|quick(ly)?)|lock (it |in )|\bsoon\b|act (now|fast)/gi);
         if (push) v.push(`pressure language: ${[...new Set(push)].join(', ')}`);
         const words = body.split(/\s+/).filter(Boolean).length;
@@ -345,6 +352,9 @@ async function run(task, deps) {
     const occasion = stripDashes(occM ? occM[1].trim().replace(/^["']|["']$/g, '').replace(/^the\s+/i, '') : '') || 'party';
     if (occM) text = text.slice(occM[0].length).trim();
     fixedRest = fixedRest.replace(/\[OCCASION\]/g, occasion);
+    if (/^skip\s*:/i.test(text) && ordered) {
+        return { status: 'done', output: out(text.slice(0, 160), clientId), summary: `draft "${label}": the model refused an ordered draft (${text.slice(0, 120)}); re-run it` };
+    }
     if (/^skip\s*:/i.test(text)) {
         return { status: 'done', output: out(text.slice(0, 160), clientId), summary: `draft "${label}": ${text.slice(0, 120)}` };
     }

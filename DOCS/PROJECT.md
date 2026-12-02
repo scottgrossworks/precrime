@@ -227,9 +227,18 @@ ledger window.
 - **One token per Google account** (2026-11-30). Each Chrome profile's Leedz extension
   posts its own account's token to :7000 every 15 minutes. The token server
   (INVOICER `server/mcp/mcp_gmail.js`) keeps each by account, and PRECRIME asks for
-  `GET /token?account=<VALUE_PROP email>` (drafts and the bounce sweep). Plain `/token`
+  `GET /token?account=<VALUE_PROP email>` for drafts. Plain `/token`
   still returns the latest token, for INVOICER. If the seller's account has no token, the
   error names the accounts the server holds.
+- **Bounce sweep reads every mailbox** (2026-12-02). A bounce lands in the account that
+  sent the mail, and the seller sends from more than one. The sweep reads each account the
+  token server holds, so a bounce in either inbox clears the dead address.
+- **The seller's order wins** (2026-12-02). A draft the seller orders (`enqueue
+  DRAFT_OUTREACH` with bookingIds or rows) skips the "already contacted", "generic inbox"
+  and "no reason to write" checks, and the model may not SKIP it; his instructions override
+  the template's sentence rules, and exact words he gives open the paragraph verbatim.
+  Those checks only filter the workflow's own automatic drafts. No email address still
+  blocks every draft.
   `PRECRIME_GMAIL_ALLOW_SEND=1` is the only override, and no launcher sets it.
 
 ### Models (`precrime_config.json` → `llm`)

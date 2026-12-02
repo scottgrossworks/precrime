@@ -55,20 +55,27 @@ function extractHardBounces(text) {
     return Array.from(emails);
 }
 
-async function _getToken() {
-    try {
-        // Bounces land in the seller's mailbox: ask for that account's token first (2026-11-30).
-        let want = '';
-        try { want = String((require('./runtime').VALUE_PROP || {}).email || '').trim().toLowerCase(); } catch (_) {}
-        if (want) {
-            const r = await fetch(`${TOKEN_URL}?account=${encodeURIComponent(want)}`, { signal: AbortSignal.timeout(3000) });
-            if (r.ok) { const j = await r.json(); if (j && j.token) return j.token; }
-        }
-        const res = await fetch(TOKEN_URL, { signal: AbortSignal.timeout(3000) });
-        if (!res.ok) return null;
-        const j = await res.json();
-        return (j && j.token) || null;
-    } catch (_) { return null; }
+// EVERY mailbox the seller sends from (Scott, 2026-12-02): a bounce lands in the account
+// that sent the mail. He sends from more than one, so the sweep reads each token the
+// token server holds: the VALUE_PROP account, plus the default one.
+async function _getTokens() {
+    const tokens = new Set();
+    const grab = async (url) => {
+        try {
+            const r = await fetch(url, { signal: AbortSignal.timeout(3000) });
+            const j = await r.json().catch(() => ({}));
+            if (r.ok && j && j.token) tokens.add(j.token);
+            return j || {};
+        } catch (_) { return {}; }
+    };
+    let want = '';
+    try { want = String((require('./runtime').VALUE_PROP || {}).email || '').trim().toLowerCase(); } catch (_) {}
+    if (want) await grab(`${TOKEN_URL}?account=${encodeURIComponent(want)}`);
+    // Ask for a non-account: the 404 lists every account the server holds a token for.
+    const all = await grab(`${TOKEN_URL}?account=_list_`);
+    for (const a of (Array.isArray(all.accounts) ? all.accounts : [])) await grab(`${TOKEN_URL}?account=${encodeURIComponent(a)}`);
+    await grab(TOKEN_URL);
+    return [...tokens];
 }
 
 async function _gmail(path, token) {
@@ -88,25 +95,29 @@ async function _gmail(path, token) {
 // a missing token / 403 (scope not yet granted) / network error yields an empty
 // result with a reason, so the caller (an in-process task) always completes cleanly.
 async function sweepBounces() {
-    const token = await _getToken();
-    if (!token) return { addresses: [], scanned: 0, reason: 'no_gmail_token' };
-    let list;
-    try {
-        list = await _gmail(`/messages?q=${encodeURIComponent(BOUNCE_QUERY)}&maxResults=25`, token);
-    } catch (e) {
-        return { addresses: [], scanned: 0, reason: e.status === 403 ? 'gmail_readonly_scope_missing' : `gmail_error:${e.message}` };
-    }
-    const ids = (list.messages || []).map(m => m.id);
+    const tokens = await _getTokens();
+    if (!tokens.length) return { addresses: [], scanned: 0, reason: 'no_gmail_token' };
     const found = new Set();
-    let scanned = 0;
-    for (const id of ids) {
+    let scanned = 0, lastErr = null, read = 0;
+    for (const token of tokens) {
+        let list;
         try {
-            const msg = await _gmail(`/messages/${id}?format=full`, token);
-            scanned++;
-            for (const addr of extractHardBounces(collectText(msg.payload))) found.add(addr);
-        } catch (_) { /* skip a single unreadable message */ }
+            list = await _gmail(`/messages?q=${encodeURIComponent(BOUNCE_QUERY)}&maxResults=25`, token);
+            read++;
+        } catch (e) {
+            lastErr = e.status === 403 ? 'gmail_readonly_scope_missing' : `gmail_error:${e.message}`;
+            continue;   // one unreadable mailbox never stops the others
+        }
+        for (const m of (list.messages || [])) {
+            try {
+                const msg = await _gmail(`/messages/${m.id}?format=full`, token);
+                scanned++;
+                for (const addr of extractHardBounces(collectText(msg.payload))) found.add(addr);
+            } catch (_) { /* skip a single unreadable message */ }
+        }
     }
-    return { addresses: Array.from(found), scanned };
+    if (!read) return { addresses: [], scanned: 0, reason: lastErr || 'no_gmail_token' };
+    return { addresses: Array.from(found), scanned, mailboxes: read };
 }
 
 module.exports = { sweepBounces, extractHardBounces, collectText };

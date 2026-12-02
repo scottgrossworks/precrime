@@ -1315,7 +1315,7 @@ async function draftOneBooking(bookingId, args) {
         // worker inline and return the full email. Real = also saved + Gmail Drafts + contacted.
         const { run } = require('./workers/DraftOutreachWorker');
         const r = await run({ targetId: bookingId, input: JSON.stringify({ instructions: args.instructions || '' }) },
-                            args.preview ? { preview: true } : { pipelineSave, pipelineMarkSent });
+                            args.preview ? { preview: true, userOrdered: true } : { pipelineSave, pipelineMarkSent, userOrdered: true });
         const p = r.preview;
         // DRAFTED means IN GMAIL. A Gmail failure is NOT IN GMAIL, never counted as drafted.
         const head = args.preview ? 'SAMPLE DRAFT (nothing saved, nothing in Gmail)'
