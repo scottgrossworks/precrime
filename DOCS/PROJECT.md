@@ -271,8 +271,11 @@ nothing is hunted and it retries in 10 minutes; a stale plan never runs.
   several drilled 3-6 times already.)
 - **The plan is on demand, as a scorecard.** Pressing 1 starts the workflow; nothing is
   printed. "show the plan" calls `pipeline plan`: the day's moves found / dry / running /
-  waiting, today's worker spend and open hot leedz, then the strategy, calendar, and each move
-  with its result and cost. The plan is PRECRIME's own benchmark for the day.
+  waiting, today's worker spend and open hot leedz, a 2-sentence strategy, then one line per
+  move with its result and cost (about 1.5k chars: read in seconds, and short enough that the
+  cheap chat model prints it whole; it rides in the chat history, never in worker prompts).
+  The calendar, brainstorm and each move's why stay in the plan file. The plan is PRECRIME's
+  own benchmark for the day.
 
 | Move kind | Demand signal | Hunter (task type) |
 |---|---|---|

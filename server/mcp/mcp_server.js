@@ -983,8 +983,9 @@ async function pipelineStatus(id, args) {
 
 // TODAY'S PLAN as a SCORECARD (2026-12-10): the plan is PRECRIME's own benchmark. On demand
 // only ("show the plan"): every move with where it stands (DONE found / DRY / RUNNING /
-// WAITING / FAILED) and what it cost, then the day's totals. Calendar and strategy come from
-// the plan file; moves and results from the DB. Compact on purpose: the chat prints it whole.
+// WAITING / FAILED) and what it cost, under the day's totals and a short strategy. Kept to
+// ~1.5k chars on purpose: a short view is read in seconds and the cheap chat model prints it
+// whole. The calendar, brainstorm and each move's why stay in the plan file (path at the end).
 async function todaysPlan() {
     const fs = require('fs');
     const { planFile } = require('./planLog');
@@ -1010,6 +1011,7 @@ async function todaysPlan() {
         orderBy: { createdAt: 'desc' }, select: { id: true, type: true, targetId: true, status: true, output: true, error: true }
     }) : [];
     const HUNTER = { fire: 'LAST_30_DAYS', web: 'EVENT_HUNT' };
+    const clip = (x, n) => { const t = String(x).replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 3).replace(/\s+\S*$/, '') + '...' : t; };
     const tally = { DONE: 0, DRY: 0, RUNNING: 0, WAITING: 0, FAILED: 0 };
     const lines = [];
     let n = 0;
@@ -1021,25 +1023,25 @@ async function todaysPlan() {
         const hunt = String(r.content).split(' HUNT: ').pop().trim();
         const t = tasks.find(x => x.targetId === r.id);
         const hunter = (t && t.type) || HUNTER[kind] || 'MINE_REASON';
-        let state = 'WAITING', said = `Task: ${hunt.slice(0, 150)}`;
+        let state = 'WAITING', said = clip(hunt, 80);
         if (t && t.status === 'claimed') { state = 'RUNNING'; }
         else if (t && t.status === 'done') {
             let out = {};
             try { out = JSON.parse(t.output || '{}'); } catch (_) {}
             const found = ['bookingIds', 'clientIds', 'signalIds'].some(k => Array.isArray(out[k]) && out[k].length);
             state = found ? 'DONE' : 'DRY';
-            said = String(out.summary || '(no summary)').slice(0, 170);
-        } else if (t && ['failed', 'cancelled'].includes(t.status)) { state = 'FAILED'; said = String(t.error || t.status).slice(0, 120); }
+            said = clip(out.summary || '(no summary)', 100);
+        } else if (t && ['failed', 'cancelled'].includes(t.status)) { state = 'FAILED'; said = clip(t.error || t.status, 80); }
         tally[state]++;
         const cost = t && ['done', 'failed'].includes(t.status) ? await spend.taskCost(t.type, t.id, model) : null;
-        lines.push(`${String(n).padStart(2)}. ${state.padEnd(7)} ${occ} [${hunter}] ${said}${cost != null ? ` ($${cost.toFixed(4)})` : ''}`);
+        lines.push(`${String(n).padStart(2)}. ${state.padEnd(7)} ${occ} ${hunter}: ${said}${cost != null ? ` ($${cost.toFixed(3)})` : ''}`);
     }
     const day = await spend.daySpend(model);
     const hot = await prisma.booking.count({ where: { status: 'hot', startDate: { gte: new Date() } } });
     const head = `TODAY'S PLAN (made ${made}): ${reasons.length} moves -- ${tally.DONE} found, ${tally.DRY} dry, ${tally.RUNNING} running, ${tally.WAITING} waiting${tally.FAILED ? `, ${tally.FAILED} failed` : ''}.` +
         `\nSpend today (all workers): ${day && day.cost != null ? '$' + day.cost.toFixed(3) : 'n/a'}${day ? ` (${day.sessions} sessions, ${Math.round(day.tokens / 1000)}k tokens)` : ''}. Hot leedz open: ${hot}.`;
-    return [head, '', 'STRATEGY: ' + grab('Strategy'), '', 'CALENDAR:', grab('Calendar'), '', 'MOVES:', ...lines, '',
-        `(Full plan with the brainstorm and the why of each move: ${planFile()})`].join('\n');
+    const strategy = (grab('Strategy').match(/[^.!?]+[.!?]+/g) || [grab('Strategy')]).slice(0, 2).join('').trim();
+    return [head, 'Strategy: ' + strategy, '', ...lines, '', `Full plan (calendar, brainstorm, the why of each move): ${planFile()}`].join('\n');
 }
 
 async function pipelineWorkStatus(id) {
