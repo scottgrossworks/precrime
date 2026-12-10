@@ -226,7 +226,7 @@ function parseDdg(html, max) {
         if (!a) continue;
         let url = a[1];
         const m = url.match(/uddg=([^&]+)/);
-        if (m) url = decodeURIComponent(m[1]);
+        if (m) { try { url = decodeURIComponent(m[1]); } catch (_) { continue; } }
         if (url.startsWith('//')) url = 'https:' + url;
         if (/duckduckgo\.com\/y\.js|ad_provider|ad_domain/.test(url)) continue;   // sponsored
         const sn = b.match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/);
@@ -236,7 +236,7 @@ function parseDdg(html, max) {
 }
 async function searchWeb(query, max) {
     const n = Math.min(10, Math.max(1, Number(max) || 5));
-    const r = await browseUrlWith(SEARCH_URL + encodeURIComponent(String(query || '')), { htmlContent: true });
+    const r = await browseUrlWith(SEARCH_URL + encodeURIComponent(String(query || '').toWellFormed()), { htmlContent: true });
     if (!r.ok) return { ok: false, query, error: r.error, results: [] };
     return { ok: true, query, results: parseDdg(r.text, n) };
 }

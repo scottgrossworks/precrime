@@ -81,13 +81,16 @@ function parse(md) {
         ...(areaText.match(/\b\d{3}(?=xx\b)/gi) || []),
         ...serviceZips.map(z => z.slice(0, 3))
     ]));
-    // BOOKING WINDOW (2026-10-14): the first ISO date in '## BOOKING WINDOW' is the
-    // earliest acceptable event date. Consumed by classify (cold 'before_booking_window'),
-    // the OUTREACH-READY list, and the DRAFT_OUTREACH enqueue gate. '' = no window.
-    const windowSec = sec['BOOKING WINDOW'] || { intro: [], sub: {} };
-    const windowMatch = [].concat(windowSec.intro, Object.values(windowSec.sub).flat())
-        .join('\n').match(/\b\d{4}-\d{2}-\d{2}\b/);
-    const earliestBookingDate = windowMatch ? windowMatch[0] : '';
+    // TARGET DATES (2026-12-09): the ONLY dates the system works on. **From:** and **To:**
+    // are ISO dates; the bullets are the occasions inside them to hunt for. Consumed by
+    // classify (cold outside the dates), the drill ranker, the OUTREACH-READY list, and
+    // the reason/event-hunt prompts. Empty = no date limit.
+    const datesSec = sec['TARGET DATES'] || { intro: [], sub: {} };
+    const datesKv = _keyVals(datesSec.intro);
+    const iso = (s) => ((String(s || '').match(/\b\d{4}-\d{2}-\d{2}\b/) || [])[0]) || '';
+    const earliestBookingDate = iso(datesKv['from']);
+    const latestBookingDate = iso(datesKv['to']);
+    const targetOccasions = _bullets(datesSec.sub['Occasions']);
 
     return {
         trade:            product['trade'] || '',
@@ -102,7 +105,9 @@ function parse(md) {
         serviceZips,
         serviceZipPrefixes,
         earliestBookingDate,
-        pitch:            _prose((sec['THE PITCH'] || {}).intro),
+        latestBookingDate,
+        targetOccasions,
+        pitch:           _prose((sec['THE PITCH'] || {}).intro),
         whyUs:            _bullets((sec['WHY US'] || {}).intro),
         buyerRoles:       _bullets(who['Buyer Roles']),
         audienceSegments: _bullets(who['Audience Segments']),
@@ -130,6 +135,9 @@ function parse(md) {
         // Signature keeps the seller's own blank lines (only leading/trailing ones are cut).
         signature:        _block(outreach['Signature']),
         sampleEmail:      _joinNonEmpty(outreach['Sample Email']),
+        // '### Event Email' (2026-12-09): the letter for a REAL upcoming event PRECRIME found
+        // (awards night, company party). Same shape as the Sample Email. Optional.
+        eventEmail:       _joinNonEmpty(outreach['Event Email']),
         // '### Style Rules' (2026-11-20): the user's own drafting rubric, injected verbatim into DRAFT_PROMPT.
         styleRules:       _joinNonEmpty(outreach['Style Rules'])
     };

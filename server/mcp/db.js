@@ -94,13 +94,16 @@ async function conductorGetReadyTasks(limit) {
     const drills = await coreTasks.getReadyTasksByTypes(['DRILL_DOWN'], cap);
     const rest = cap - drills.length;
     let others = [];
+    // EVENT_HUNT (2026-12-09) rides with mining, ahead of it: hunting the real dated events
+    // of the TARGET DATES is the session's plan of attack, not background work.
+    const HUNTS = ['EVENT_HUNT', 'MINE_REASON'];
     if (rest > 0) {
         if (drills.length || await drillOpen()) {
-            others = await coreTasks.getReadyTasksByTypes(['MINE_REASON'], rest);
+            others = await coreTasks.getReadyTasksByTypes(HUNTS, rest);
         } else {
-            const mines = await coreTasks.getReadyTasksByTypes(['MINE_REASON'], rest);
+            const mines = await coreTasks.getReadyTasksByTypes(HUNTS, rest);
             const miningActive = mines.length > 0
-                || (await prisma.task.count({ where: { type: 'MINE_REASON', status: 'claimed' } })) > 0;
+                || (await prisma.task.count({ where: { type: { in: HUNTS }, status: 'claimed' } })) > 0;
             others = miningActive ? mines
                 : await coreTasks.getReadyTasksByTypes(WORKER_TYPES.filter(t => t !== 'DRILL_DOWN'), rest);
         }

@@ -48,6 +48,11 @@ const WORKER_MANIFEST = {
     // multi-turn query loop IS the work) and deliberately ships NO tavily
     // extension: it structurally cannot spend a web-search credit.
     MINE_REASON:         { skill: 'mine-reason.md',         extensions: [],         actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'] },
+    // EVENT_HUNT (2026-12-09): the OUTWARD twin of MINE_REASON. Given one event REASON
+    // reasoned from the calendar ("OC startup groups hold year-end founder awards in early
+    // December"), search the web for the REAL dated instances inside the TARGET DATES and
+    // save each organizer + event. DRILL_DOWN then finds the contact; the judge makes it hot.
+    EVENT_HUNT:          { skill: 'event-hunt.md',          extensions: ['tavily'], actions: [...SAVE_COMPLETE, 'browse', 'signal'], tools: ['pipeline', 'find'] },
     // skill:null = IN-PROCESS (never spawns, never connects with ?scope=); the
     // entry is kept so the scope table stays total over historical task types.
     // FIND/ENRICH/DRAFT converted 2026-08-06 (workers/FindClientSourcesWorker.js,

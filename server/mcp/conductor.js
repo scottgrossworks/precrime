@@ -158,6 +158,27 @@ function recipeExtLines(taskType, browserChannel, taskId) {
     return [...precrime, ...names.flatMap(n => EXT_BLOCKS[n] || [])];
 }
 
+// The SAME extension set as a Claude --mcp-config file (precrime.bat workers, 2026-12-04):
+// claude workers get the scoped precrime URL and only the servers their task needs, exactly
+// like the goose recipe. 'developer' is claude's own built-in tools, so it maps to nothing.
+function claudeMcpConfig(taskType, browserChannel, taskId) {
+    const servers = {
+        precrime: { type: 'http', url: `http://127.0.0.1:5179/mcp?scope=${taskType}${taskId ? `&task=${taskId}` : ''}` }
+    };
+    const BLOCKS = {
+        tavily: { command: 'python', args: [_TAVILY_ARG] },
+        rss:    { command: 'node', args: [_RSS_ARG] },
+        chrome: { type: 'http', url: 'http://127.0.0.1:12306/mcp' }
+    };
+    const NAMES = { tavily: 'tavily', rss: 'precrime-rss', chrome: 'chrome' };
+    const m = WORKER_MANIFEST[taskType];
+    const names = (browserChannel && taskType === 'SCRAPE_SOURCE' && m && m.browser)
+        ? m.browser.extensions
+        : (m ? m.extensions : ['tavily']);
+    for (const n of names) if (BLOCKS[n]) servers[NAMES[n]] = BLOCKS[n];
+    return { mcpServers: servers };
+}
+
 // Build a full recipe: named+scoped extensions + the skill (with injected packet) as the
 // instructions block scalar. Block scalar (|) needs every line indented; content needs no
 // YAML escaping. `prompt` auto-starts the run.
@@ -668,6 +689,16 @@ async function conductorLoop(cfg, hooks) {
                         relevanceSignals: vp.relevanceSignals, notRelevantSignals: vp.notRelevantSignals
                     };
                 }
+                // EVENT_HUNT: what to hunt, where, and inside which dates -- all from VALUE_PROP.
+                if (task.type === 'EVENT_HUNT') {
+                    const vp = require('./runtime').VALUE_PROP || {};
+                    _packet.vp = {
+                        trade: vp.trade, geography: vp.geography, buyerRoles: vp.buyerRoles,
+                        audienceSegments: vp.audienceSegments, notBuyer: vp.notBuyer, bannedTerms: vp.bannedTerms, adjacentVendors: vp.competitorTrades,
+                        targetDates: { from: vp.earliestBookingDate || null, to: vp.latestBookingDate || null,
+                                       occasions: vp.targetOccasions || [] }
+                    };
+                }
                 // Packet + terse directive ride the end of the instructions (recency
                 // position, strong for instruction-following).
                 skillContent = skillContent +
@@ -702,10 +733,20 @@ async function conductorLoop(cfg, hooks) {
                         // cmd.exe's 8191-char arg limit and contain markdown that breaks cmd quoting.
                         // goose reads it via --instructions; claude via its Read tool.
                         fs.writeFileSync(tmpMd, skillContent, 'utf8');
+                        // Claude workers: scoped MCP servers from a per-task config (never the
+                        // project .mcp.json, whose unscoped precrime URL would overwrite the
+                        // user's numbered rows).
+                        let mcpFlags = '';
+                        if (process.env.PRECRIME_WORKER_MCP_CONFIG === '1') {
+                            const tmpMcp = path.join(os.tmpdir(), `precrime-${task.id}.mcp.json`);
+                            fs.writeFileSync(tmpMcp, JSON.stringify(claudeMcpConfig(task.type, task.browserChannel, task.id)), 'utf8');
+                            // --mcp-config takes MANY values: a flag must follow it, or it eats the prompt.
+                            mcpFlags = ` --mcp-config "${tmpMcp}" --strict-mcp-config`;
+                        }
                         const skillPrompt = workerInstFlag
                             ? `${workerInstFlag} "${tmpMd}"`
                             : `"Read the skill file at ${tmpMd} using the Read tool, then execute every instruction in it exactly. This is an automated PRECRIME worker task — use the precrime__pipeline MCP tools as the file directs. Do not ask for confirmation; proceed immediately."`;
-                        cmdLine = `${workerBin} ${workerBaseArgs.join(' ')}${nameFlags} ${skillPrompt}`;
+                        cmdLine = `${workerBin} ${workerBaseArgs.join(' ')}${nameFlags}${mcpFlags} ${skillPrompt}`;
                     }
                     fs.writeFileSync(tmpBat,
                         `@echo off\r\n${cmdLine}\r\nexit /b %errorlevel%\r\n`,
@@ -723,6 +764,7 @@ async function conductorLoop(cfg, hooks) {
                         try { fs.unlinkSync(tmpMd);  } catch (_) {}
                         try { fs.unlinkSync(tmpBat); } catch (_) {}
                         try { if (tmpRecipe) fs.unlinkSync(tmpRecipe); } catch (_) {}
+                        try { fs.unlinkSync(path.join(os.tmpdir(), `precrime-${task.id}.mcp.json`)); } catch (_) {}
                     }, 500);
                     proc.once('exit',  _clean);
                     proc.once('error', _clean);

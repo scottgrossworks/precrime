@@ -64,7 +64,7 @@ const TOOL_DEFS = [
                         properties: {
                             action: {
                                 type: 'string',
-                                enum: ['status', 'configure', 'get_config', 'get_task', 'next', 'save', 'delete', 'rescore', 'resolve_dates', 'share_booking', 'dismiss_booking', 'ignore', 'report_session', 'audit_session', 'next_source', 'mark_source', 'add_sources', 'import_sources', 'work_status', 'judge_affected', 'plan_tasks', 'enqueue', 'claim_task', 'complete_task', 'tasks', 'recycler', 'bounce_sweep', 'browse', 'web_search', 'signal', 'pause', 'resume', 'shutdown', 'mark_sent', 'mark_bounced'],
+                                enum: ['status', 'configure', 'get_config', 'get_task', 'next', 'save', 'delete', 'rescore', 'resolve_dates', 'share_booking', 'dismiss_booking', 'ignore', 'report_session', 'audit_session', 'next_source', 'mark_source', 'add_sources', 'import_sources', 'work_status', 'plan', 'judge_affected', 'plan_tasks', 'enqueue', 'claim_task', 'complete_task', 'tasks', 'recycler', 'bounce_sweep', 'browse', 'web_search', 'signal', 'pause', 'resume', 'shutdown', 'mark_sent', 'mark_bounced'],
                                 description: 'Which pipeline operation to run.'
                             },
                             term: {

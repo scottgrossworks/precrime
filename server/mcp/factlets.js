@@ -546,7 +546,8 @@ async function computeBookingTargetScore(bookingId) {
         genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
         bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],   // banned categories are cold forever (retro-enforced in classify)
         serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],   // out-of-area zips are cold forever (same choke point)
-        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // events before the BOOKING WINDOW are cold forever
+        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // VALUE_PROP TARGET DATES From
+        latestBookingDate: (VALUE_PROP && VALUE_PROP.latestBookingDate) || '',      // VALUE_PROP TARGET DATES To
         orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || []
     });
 
@@ -606,7 +607,8 @@ function classifyBookingProcedural(booking, client) {
         genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
         bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],   // banned categories are cold forever (retro-enforced in classify)
         serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],   // out-of-area zips are cold forever (same choke point)
-        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // events before the BOOKING WINDOW are cold forever
+        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // VALUE_PROP TARGET DATES From
+        latestBookingDate: (VALUE_PROP && VALUE_PROP.latestBookingDate) || '',      // VALUE_PROP TARGET DATES To
         orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || []
     });
 }

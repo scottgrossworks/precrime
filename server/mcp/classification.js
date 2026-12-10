@@ -176,6 +176,10 @@ function classify(client, booking, opts) {
     // before it is out of scope -- COLD FOREVER, same retro-enforcement choke point.
     if (o.earliestBookingDate && booking && booking.startDate &&
         new Date(booking.startDate).getTime() < new Date(o.earliestBookingDate).getTime()) return cold('before_booking_window');
+    // VALUE_PROP '## TARGET DATES' To (2026-12-09): an event after the last target date is
+    // out of focus. Cold here = not drilled, not hot, not listed; moving To brings it back.
+    if (o.latestBookingDate && booking && booking.startDate &&
+        new Date(booking.startDate).getTime() > new Date(o.latestBookingDate + 'T23:59:59Z').getTime()) return cold('after_target_dates');
     // BANNED TERMS (retro-enforcement, 2026-07-14): save-time blocking only stops NEW
     // rows -- grandfathered rows (and organizer variants like "Comikaze" that dodge the
     // name match) kept re-entering brewing on every re-judge sweep. A banned category is

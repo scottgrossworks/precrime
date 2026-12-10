@@ -35,9 +35,21 @@ moment it happens, and arrive with VALUE_PROP as the bucket.
   lifecycle. His other tools own the sale. The client row persists because past bookings
   are the best source of future bookings.
 
+**The north star: HOT LEEDZ** (Scott, 2026-12-09). Nothing else matters. A hot leed is a
+named decision-maker, a dated event inside the TARGET DATES, and a demand signal, either
+**explicit** (someone asks for the service now) or **inferred** (facts stack into an argument
+you can say out loud: who hires, the dated event, they hired this kind of entertainment
+before, they credit their vendors, the theme fits). Never fabricated; PRECRIME's job is to
+find the evidence that makes the prediction good enough to write a well-informed email.
+
 **Mine first, discover second.** About 3,000 existing clients, from four years of Square
 payments, Gmail and calendar history, are the most valuable asset. Reasons to re-contact
 them come before scraping strangers. Web discovery is the fallback.
+
+**Everything about the seller lives in `DOCS/VALUE_PROP.md`.** Trade, pricing, buyers,
+service area, the **TARGET DATES** PRECRIME works on, the emails and the signature. To change
+what PRECRIME hunts, edit VALUE_PROP. `precrime_config.json` holds only system settings
+(API keys, models, worker limits). No occasion lists, seasons or dates in code.
 
 **Agentic, but every rule that matters lives in code.** The LLM does judgment: is this
 buyer real, does this factlet matter, write one paragraph. Control flow, gates and
@@ -187,13 +199,80 @@ ledger window.
 
 **Workers.** `server/mcp/workerManifest.js` is the single source of worker capability.
 - **In-process, one LLM call or none:** ENRICH_CLIENT, FIND_CLIENT_SOURCES, APPLY_FACTLET,
-  DRAFT_OUTREACH, LAST_30_DAYS (Python CLI), BOUNCE_SWEEP, JUDGE_AFFECTED, SquareSync.
+  DRAFT_OUTREACH, LAST_30_DAYS (Python CLI; topics come from the plan's `fire` reasons, no
+  fixed topic list), BOUNCE_SWEEP, JUDGE_AFFECTED, SquareSync.
 - **Spawned goose agents:** SCRAPE_SOURCE (`skills/url-loop.md`), DRILL_DOWN, DRILL_CONTAINER,
-  DISCOVER_SOURCES, MINE_REASON, plus the fb/ig harvesters (one at a time, they own Chrome).
+  DISCOVER_SOURCES, MINE_REASON, EVENT_HUNT, plus the fb/ig harvesters (one at a time, they own Chrome).
 - Spawned workers inherit env; `llm.models.worker` becomes `GOOSE_MODEL` for them.
 
 **Sources** live in `data/sources/<channel>.md`. The server is the only writer, via
 `add_sources`. A yield-aware cooldown fallows a source 2 days if it was fertile, 14 if barren.
+
+### The daily plan of attack (2026-12-10)
+**THE ETHOS (Scott, 2026-12-10): the brainstorming is the system's job.** Scott does not list
+kinds of events, clients or places for the planner, and neither does code or the prompt. The
+planner learns the business from VALUE_PROP, knows the calendar, observes the world (the
+region's communities, industries, institutions, traditions, this season), learns from what
+PRECRIME's own hunts found and missed, and invents the hosts itself, creatively and
+specifically. The workers are dogged until they find client + booking = hot leed.
+Business-specific granularity (which buyers, which kinds of events) belongs ONLY in
+VALUE_PROP, edited by the user. `REASON_PROMPT.json` and `event-hunt.md` must never carry
+lists of event types, venues, cultures or cities.
+
+**Strategy -> plan -> tasks.** Every session opens with a written plan, and every move in it
+IS one queued task. The first planning pass after the server starts calls the planner LLM
+(`reasons/ReasonGenerator.js` + `REASON_PROMPT.json`), retires the previous session's plan
+(its reasons deleted, their unstarted hunts cancelled), and writes
+**`logs/planner_<M>-<D>-<YYYY>.md`**:
+- **Brainstorm:** for every occasion in the next 10 weeks, at least 8 kinds of hosts and where
+  each one's plans show up online before the event.
+- **Calendar:** every holiday and occasion from today to the end of the TARGET DATES. Code
+  adds "21 days away (3 weeks)"; the model never does arithmetic.
+- **Strategy:** a few sentences on where the hot leedz most likely are in the coming weeks,
+  and why today's moves go after them in this order.
+- **Today's moves:** up to 12, nearest occasion first, each with its occasion and date, its
+  hunter, the WHY (who will need the service, which demand signal) and the precise TASK.
+  The planner takes the NEXT step past the calendar. Example: "New Year's Eve, 3 weeks away:
+  wineries, breweries, hotels and rooftop bars throwing NYE parties; hosts soliciting photo
+  booths or DJs for NYE (they are buying guest entertainment); people asking for NYE
+  entertainers in local Facebook groups, Reddit and Nextdoor."
+- Then one line per finished EVENT_HUNT, MINE_REASON or DRILL_DOWN with what it found, and a
+  line each time the workflow starts.
+
+The planner reasons from: today, the TARGET DATES and their Occasions, the VALUE_PROP buyer
+slice (including its adjacent vendor trades), **recent hunt and drill results** (14 days), and
+**the seller's own book** (gigs booked in the same months last year, with titles,
+so the plan names them). Only THIS session's plan is hunted. If the planner's answer is
+unusable, nothing is hunted and it retries in 10 minutes; a stale plan never runs.
+
+| Move kind | Demand signal | Hunter (task type) |
+|---|---|---|
+| `web` | events, related-vendor solicitations, forum asks | EVENT_HUNT (`skills/event-hunt.md`): web search plus the seller's logged-in Chrome (`browse`) |
+| `fire` | explicit: people posting now | LAST_30_DAYS (the move's TASK is the search phrase) |
+| `seasonal`, `trajectory`, `referral` | past clients whose next occasion is in the dates | MINE_REASON (the client book) |
+
+EVENT_HUNT saves each real dated event (organizer = client, event = booking with date, venue,
+source page) and writes the demand evidence it found, and the slots still empty, into the
+booking's `notes`, which the judge reads. A forum ask with no real name behind it becomes a
+`signal`, and a DRILL_DOWN worker chases the poster. DRILL_DOWN then finds the contact
+person; the judge makes it hot. Hunts run beside drills and ahead of scraping and discovery.
+
+**TARGET DATES are enforced in code** (`classification.js`): an event before From or after To
+is cold, is never drilled, never turns hot, and never appears in OUTREACH-READY. Moving the
+dates brings it back.
+
+**Logs:** `logs/` holds only run progress (the planner files). Snapshots and old logs live in
+`logs/TMP/`.
+
+**VALUE_PROP is the canonical customer list.** Its Buyer Roles and Audience Segments are where the
+user is specific and casts a wide net (Scott's lists trade groups, chambers, startup and founder
+networks, conferences, firms). It is re-read at every startup; the planner reasons FROM it and
+brainstorms beyond it, and EVENT_HUNT gets the Audience Segments too, so an event listed there
+(a bridal expo, a trade show) is a buyer even when its guests are vendors.
+
+**In the chat:** "show today's plan" (or "what are you doing today") calls `pipeline plan`, which
+returns the latest plan (calendar, strategy, moves) and every hunt result since; the brainstorm
+stays in the file. The launchers wait up to 4 minutes for the first plan (it takes 25-60 s).
 
 ### Interactive CRM flow (what Scott actually uses daily)
 1. **Search:** `precrime__find({action:"bookings", filters:{status:"booked", monthIn:[11,12] | startDateGte/Lte | search}})`.
@@ -210,17 +289,29 @@ ledger window.
 4. **Next page:** the same search with `offset`.
 
 ### How a draft is built (`DraftOutreachWorker.js` + `DRAFT_PROMPT.json`)
-- **Code** writes the salutation. A name that looks like an organization gets "Hello,".
-- **The model** writes ONLY paragraph 1 and the SUBJECT/OCCASION line. Code then pastes
-  VALUE_PROP `### Sample Email` paragraphs 2+ verbatim, with [OCCASION] filled in, then `### Signature`.
-- **The template family is picked from facts:**
-  - re-hire: there's a real past paid job, so mention it;
-  - real upcoming event: name it and its month;
-  - seasonal: the season comes from **today**, never from a booking date;
-  - booker: the roster pitch.
-- **Code fact-checks the paragraph:** every capitalized name and year must be in FACTS; the
-  price comes from code; forbidden phrases, "again" without a past job, domains, pressure
-  language and length are all checked. One rewrite is allowed, then NOT DRAFTED.
+**The email is the output of the system** (2026-12-10). It must get read and turn a hot leed
+into a sale, so every email is written for one person, one occasion, one moment.
+- **Code** writes the salutation (a name that looks like an organization gets "Hello,") and
+  appends `### Signature`.
+- **The model writes the whole body** (40-90 words, 2-3 short paragraphs) and the subject. It
+  BORROWS from the client's history (every past gig or meeting, said like a person by code:
+  "last December", with months since, so it can use an anniversary), from their dossier, and
+  from their upcoming event, and ties it to the TRIGGER: the occasion coming up in the TARGET
+  DATES, a year since their wedding, their event's date. It describes the service only from
+  VALUE_PROP's pitch and why-us lines, picking the one or two that fit.
+- **VALUE_PROP `### Sample Email` and `### Event Email` are samples of Scott's voice**, not
+  templates: the model may not copy their sentences or details. (The 2026-11-20 fixed template,
+  where code pasted the Sample Email's paragraphs 2+ into every email, is gone.)
+- **The trigger is picked from facts:** re-hire (a real past paid job), real upcoming event,
+  tipper (met as a guest at someone else's party; never mentions the tip), booker.
+- **Code fact-checks the email:** every capitalized name and year must be in FACTS or the
+  service text; no question marks; the price comes from code; forbidden phrases, "again"
+  without a past job, domains, pressure language, the seller's own name, and length (over 110
+  words) are all checked. One rewrite is allowed, then NOT DRAFTED. (Fixed 2026-12-10: the
+  seller-name and "would love" checks had a `\b` inside a JS template string, which is a
+  backspace, so they never fired.)
+- **No hidden characters:** invisible Unicode format characters are stripped from the subject
+  and body before the Gmail draft is created.
 - **Gmail:** the draft goes only to the VALUE_PROP **Email:** account
   (drawingshowscott@gmail.com). If the :7000 token belongs to any other account, it refuses
   and says which account it found. It creates drafts only, never sends.
@@ -288,6 +379,9 @@ tokens per spawned task: SCRAPE about 118k, DRILL 107k, DISCOVER 155k, MINE_REAS
 - Chrome tabs close after each fetch (live test).
 
 **Not proven:**
+- the daily plan of attack and EVENT_HUNT in a live session (2026-12-10: planning calls on a
+  copy of the DB produced a 12-move plan, each move one task; no hunt has run yet);
+- whole-email drafts in Gmail (2026-12-10: previewed on 3 real clients, not yet sent to Drafts);
 - goose chat behaviour on gemini-3.1-flash-lite over a long session.
 
 **Seen 2026-11-29, not fixed:**
@@ -311,6 +405,9 @@ tokens per spawned task: SCRAPE about 118k, DRILL 107k, DISCOVER 155k, MINE_REAS
 - Event-as-Client gap: a dateless event or org saved as a Client can't be pruned by date.
 - Google Alerts → RSS needs Scott's Google account (the gate and scorer are ready).
 - `TDS/precrime/scripts/list_drafts.js` was written by a goose session, not part of the product.
+- 2026-12-03 11:30: the TDS drafter files (`DraftOutreachWorker.js`, `DRAFT_PROMPT.json`) were
+  overwritten by an older copy, undoing the seller-ordered fix (4053bf2). Restored 2026-12-09.
+  Cause unknown.
 
 ## 5. Roadmap (in order; do not start the next before the previous is proven on real data)
 1. **Prove the daily CRM loop on the cheap models.** Search → draft 10 → mark → next 10,
@@ -326,7 +423,8 @@ tokens per spawned task: SCRAPE about 118k, DRILL 107k, DISCOVER 155k, MINE_REAS
 6. **Portability:** Linux/AWS, local models.
 
 ## 6. Files that are read by code (never move or rename)
-`DOCS/VALUE_PROP.md` (identity, Sample Email, Signature, service area, forbidden phrases),
+`DOCS/VALUE_PROP.md` (identity, TARGET DATES, Sample Email, Event Email, Signature, service area,
+forbidden phrases),
 `DOCS/SCORING.json`, `DOCS/PROMPTS.json`, `DOCS/PEER_SOURCES.json`, `DOCS/BLACKLIST.md`
 (live-watched; deployment data; preserve on rebuild), `server/mcp/workers/*_PROMPT.json`,
 `server/mcp/reasons/REASON_PROMPT.json`. All LLM prompts live in JSON next to their consumer

@@ -159,7 +159,10 @@ async function computeNearHotBookings() {
         // kept earning workers to look up a Texas zip code. Same judge-payload
         // lesson as 2026-07-16: the rule is useless unless every caller hands over
         // the data.
-        serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || []
+        serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],
+        // TARGET DATES (2026-12-09): an event outside them classifies cold, so it never earns a drill.
+        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',
+        latestBookingDate: (VALUE_PROP && VALUE_PROP.latestBookingDate) || ''
     };
     const bookings = await prisma.booking.findMany({
         where: {

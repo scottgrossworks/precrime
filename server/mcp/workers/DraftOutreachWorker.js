@@ -66,7 +66,11 @@ async function createGmailDraft(to, subject, bodyText) {
         } catch (e) { return { ok: false, why: `gmail profile check failed: ${e.message}` }; }
         if (got !== want) return { ok: false, why: `Gmail is authorized as ${got || 'an unknown account'}, not ${want}: click Authorize Gmail in the Leedz extension, sign in as ${want}, then draft these rows again` };
     }
-    const mime = [`To: ${to}`, `Subject: ${subject}`, 'Content-Type: text/plain; charset=utf-8', '', String(bodyText).replace(/\r?\n/g, '\r\n')].join('\r\n');
+    // NO HIDDEN CHARACTERS (2026-12-10): strip every invisible Unicode format character
+    // (zero-width spaces/joiners, BOM, bidi marks, tag characters, soft hyphen) and turn
+    // non-breaking spaces into plain spaces, so the email is exactly the visible text.
+    const clean = (t) => String(t).replace(/[\p{Cf}­]/gu, '').replace(/[   ]/g, ' ');
+    const mime = [`To: ${to}`, `Subject: ${clean(subject)}`, 'Content-Type: text/plain; charset=utf-8', '', clean(bodyText).replace(/\r?\n/g, '\r\n')].join('\r\n');
     const raw = Buffer.from(mime, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     try {
         const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/drafts', {
@@ -181,30 +185,33 @@ async function run(task, deps) {
         (client.company && nm.toLowerCase() === String(client.company).trim().toLowerCase());
     const first = isOrgName ? '' : (nm.split(/\s+/)[0] || '');
     const salutation = first.length >= 2 ? `Dear ${first.charAt(0).toUpperCase()}${first.slice(1)},` : 'Hello,';
-    // FIXED-TEMPLATE DRAFT (2026-11-20). The model kept rewriting the seller's sentences
-    // into "AI slop" ("turn guests into stars", "instead of just a memory") and inventing
-    // facts ("Simon Law Group" on Snapchat's email, 2019 stated as 2021). So the model now
-    // writes ONLY the first paragraph. Every other line of the Sample Email is pasted
-    // VERBATIM, then the Signature. Sample lines (blank lines dropped by the parser):
-    //   [0] salutation (code)  [1] first paragraph (model)  [2..] the seller's fixed text.
-    const sampleLines = String(tpl).split('\n').map(l => l.trim()).filter(l => l && !/^-{3,}$/.test(l));   // drop the markdown --- divider
-    const sampleP1 = sampleLines[1] || '';
-    let fixedRest = sampleLines.slice(2).join('\n\n');
-    if (!isRehire) fixedRest = fixedRest.replace(/\banother\b/i, 'a');   // "Let's book another party" needs a first one
+    // THE WHOLE EMAIL IS WRITTEN FOR THIS PERSON (Scott, 2026-12-10). The 2026-11-20 fixed
+    // template (model wrote paragraph 1, code pasted the Sample Email's other paragraphs) made
+    // every email the same email. Now the model writes the whole body from THIS client's history
+    // and the trigger; the seller's Sample Email and Event Email are samples of his voice, not
+    // text to reuse. What stays CODE: salutation, signature, dates said like a person, price,
+    // and the fact check below (every name and year must come from FACTS or the service).
     // WHEN, SAID LIKE A PERSON, BY CODE: "last December" only for last year.
-    let pastEvent = null;
-    if (isRehire && lastJob && lastJob.startDate) {
-        const d = new Date(lastJob.startDate), yrs = new Date().getFullYear() - d.getUTCFullYear();
+    const whenSaid = (date) => {
+        const d = new Date(date), months = (Date.now() - d.getTime()) / (30.44 * 86400000);
+        const yrs = new Date().getFullYear() - d.getUTCFullYear();
         const mon = d.toLocaleString('en-US', { month: 'long', timeZone: 'UTC' });
-        const when = yrs <= 0 ? `this ${mon}` : yrs === 1 ? `last ${mon}` : yrs <= 3 ? 'a couple years ago' : 'a few years ago';
-        const t = String(lastJob.title || '');
-        // Payment-record titles ("$200 visit", "Re-engagement: X (tip)") are not event names:
-        // say the trade instead. Trade comes from VALUE_PROP, never a hardcoded word.
-        const what = /commission/i.test(t) ? `a commissioned ${TRADE_WORD.replace(/s$/, "")} piece`
-                   : /\$|visit|square|re-engagement|\bgig\b|\btip\b/i.test(t) || t.toLowerCase().includes(TRADE_WORD) ? TRADE_WORD : t;
-        const place = lastJob.location && !/\d/.test(lastJob.location) ? lastJob.location : null;
-        pastEvent = { what, when, ...(place ? { venueWhereItHappened: place } : {}) };
-    }
+        return months < 1 ? 'a few weeks ago' : yrs <= 0 ? `this ${mon}` : yrs === 1 ? `last ${mon}`
+             : yrs <= 3 ? 'a couple years ago' : 'a few years ago';
+    };
+    // Payment-record titles ("$200 visit", "Re-engagement: X (tip)") are not event names:
+    // say the trade instead. Trade comes from VALUE_PROP, never a hardcoded word.
+    const whatSaid = (t) => /commission/i.test(t) ? `a commissioned ${TRADE_WORD.replace(/s$/, "")} piece`
+        : /\$|visit|square|re-engagement|\bgig\b|\btip\b/i.test(t) || t.toLowerCase().includes(TRADE_WORD) ? TRADE_WORD : t;
+    // THEIR HISTORY with the seller, newest first: what, when, and whether they hired him or
+    // met him as a guest (a tip). The anniversary of each is a trigger the model may use.
+    const history = priorJobs.slice(0, 5).filter(b => b.startDate).map(b => {
+        const place = b.location && !/\d/.test(b.location) ? b.location : null;
+        const monthsAgo = Math.round((Date.now() - new Date(b.startDate).getTime()) / (30.44 * 86400000));
+        return { what: whatSaid(String(b.title || '')), when: whenSaid(b.startDate), monthsAgo,
+                 they: isJob(b) ? 'hired the seller' : 'met the seller as a guest at someone else\'s event (never mention a tip or money)',
+                 ...(place ? { venueWhereItHappened: place } : {}) };
+    });
     // Company: the record's, else the email's own domain ("cwatts@snapchat.com" -> snapchat).
     const FREE_MAIL = /^(gmail|googlemail|yahoo|ymail|rocketmail|hotmail|outlook|live|msn|icloud|me|mac|aol|comcast|att|sbcglobal|verizon|cox|charter|earthlink|bellsouth|frontier|roadrunner|protonmail|proton|gmx|mail|zoho)$/i;
     const domLabel = (String(client.email || '').split('@')[1] || '').split('.')[0] || '';
@@ -218,28 +225,19 @@ async function run(task, deps) {
     const stdRate = ((String((VALUE_PROP && VALUE_PROP.rate) || '').match(/\$\d[\d,]*(\/hr)?/) || [])[0]) || '';
     const paidBefore = isRehire && lastJob ? Number(lastJob.totalAmount || 0) : 0;
     const priceToQuote = paidBefore > 0 ? `same as last time, $${paidBefore}` : stdRate;
-    // Occasions are phrased to finish Scott's sentence "are you planning a party of your own this
-    // year, <occasions>?" No religion-specific holidays (Hanukkah, Purim, Passover, High Holy Days):
-    // nothing in a client record says which a person observes. 2026-11-27.
-    const SEASONS = [
-        { months: [1, 2],   name: 'late winter',   occasions: "for your company, Valentine's Day or a birthday" },
-        { months: [3, 4],   name: 'spring',        occasions: 'for your company, a spring party or a prom' },
-        { months: [5, 6],   name: 'late spring',   occasions: 'for your company, a graduation or a summer kickoff' },
-        { months: [7, 8],   name: 'summer',        occasions: 'for your company, a backyard party or a reunion' },
-        { months: [9, 10],  name: 'fall',          occasions: 'for your company, Halloween or a fall festival' },
-        { months: [11, 12], name: 'the holidays',  occasions: "for your company, Christmas or New Year's Eve" }
-    ];
-    // TODAY's season, never the booking's: re-engagement rows carry placeholder dates a year
-    // out (2027-02-28 -> "Mardi Gras" emails sent in November). 2026-11-22.
-    const targetMonth = new Date().getMonth() + 1;
-    const season = SEASONS.find(s => s.months.includes(targetMonth)) || SEASONS[0];
+    // The occasions the seller is working right now: VALUE_PROP '## TARGET DATES' Occasions.
+    // The model picks the one that fits this person (2026-12-09; replaced a fixed month table).
+    const upcomingOccasions = (VALUE_PROP && VALUE_PROP.targetOccasions) || [];
     const isBooker = client.clientClass === 'booker';
     // A REAL dated upcoming event (not a re-engagement placeholder, not a prediction) is the
     // pitch itself: "Star Wars Celebration in April", not "is a spring party on the calendar".
     const upcomingEvent = (!isRehire && !isPrediction && booking.startDate && new Date(booking.startDate) > new Date() &&
         !/^\s*re-?engagement\b/i.test(booking.title || '') && booking.title)
-        ? { name: String(booking.title).trim(), month: new Date(booking.startDate).toLocaleString('en-US', { month: 'long', timeZone: 'UTC' }) }
+        ? { name: String(booking.title).trim(), month: new Date(booking.startDate).toLocaleString('en-US', { month: 'long', timeZone: 'UTC' }),
+            date: new Date(booking.startDate).toLocaleString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' }) }
         : null;
+    // What the hunt learned about that event (description; never the notes, which carry URLs).
+    if (upcomingEvent && booking.description && !isPrediction) upcomingEvent.about = String(booking.description).slice(0, 400);
     // TIPPERS ARE LEADS (Scott, 2026-11-27): a tipper met the seller as a guest at someone else's
     // party. The email must say so, obliquely: "It's been a year since we partied together", then
     // invite them to book for their own party. The old "seasonal" letter said nothing about who
@@ -260,27 +258,34 @@ async function run(task, deps) {
         contactFirstName: first || null,
         company,
         ...(companyIsFromEmail ? { companyNote: 'taken from their email domain: write it as the name a person says ("Snapchat"), never a domain ("vic-la.org"); if it does not read as a name, leave it out' } : {}),
-        pastEvent,
-        season: season.name,
+        history,
+        ...(client.dossier ? { whatWeKnowAboutThem: String(client.dossier).slice(-1200) } : {}),
+        upcomingOccasions,
         thisYearIsAGuess: isPrediction,
         ...(instr ? { priceToQuote } : {})
     };
     const kindLine = [isRehire ? fillPrompt(DRAFT_PROMPT.rehireRule, { trade: TRADE_WORD })
                     : upcomingEvent ? fillPrompt(DRAFT_PROMPT.eventRule, { trade: TRADE_WORD })
-                    : metWhen ? fillPrompt(DRAFT_PROMPT.tipperRule, { trade: TRADE_WORD, metWhen, season: season.name, seasonOccasions: season.occasions })
+                    : metWhen ? fillPrompt(DRAFT_PROMPT.tipperRule, { trade: TRADE_WORD, metWhen })
                     : '',
                       isBooker ? DRAFT_PROMPT.bookerRule : ''].filter(Boolean).join('\n');
+    // The seller's service, in his own words, from VALUE_PROP.
+    const service = [VALUE_PROP && VALUE_PROP.pitch, ...((VALUE_PROP && VALUE_PROP.whyUs) || [])].filter(Boolean).join('\n');
     const prompt = fillPrompt(DRAFT_PROMPT.lines, {
         trade: TRADE_WORD,
         today: new Date().toISOString().slice(0, 10),
-        sampleP1, facts: JSON.stringify(facts), kindLine,
+        service,
+        sample: tpl,
+        eventSample: (VALUE_PROP && VALUE_PROP.eventEmail) || '(none)',
+        styleRules: (VALUE_PROP && VALUE_PROP.styleRules) || '(none)',
+        facts: JSON.stringify(facts), kindLine,
         userInstructions: instr || 'none',
         skipRule: ordered ? DRAFT_PROMPT.orderedRule : DRAFT_PROMPT.skipRule
     });
 
-    // CODE GATE on the model's subject + paragraph. One rewrite; still broken = NOT DRAFTED.
+    // CODE GATE on the model's subject + body. One rewrite; still broken = NOT DRAFTED.
     const squash = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const factText = squash(JSON.stringify({ ...facts, companyNote: undefined }) + ' ' + instr + ' ' + (VALUE_PROP && VALUE_PROP.trade || ''));
+    const factText = squash(JSON.stringify({ ...facts, companyNote: undefined }) + ' ' + instr + ' ' + (VALUE_PROP && VALUE_PROP.trade || '') + ' ' + service);
     const OK_CAPS = new Set((`i dear ${TRADE_WORD} ${TRADE_WORD.replace(/s$/, '')} party parties holiday holidays event events season year years ` +
         'celebration team staff office birthday wedding another your this the for and with when new eve christmas hanukkah chanukah ' +
         'thanksgiving friendsgiving halloween easter passover valentine valentines purim mardi gras posadas las navidad kwanzaa ' +
@@ -291,26 +296,26 @@ async function run(task, deps) {
         const s = String(t);
         const body = s.replace(/^SUBJECT:.*$/im, '');
         const bad = s.match(/\bI'd (be delighted|love|be happy)\b|\bI would love\b|\bI want\b|\bI'll\b|\bpencil\b/gi);
-        if (new RegExp(`\b${TRADE_WORD}\s+would love\b`, 'i').test(s)) v.push(`seller-centered phrase: ${TRADE_WORD} would love`);
+        if (new RegExp(`\\b${TRADE_WORD}\\s+would love\\b`, 'i').test(s)) v.push(`seller-centered phrase: ${TRADE_WORD} would love`);
         if (bad) v.push(`seller-centered phrases: ${[...new Set(bad)].join(', ')}`);
         // Scott 2026-11-30: never ask a question whose answer can be "no"; propose.
         if (s.includes('?')) v.push(`asks a question (it invites "no"): state a proposal, like "Let's make live ${TRADE_WORD} part of the event."`);
         const push = s.match(/fill(s|ing)? (up )?(fast|quick(ly)?)|book(s|ing)? (up|solid|fast|quick(ly)?)|lock (it |in )|\bsoon\b|act (now|fast)/gi);
         if (push) v.push(`pressure language: ${[...new Set(push)].join(', ')}`);
         const words = body.split(/\s+/).filter(Boolean).length;
-        if (words > 60) v.push(`too long: ${words} words (one paragraph, under 45)`);
+        if (words > 110) v.push(`too long: ${words} words (keep it under 90: brief and punchy)`);
         const dom = s.match(/\b[\w-]+\.(com|org|net|edu|co|us|gov)\b/gi);
         if (dom) v.push(`web domain in the email: ${dom.join(', ')} (say the name, or leave it out)`);
         // Never hired (tipped / drawn at someone else's event): "again"/"another" invents a past job.
         if (!isRehire) { const ag = body.match(/\b(again|another)\b/gi); if (ag) v.push(`they never hired the seller: remove "${[...new Set(ag)].join('", "')}"`); }
-        if (SELLER_FIRST && new RegExp(`\b${SELLER_FIRST}\b`).test(body)) v.push('refers to the seller by name');
+        if (SELLER_FIRST && new RegExp(`\\b${SELLER_FIRST}\\b`).test(body)) v.push('refers to the seller by name: the seller is writing, so say "I" or "we", never his name');
         for (const f of ((VALUE_PROP && VALUE_PROP.forbiddenPhrases) || [])) if (f && s.toLowerCase().includes(String(f).toLowerCase())) v.push(`forbidden phrase "${f}"`);
         const allowed = String(priceToQuote) + ' ' + instr;
         const wrong = (s.match(/\$\s?\d[\d,]*/g) || []).filter(d => !allowed.includes(d.replace(/\s/g, '')));
         if (wrong.length) v.push(`price not allowed: ${wrong.join(', ')}`);
         // INVENTED FACTS: every year and every capitalized name must come from FACTS.
         const yrs = (s.match(/\b(19|20)\d{2}\b/g) || []).filter(y => !factText.includes(y));
-        if (yrs.length) v.push(`year not in FACTS: ${yrs.join(', ')} (use pastEvent.when)`);
+        if (yrs.length) v.push(`year not in FACTS: ${yrs.join(', ')} (use history.when)`);
         const invented = [];
         for (const line of s.split('\n')) {
             const txt = line.replace(/^SUBJECT:\s*/i, '');
@@ -327,10 +332,10 @@ async function run(task, deps) {
         if (invented.length) v.push(`names not in FACTS: ${[...new Set(invented)].join(', ')} (remove them)`);
         return v;
     };
-    let raw = await llmComplete(prompt, RUNTIME_CONFIG, 400, 'draft');
+    let raw = await llmComplete(prompt, RUNTIME_CONFIG, 700, 'draft');
     const v1 = raw ? breaks(raw) : [];
     if (v1.length) {
-        const fixed = await llmComplete(`${prompt}\n\nYOUR ANSWER BELOW BROKE THESE RULES: ${v1.join('; ')}. Rewrite it fixing every one, same output format.\n\n${raw}`, RUNTIME_CONFIG, 400, 'draft');
+        const fixed = await llmComplete(`${prompt}\n\nYOUR ANSWER BELOW BROKE THESE RULES: ${v1.join('; ')}. Rewrite it fixing every one, same output format.\n\n${raw}`, RUNTIME_CONFIG, 700, 'draft');
         if (fixed) raw = fixed;
     }
     if (raw === null) {
@@ -346,27 +351,22 @@ async function run(task, deps) {
     const subjRaw = stripDashes(subjM ? subjM[1].trim().replace(/^["']|["']$/g, '') : `${TRADE_WORD} for this year's party`);
     const subject = subjRaw.charAt(0).toUpperCase() + subjRaw.slice(1);
     let text = subjM ? raw.trim().slice(subjM[0].length).trim() : raw.trim();
-    // OCCASION fills the seller's "[OCCASION]" slot ("graphic design the paper with the
-    // block party info and the date"). Fact-checked above with the rest of the answer.
-    const occM = text.match(/^OCCASION:\s*(.+)\r?\n?/i);
-    const occasion = stripDashes(occM ? occM[1].trim().replace(/^["']|["']$/g, '').replace(/^the\s+/i, '') : '') || 'party';
-    if (occM) text = text.slice(occM[0].length).trim();
-    fixedRest = fixedRest.replace(/\[OCCASION\]/g, occasion);
     if (/^skip\s*:/i.test(text) && ordered) {
         return { status: 'done', output: out(text.slice(0, 160), clientId), summary: `draft "${label}": the model refused an ordered draft (${text.slice(0, 120)}); re-run it` };
     }
     if (/^skip\s*:/i.test(text)) {
         return { status: 'done', output: out(text.slice(0, 160), clientId), summary: `draft "${label}": ${text.slice(0, 120)}` };
     }
-    const p1 = stripSignoff(stripDashes(text), sig)
+    // Paragraphs kept, lines inside a paragraph joined; greeting and sign-off dropped (code owns both).
+    const bodyText = stripSignoff(stripDashes(text), sig)
         .replace(/^\s*(dear|hi|hello|hey)\b[^\n]*\n+/i, '')
-        .split('\n').map(l => l.trim()).filter(Boolean).join(' ');
-    if (p1.length < 40) {
+        .split(/\n\s*\n/).map(p => p.split('\n').map(l => l.trim()).filter(Boolean).join(' ')).filter(Boolean).join('\n\n');
+    if (bodyText.length < 80) {
         return { status: 'failed', error: 'llm_thin_output', output: out('draft too short', clientId),
-                 summary: `draft "${label}": LLM returned ${p1.length} chars -- will retry later` };
+                 summary: `draft "${label}": LLM returned ${bodyText.length} chars -- will retry later` };
     }
     // Two blank lines before the signature (Scott's rule): it must never jam against the text.
-    const draft = `${salutation}\n\n${p1}\n\n${fixedRest}\n\n\n${sig}`;
+    const draft = `${salutation}\n\n${bodyText}\n\n\n${sig}`;
     // Sample request: the SAME draft that would go to Gmail Drafts, returned instead of saved.
     if (deps.preview) {
         return { status: 'done', output: out('preview', clientId), summary: `draft "${label}": preview`,

@@ -13,44 +13,102 @@
 // Stage 4 APPLY_FACTLET excludes "reason:" sources -- reasons are hunted by
 // MINE_REASON goose workers, never token-grepped.
 //
-// Reason kinds:
-//   seasonal   -- occasion inside the booking window ("Halloween 2026-10-31 is
-//                 12 weeks out; family-party buyers book 6-10 weeks ahead")
-//   trajectory -- a PAST booking type predicts an upcoming occasion ("wedding
-//                 9-24 months ago -> milestone celebrations / showers";
-//                 "sweet-16 or quince ~2 years ago -> graduation party")
-//   referral   -- recent happy clients worth asking for introductions
+// THE PLAN OF ATTACK (2026-12-09). Built on the Demand Signal thesis: find who is about to
+// need the service inside the VALUE_PROP TARGET DATES, and the evidence. Reason kinds:
+//   fire       -- EXPLICIT demand now: people posting that they need it (LAST_30_DAYS search)
+//   event      -- INFERRED demand: real dated events that hire the trade (EVENT_HUNT, web)
+//   seasonal   -- past clients whose next occasion falls in the target dates (MINE_REASON)
+//   trajectory -- a past booking type predicts an upcoming occasion (MINE_REASON)
+//   referral   -- recent happy clients worth asking for introductions (MINE_REASON)
+// A NEW PLAN EVERY SESSION: the first call after the server starts always plans and retires
+// the previous session's plan; after that the cooldown throttles re-planning.
 // ============================================================================
 'use strict';
 
 const { prisma } = require('../db');
 const { RUNTIME_CONFIG, VALUE_PROP } = require('../runtime');
 const { llmComplete } = require('../factlets');
+const { appendPlan, hhmm } = require('../planLog');
 
 const REASON_SOURCE_PREFIX = 'reason:';
-const REASON_KINDS = new Set(['seasonal', 'trajectory', 'referral']);
+// 'event' (2026-12-09): a KIND of real event inside the TARGET DATES, hunted on the web
+// by an EVENT_HUNT worker. The other kinds hunt the client book (MINE_REASON).
+const REASON_KINDS = new Set(['fire', 'web', 'seasonal', 'trajectory', 'referral']);
+// Each kind names its hunter (reasons/ReasonPlanner.js HUNTERS).
+const KIND_LABEL = { fire: 'SOCIAL SEARCH -> LAST_30_DAYS', web: 'WEB + BROWSER HUNT -> EVENT_HUNT' };
+const kindLabel = (k) => KIND_LABEL[k] || `CLIENT BOOK (${k}) -> MINE_REASON`;
 // 2026-08-09: was 20h -- which guaranteed an evening session after a morning
 // batch mined NOTHING. The similarity dedup below is the real duplicate guard;
 // this clock only throttles LLM calls, so it can be short.
 const COOLDOWN_HOURS = 2;
-const MAX_REASONS_PER_RUN = 6;
+const MAX_REASONS_PER_RUN = 12;
+let _sessionPlanned = false;   // false until this server process has made its plan
+let _planAt = null;            // when this session's plan was made: only its moves are hunted
+let _failAt = 0;               // last unusable planner answer: retry after 10 minutes, not every pass
 
 // Prompt text lives in REASON_PROMPT.json (same folder) so it can be tuned
 // without touching code -- same pattern as DOCS/PROMPTS.json for the judge.
 const REASON_PROMPT = require('./REASON_PROMPT.json');
 const { fillPrompt } = require('../promptLoader');
 
-function buildPrompt() {
+// YOUR BOOK, SAME MONTHS LAST YEAR: the facts the planner reasons from about past clients.
+// Gigs booked between the TARGET DATES shifted back one year, with their titles.
+async function lastYearBook(vp) {
+    if (!vp.earliestBookingDate || !vp.latestBookingDate) return 'unknown (no TARGET DATES)';
+    const back = (iso) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCFullYear(d.getUTCFullYear() - 1); return d; };
+    const rows = await prisma.booking.findMany({
+        where: { status: 'booked', startDate: { gte: back(vp.earliestBookingDate), lte: back(vp.latestBookingDate) } },
+        orderBy: { startDate: 'asc' },
+        select: { title: true, startDate: true }
+    });
+    if (!rows.length) return 'no booked gigs in these months last year';
+    const titles = [...new Set(rows.map(r => `${String(r.title || '').trim()} (${new Date(r.startDate).toISOString().slice(0, 10)})`))];
+    return `${rows.length} booked gigs in these months last year, e.g.: ${titles.slice(0, 25).join('; ')}`;
+}
+
+// WHAT PRECRIME HAS SEEN LATELY: the planner learns from its own recent hunts and drills
+// (what found events and contacts, what came up empty) instead of repeating itself.
+async function recentFindings() {
+    const rows = await prisma.task.findMany({
+        where: { type: { in: ['EVENT_HUNT', 'MINE_REASON', 'LAST_30_DAYS', 'DRILL_DOWN'] },
+                 status: { in: ['done', 'failed', 'cancelled'] },
+                 finishedAt: { gte: new Date(Date.now() - 14 * 86400000) } },
+        orderBy: { finishedAt: 'desc' }, take: 25,
+        select: { type: true, status: true, output: true, error: true }
+    });
+    const hot = await prisma.booking.count({ where: { status: 'hot', startDate: { gte: new Date() } } });
+    const lines = rows.map(r => {
+        let said = r.error || '';
+        try { said = (JSON.parse(r.output || '{}').summary) || said; } catch (_) {}
+        return `${r.type} ${r.status}: ${String(said || '(no summary)').slice(0, 160)}`;
+    });
+    return `hot leedz open now: ${hot}. Last ${lines.length} hunts and drills (newest first):\n${lines.join('\n') || '(none yet)'}`;
+}
+
+async function buildPrompt() {
     const vp = VALUE_PROP || {};
+    // THE VENDOR, as VALUE_PROP describes it: the planner learns the business from this,
+    // never from a list of event types or client types written into the prompt.
     const slice = {
         trade: vp.trade || '',
+        pitch: vp.pitch || '',
+        whyUs: vp.whyUs || [],
+        buyerRoles: vp.buyerRoles || [],
         audienceSegments: vp.audienceSegments || [],
+        relevanceSignals: vp.relevanceSignals || [],
+        notBuyer: vp.notBuyer || [],
+        adjacentVendors: vp.competitorTrades || [],
         geography: vp.geography || ''
     };
     return fillPrompt(REASON_PROMPT.lines, {
         trade:      slice.trade,
         today:      new Date().toISOString().slice(0, 10),
+        from:       vp.earliestBookingDate || 'today',
+        to:         vp.latestBookingDate || 'no end date',
+        occasions:  (vp.targetOccasions || []).join('; ') || 'any',
         vendor:     JSON.stringify(slice),
+        lastYear:   await lastYearBook(vp),
+        recent:     await recentFindings(),
         maxReasons: MAX_REASONS_PER_RUN
     });
 }
@@ -68,29 +126,52 @@ function similar(a, b) {
     return hit / (ta.size + tb.size - hit) >= 0.55;
 }
 
-function parseReasons(raw) {
-    if (!raw) return [];
-    const start = raw.indexOf('['), end = raw.lastIndexOf(']');
-    if (start === -1 || end <= start) return [];
-    let arr;
-    try { arr = JSON.parse(raw.slice(start, end + 1)); } catch (_) { return []; }
-    if (!Array.isArray(arr)) return [];
-    return arr
-        .filter(r => r && REASON_KINDS.has(r.kind) && r.reason && r.hunt)
-        .slice(0, MAX_REASONS_PER_RUN);
+// The planner answers { calendar:[{occasion,date}], strategy:"...", moves:[{occasion,date,kind,why,hunt}] }.
+// Every move becomes exactly one queued task.
+function parsePlan(raw) {
+    const empty = { calendar: [], strategy: '', brainstorm: [], reasons: [] };
+    if (!raw) return empty;
+    const start = raw.indexOf('{'), end = raw.lastIndexOf('}');
+    if (start === -1 || end <= start) return empty;
+    let o;
+    try { o = JSON.parse(raw.slice(start, end + 1)); } catch (_) { return empty; }
+    if (!o || typeof o !== 'object') return empty;
+    const list = (a) => Array.isArray(a) ? a : [];
+    return {
+        calendar: list(o.calendar).filter(c => c && c.occasion && /^\d{4}-\d{2}-\d{2}$/.test(String(c.date))),
+        strategy: typeof o.strategy === 'string' ? o.strategy.trim() : '',
+        brainstorm: list(o.brainstorm).filter(b => b && b.occasion && Array.isArray(b.hosts)),
+        reasons:  list(o.moves).filter(m => m && REASON_KINDS.has(m.kind) && m.why && m.hunt)
+            .map(m => ({ kind: m.kind, occasion: String(m.occasion || '').trim(),
+                         date: /^\d{4}-\d{2}-\d{2}$/.test(String(m.date)) ? String(m.date) : '',
+                         reason: String(m.why).trim(), hunt: String(m.hunt).trim() }))
+            .slice(0, MAX_REASONS_PER_RUN)
+    };
+}
+
+// "New Year's Eve (2026-12-31): 21 days away" -- the arithmetic is code, the dates are the plan's.
+function daysAway(date) {
+    const days = Math.round((new Date(date + 'T00:00:00Z') - new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000);
+    return days === 0 ? 'TODAY' : days === 1 ? 'tomorrow' : days < 14 ? `${days} days away` : `${days} days away (${Math.round(days / 7)} weeks)`;
+}
+function calendarLine(c) {
+    const days = Math.round((new Date(c.date + 'T00:00:00Z') - new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000);
+    const away = days === 0 ? 'TODAY' : days === 1 ? 'tomorrow' : days < 14 ? `${days} days away` : `${days} days away (${Math.round(days / 7)} weeks)`;
+    return `- ${c.occasion} (${c.date}): ${away}`;
 }
 
 // Emit new reason Factlets if the cooldown has lapsed. Returns count created
 // (0 on cooldown, LLM outage, or full dedup -- never throws).
 async function maybeGenerateReasons(staleCutoff, logInfo) {
     const log = logInfo || (() => {});
+    if (!_sessionPlanned && Date.now() - _failAt < 10 * 60000) return 0;
     try {
         const newest = await prisma.factlet.findFirst({
             where: { source: { startsWith: REASON_SOURCE_PREFIX } },
             orderBy: { createdAt: 'desc' },
             select: { createdAt: true }
         });
-        if (newest && (Date.now() - new Date(newest.createdAt).getTime()) < COOLDOWN_HOURS * 3600000) {
+        if (_sessionPlanned && newest && (Date.now() - new Date(newest.createdAt).getTime()) < COOLDOWN_HOURS * 3600000) {
             return 0;
         }
         // PAST-DATED REASONS ARE DEAD WATER (2026-08-14, build item #3). A seasonal
@@ -112,29 +193,76 @@ async function maybeGenerateReasons(staleCutoff, logInfo) {
             await prisma.factlet.deleteMany({ where: { id: { in: expired.map(f => f.id) } } });
             log(`CLIENT MINING: ${expired.length} past-dated reason(s) expired and deleted -- fresh seasonal reasons can now generate.`);
         }
-        const raw = await llmComplete(buildPrompt(), RUNTIME_CONFIG, 900, 'reason');
-        const proposed = parseReasons(raw);
+        const raw = await llmComplete(await buildPrompt(), RUNTIME_CONFIG, 9000, 'reason');
+        const plan = parsePlan(raw);
+        const proposed = plan.reasons;
         if (!proposed.length) {
+            _failAt = Date.now();
             log(raw === null
-                ? 'CLIENT MINING: could not generate re-contact reasons (the LLM did not answer). Skipping mining this cycle -- normal discovery will run instead. Will retry next cycle.'
-                : 'CLIENT MINING: could not generate re-contact reasons (the LLM answer was not usable). Skipping mining this cycle -- normal discovery will run instead. Will retry next cycle.');
+                ? 'PLAN: the planner LLM did not answer. No hunts until a plan exists; retrying in 10 minutes.'
+                : `PLAN: the planner's answer was not usable (${String(raw).length} chars, ends "${String(raw).slice(-80).replace(/\s+/g, ' ')}"). No hunts until a plan exists; retrying in 10 minutes.`);
             return 0;
+        }
+        // First plan of the session: the previous session's plan is retired (its reasons
+        // deleted, their unstarted hunts cancelled). Only now, with a usable new plan in hand.
+        if (!_sessionPlanned) {
+            const old = await prisma.factlet.findMany({
+                where: { source: { startsWith: REASON_SOURCE_PREFIX } }, select: { id: true }
+            });
+            if (old.length) {
+                const ids = old.map(f => f.id);
+                await prisma.task.updateMany({
+                    where: { targetType: 'Factlet', targetId: { in: ids }, status: 'ready' },
+                    data: { status: 'cancelled', error: 'plan_replaced', finishedAt: new Date() }
+                });
+                await prisma.factlet.deleteMany({ where: { id: { in: ids } } });
+                log(`PLAN: new session, new plan -- ${old.length} reason(s) from the last plan retired.`);
+            }
+            _sessionPlanned = true;
+            _planAt = new Date();
         }
         const live = await prisma.factlet.findMany({
             where: { source: { startsWith: REASON_SOURCE_PREFIX }, createdAt: { gte: staleCutoff } },
             select: { content: true }
         });
         let created = 0;
+        const planned = [];
         for (const r of proposed) {
-            const content = `${r.reason} HUNT: ${r.hunt}`;
+            const when = r.occasion ? `${r.occasion}${r.date ? ` (${r.date})` : ''}: ` : '';
+            const content = `${when}${r.reason} HUNT: ${r.hunt}`;
             if (live.some(f => similar(f.content, content))) continue;
             await prisma.factlet.create({ data: { content, source: `${REASON_SOURCE_PREFIX}${r.kind}` } });
             live.push({ content });
             created++;
-            log(`CLIENT MINING: new reason to re-contact past clients (${r.kind}): ${String(r.reason).slice(0, 160)}`);
+            planned.push(r);
+            r.queued = true;
+            log(`PLAN: ${kindLabel(r.kind)}: ${String(r.reason).slice(0, 160)}`);
+        }
+        // The plan of attack, in plain words, for the seller to read (logs/planner_<date>.md).
+        if (proposed.length) {
+            const vp = VALUE_PROP || {};
+            const todayIso = new Date().toISOString().slice(0, 10);
+            const line = (r, i) => `${i + 1}. **${r.occasion || 'Any time'}${r.date ? ` (${r.date}, ${daysAway(r.date)})` : ''}** [${kindLabel(r.kind)}]${r.queued ? '' : ' (already queued earlier)'}\n   - Why: ${r.reason}\n   - Task: ${r.hunt}`;
+            appendPlan([
+                `## ${hhmm()} -- today's plan`,
+                'Goal: HOT LEEDZ. A named decision-maker, a dated event inside the target dates, and a demand signal: someone asking now, or evidence that stacks into a prediction. Never a guess without evidence.',
+                `Target dates: ${vp.earliestBookingDate || 'any'} to ${vp.latestBookingDate || 'any'}.`,
+                '',
+                '### Calendar',
+                ...plan.calendar.filter(c => c.date >= todayIso).sort((a, b) => a.date.localeCompare(b.date)).map(calendarLine),
+                '',
+                '### Brainstorm (who hosts, and where it shows up)',
+                ...plan.brainstorm.flatMap(b => [`- **${b.occasion}:**`, ...b.hosts.map(h => `  - ${typeof h === 'string' ? h : `${h.who || ''}${h.whereVisible ? ` -- ${h.whereVisible}` : ''}`}`)]),
+                '',
+                '### Strategy',
+                plan.strategy || '(none given)',
+                '',
+                `### Today's moves (each one is a queued task; ${planned.length} new)`,
+                ...proposed.map(line)
+            ].join('\n'));
         }
         if (created) {
-            log(`CLIENT MINING: ${created} reason(s) generated. Each gets its own worker to search YOUR existing client base for people it applies to -- no web searches involved.`);
+            log(`PLAN: ${created} move(s) queued as tasks. Read logs/planner_<date>.md for the plan.`);
         } else {
             log('CLIENT MINING: every reason generated this cycle already exists and is being (or has been) worked. Nothing new to mine.');
         }
@@ -145,4 +273,4 @@ async function maybeGenerateReasons(staleCutoff, logInfo) {
     }
 }
 
-module.exports = { maybeGenerateReasons, REASON_SOURCE_PREFIX };
+module.exports = { maybeGenerateReasons, REASON_SOURCE_PREFIX, sessionPlanAt: () => _planAt };

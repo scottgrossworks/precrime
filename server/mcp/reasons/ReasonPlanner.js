@@ -22,7 +22,7 @@
 // ============================================================================
 'use strict';
 
-const { maybeGenerateReasons, REASON_SOURCE_PREFIX } = require('./ReasonGenerator');
+const { maybeGenerateReasons, REASON_SOURCE_PREFIX, sessionPlanAt } = require('./ReasonGenerator');
 
 // DRILL_DOWN included since 2026-08-08 test run: the near-hot queue can be
 // full of pre-mining container leftovers (cannabis-expo exhibitors at LACC),
@@ -68,18 +68,30 @@ async function planMineReasons(ctx) {
     let planned = 0;
     let rehunts = 0;      // of `planned`: reasons coming back around, not first-time
     let queueDepth = 0;   // reasons due this pass (planned + still waiting on budget)
-    const open = await countReady('MINE_REASON');
-    if ((await createBudget('MINE_REASON')).eff > 0) {
+    // Each kind of reason has its own hunter (2026-12-09). Same queue, same re-hunt cadence:
+    //   fire  -> LAST_30_DAYS  social posts of people asking for the service right now
+    //   web   -> EVENT_HUNT    the web and the logged-in browser: dated events, related-vendor asks, forum posts
+    //   other -> MINE_REASON   the client book
+    const HUNTERS = { fire: 'LAST_30_DAYS', web: 'EVENT_HUNT' };
+    const HUNT_TYPES = ['MINE_REASON', 'EVENT_HUNT', 'LAST_30_DAYS'];
+    const typeFor = (f) => HUNTERS[String(f.source).slice(REASON_SOURCE_PREFIX.length)] || 'MINE_REASON';
+    let open = 0;
+    for (const t of HUNT_TYPES) open += await countReady(t);
+    let anyBudget = false;
+    for (const t of HUNT_TYPES) if ((await createBudget(t)).eff > 0) anyBudget = true;
+    // Only THIS session's plan is hunted: no plan yet (planner failed) = no hunts.
+    const planAt = sessionPlanAt();
+    if (anyBudget && planAt) {
         const liveReasons = await prisma.factlet.findMany({
-            where: { source: { startsWith: REASON_SOURCE_PREFIX }, createdAt: { gte: staleCutoff } },
+            where: { source: { startsWith: REASON_SOURCE_PREFIX }, createdAt: { gte: planAt > staleCutoff ? planAt : staleCutoff } },
             orderBy: { createdAt: 'desc' },
-            select: { id: true }
+            select: { id: true, source: true, content: true }
         });
         // Queue state per reason. BLOCKED = has a hunt in flight right now, or was
         // abandoned after two failures (orphaned workers must not retry forever --
         // 2026-08-09 rule, unchanged). Everything else is queued by last-hunt time.
         const taskRows = await prisma.task.findMany({
-            where: { type: 'MINE_REASON', targetType: 'Factlet' },
+            where: { type: { in: HUNT_TYPES }, targetType: 'Factlet' },
             select: { targetId: true, status: true, createdAt: true }
         });
         const blocked  = new Set();   // in flight, or abandoned after 2 failures
@@ -105,8 +117,15 @@ async function planMineReasons(ctx) {
             .filter(f => !blocked.has(f.id) && (lastHunt.get(f.id) || 0) <= rehuntBefore)
             .sort((a, b) => (lastHunt.get(a.id) || 0) - (lastHunt.get(b.id) || 0));
         for (const f of due) {
-            if ((await createBudget('MINE_REASON')).eff <= 0) break;
-            const row = await createTask('MINE_REASON', { targetType: 'Factlet', targetId: f.id, input: {} });
+            const type = typeFor(f);
+            if ((await createBudget(type)).eff <= 0) continue;
+            // A fire reason's HUNT line IS the social search phrase (ReasonGenerator stores
+            // "<reason> HUNT: <hunt>").
+            const input = type === 'LAST_30_DAYS'
+                ? { topic: String(f.content || '').split(' HUNT: ').pop().trim() }
+                : {};
+            if (type === 'LAST_30_DAYS' && !input.topic) continue;
+            const row = await createTask(type, { targetType: 'Factlet', targetId: f.id, input });
             if (row) { planned++; if (lastHunt.has(f.id)) rehunts++; }
         }
         queueDepth = due.length;
@@ -121,7 +140,7 @@ async function planMineReasons(ctx) {
         const mix = planned
             ? ` (${planned} new: ${planned - rehunts} never-hunted, ${rehunts} re-hunt after ${REHUNT_HOURS}h; ${Math.max(0, queueDepth - planned)} more reason(s) waiting their turn)`
             : '';
-        logInfo(`CLIENT MINING: ${working} worker(s) ${planned ? 'queued' : 'still running'}${mix} to search your existing client base for re-contact matches. Drills, web scraping, and discovery are ALL PAUSED until mining finishes -- your own clients get worked first, at zero search-credit cost.`);
+        logInfo(`PLAN OF ATTACK: ${working} hunt(s) ${planned ? 'queued' : 'still running'}${mix}: fire = social posts asking now, event = web search for dated events in the TARGET DATES, the rest = your client book. Scraping and discovery wait until the hunts finish.`);
     }
     return { planned, open };
 }

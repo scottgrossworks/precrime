@@ -597,6 +597,8 @@ console.log('\nSkill playbooks:');
   ['skills/outreach-drafter.md',              'skills/outreach-drafter.md'],
   ['skills/client-finder.md',                 'skills/client-finder.md'],
   ['skills/last-30-days.md',                  'skills/last-30-days.md'],
+  ['skills/mine-reason.md',                   'skills/mine-reason.md'],
+  ['skills/event-hunt.md',                    'skills/event-hunt.md'],
   // Browser-channel SCRAPE_SOURCE workers (dispatched by channel):
   ['skills/fb-factlet-harvester/SKILL.md',    'skills/fb-factlet-harvester/SKILL.md'],
   ['skills/ig-factlet-harvester/SKILL.md',    'skills/ig-factlet-harvester/SKILL.md'],

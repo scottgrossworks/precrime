@@ -20,18 +20,27 @@
 
 ---
 
-## BOOKING WINDOW
+## TARGET DATES
 
-**Earliest booking date:** 2026-11-01
+The ONLY dates PRECRIME works on. Change the two dates and the list below to move the whole system: what it searches for, what it drills, what turns hot, what is listed for outreach.
 
-(Machine-enforced: a booking dated before this ISO date is forced COLD at judge, never listed as outreach-ready, and refused for DRAFT_OUTREACH. Change the date here to move the window.)
+**From:** 2026-12-01
 
-**ABSOLUTE RULE — ONLY bookings dated November 1, 2026 or later are wanted: November 2026, December 2026, and any date in 2027.**
+**To:** 2027-02-28
 
-- Any booking dated **October 31, 2026 or earlier** is DEAD on arrival: do NOT save it, do NOT score it hot or brewing, do NOT draft outreach for it. If one already exists, DISMISS it.
-- This applies to every event type, every client, every source — no exceptions, including private events.
-- A recurring/annual event whose last known date is October 2026 or earlier is only relevant if a NEXT occurrence dated November 2026 or later is found; save that future date, never the past one.
-- A booking with NO known date may be saved only if the evidence points to November 2026 or later; never assume an undated event is in the window.
+### Occasions
+
+- Christmas 2026 and December holiday parties
+- New Year's Eve 2026 and New Year's 2027
+- January 2027
+- February 2027
+
+### Rules
+
+Machine-enforced: an event dated before From or after To is COLD, is never drilled, never turns hot, and is never listed as outreach-ready. It comes back on its own when you move the dates to include it.
+
+- A booking with NO known date may be saved only if the evidence points inside these dates; never assume an undated event fits.
+- A recurring/annual event is relevant only if an occurrence inside these dates is found; save that date, never a past one.
 
 ---
 
@@ -102,6 +111,11 @@ Scott is a longtime Warner Bros. / DC Comics artist who can draw classic portrai
 - Brand activation managers
 - Convention exhibitors
 - Trade show booth managers
+- Industry association and trade group event organizers
+- Chamber of commerce and business networking group organizers
+- Startup, founder and investor network organizers
+- Conference and summit organizers
+- Law, finance and professional firm event and marketing teams
 - Festival and fair organizers
 - Senior center activity directors
 - Nursing home activity directors
@@ -145,6 +159,11 @@ Scott is a longtime Warner Bros. / DC Comics artist who can draw classic portrai
 - Mall, shopping-center and venue holiday and seasonal events (Santa visits, tree lightings, holiday brunches, community celebrations)
 - Store openings
 - Trade show booths
+- Industry and professional association events (awards nights, galas, holiday mixers, annual meetings)
+- Chamber of commerce mixers and business networking events
+- Startup, founder and investor community events (awards, demo days, holiday celebrations)
+- Conferences and summits (attendee lounges, sponsor booths, receptions)
+- Firm client receptions and holiday parties
 - Brand promotions
 - Festivals
 - State and county fairs
@@ -404,6 +423,18 @@ Live caricatures make everyone feel like a boss, for a few minutes each, and eve
 I also host coloring parties, where I bring tubs of art supplies and B/W coloring pages I create to match your party, and supervise while the guests color. I demonstrate techniques and add my professional touch to each drawing. Everyone leaves with a drawing they love, because they colored it themselves. https://www.youtube.com/shorts/t__g7MLOgvo
 
 Let's book another party this year.
+
+### Event Email
+
+Hi Jane,
+
+I saw the ROCKY Founders Choice Awards and Holiday Celebration is coming up on December 10. I draw live portraits and caricatures at events like yours this holiday season.
+
+My artwork makes every guest feel like a CEO, for about 5 minutes each, and gives them an exit they'll keep forever. And I can graphic design the paper with your logo and the date.
+
+I bring everything I need to create an authentic caricature booth experience, and accept all forms of payment at the end.
+
+Email me and let's add live portraits to your event.
 
 ### Thank-You Email
 

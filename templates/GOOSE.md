@@ -165,4 +165,4 @@ Call these names verbatim. Do not invent variants. Do not call `precrime_mcp__*`
 - Product identity: `__PROJECT_ROOT__/DOCS/VALUE_PROP.md`
 - Runtime config: `__PROJECT_ROOT__/precrime_config.json` (apiKeys, llm, tasks.limits, tasks.sessionBudgets, tasks.workflowStrategy, recycler, paths)
 - Skills: `__PROJECT_ROOT__/skills/`
-- Logs: `__PROJECT_ROOT__/logs/ROUNDUP.md`
+- Logs: `__PROJECT_ROOT__/logs/planner_<M>-<D>-<YYYY>.md` (each day's plan of attack and what the hunts found); old snapshots live in `logs/TMP`

@@ -71,11 +71,41 @@ This document is the Composer's reference. The enrichment agent reads it before 
 
 ---
 
+## TARGET DATES
+
+The ONLY dates PRECRIME works on. Every session it plans its hunts from today to **To**.
+
+**From:** [YYYY-MM-DD]
+
+**To:** [YYYY-MM-DD]
+
+### Occasions
+
+- [the holidays, seasons or months inside these dates you most want to book]
+
+---
+
 ## WHO BUYS THIS
 
-**Primary buyers:** [TARGET ROLES -- e.g., "HR Managers, Event Coordinators"]
-**Segments:** [AUDIENCE SEGMENTS -- e.g., "Corporate events, Weddings, Private parties"]
-**Buying occasions:** [TRIGGER EVENTS -- what makes someone need this now?]
+THIS IS YOUR CANONICAL CUSTOMER LIST. Be specific and cast a wide net: every kind of buyer and
+every kind of event you work. PRECRIME reasons FROM this list every time it starts (and
+brainstorms beyond it); it never works from a list hard-coded anywhere else. Edit it any time.
+
+### Buyer Roles
+
+- [every kind of person who hires you, e.g. "Corporate event planners", "Parents planning milestone parties", "Trade association event organizers"]
+
+### Audience Segments
+
+- [every kind of event you work, e.g. "Holiday parties (corporate)", "Weddings", "Trade show booths", "Chamber of commerce mixers"]
+
+### Who Is Not A Buyer
+
+- [events and buyers you never work]
+
+### Competitor Trades
+
+- [other event vendors: never a client, but a host hiring one for an event is buying guest entertainment]
 
 ---
 

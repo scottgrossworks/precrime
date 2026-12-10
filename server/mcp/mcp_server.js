@@ -65,6 +65,7 @@ const { PRECRIME_CONFIG, RUNTIME_CONFIG, VALUE_PROP, SCORING, PROMPTS, CHROME_SC
 // Mine-first (2026-08-08): Stage 1 of plan_tasks lives in its own class --
 // recontact-reason generation + MINE_REASON scheduling + outbound-lane gating.
 const { planMineReasons } = require('./reasons/ReasonPlanner');
+const { appendPlan, hhmm } = require('./planLog');
 const { REASON_SOURCE_PREFIX } = require('./reasons/ReasonGenerator');
 
 // DATABASE_URL is now guaranteed to be a `file:` URL pointing at an existing DB
@@ -103,7 +104,6 @@ const dbPath = process.env.DATABASE_URL.replace(/^file:/, '');
 // Prisma singleton lives in db.js (one instance shared with conductor.js).
 // DATABASE_URL is already set above -- db.js picks it up at require() time.
 const { prisma, createTaskRow } = require('./db');
-const { nextTopic } = require('./workers/last30daysTopics');   // deterministic LAST_30_DAYS topic rotation
 // Markdown is the single source of truth for scrape sources. The store owns the
 // per-channel files + an ephemeral in-memory index and is the sole writer.
 const { createSourceStore } = require('./sourceStore');
@@ -308,6 +308,7 @@ async function handlePipeline(id, params) {
         case 'add_sources':    return await pipelineAddSources(id, args.entries);
         case 'import_sources': return await pipelineImportSources(id);
         case 'work_status':    return await pipelineWorkStatus(id);
+        case 'plan':           return createSuccessResponse(id, todaysPlan());
         case 'browse': {
             // Interactive Chrome (2026-07-19): fetch a page through the user's OWN
             // logged-in Chrome via a transient mcp-chrome bridge session (chromeBridge.js).
@@ -767,7 +768,7 @@ async function pipelineStatus(id, args) {
     const outreachWhere = {
         status: { in: ['hot', 'brewing'] },
         shared: false,
-        startDate: { gte: bookingWindowStart() },
+        startDate: { gte: bookingWindowStart(), ...(bookingWindowEnd() ? { lte: bookingWindowEnd() } : {}) },
         // Not already contacted: a client emailed in an earlier run is not re-listed.
         client: { email: { not: null }, sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }] },
         NOT: { title: { contains: '(seed)' } }
@@ -978,6 +979,20 @@ async function pipelineStatus(id, args) {
         readyDrafts,
         brewingCount: brewing
     }, null, 2));
+}
+
+// TODAY'S PLAN for the chat ("show today's plan"): the latest plan in logs/planner_<date>.md
+// with what has happened since. The brainstorm stays in the file (too long for chat).
+function todaysPlan() {
+    const fs = require('fs');
+    const { planFile } = require('./planLog');
+    let s = '';
+    try { s = fs.readFileSync(planFile(), 'utf8'); } catch (_) { return 'No plan yet today: start the workflow and the planner writes one.'; }
+    const i = s.lastIndexOf("-- today's plan");
+    if (i < 0) return 'No plan yet today: start the workflow and the planner writes one.';
+    let p = s.slice(s.lastIndexOf('\n', i) + 1);
+    p = p.replace(/### Brainstorm[\s\S]*?(?=### Strategy)/, '');
+    return p.trim() + `\n\n(Full plan with the brainstorm: ${planFile()})`;
 }
 
 async function pipelineWorkStatus(id) {
@@ -1215,6 +1230,10 @@ function bookingWindowStart() {
     const e = VALUE_PROP.earliestBookingDate ? new Date(VALUE_PROP.earliestBookingDate) : null;
     return e && e > now ? e : now;
 }
+// VALUE_PROP '## TARGET DATES' To: the last day worked on (end of that day). null = no limit.
+function bookingWindowEnd() {
+    return VALUE_PROP.latestBookingDate ? new Date(VALUE_PROP.latestBookingDate + 'T23:59:59Z') : null;
+}
 
 async function pipelineMarkSent(id, args) {
     const email = args && args.email ? String(args.email).trim().toLowerCase() : '';
@@ -1355,6 +1374,7 @@ const { pipelineShareBooking } = require('./share').createShareHandlers({
 // Per-Task-type planner limits. Hardcoded defaults preserved as fallback;
 // precrime_config.json taskLimits overrides on a per-key basis (Subproject 10).
 const _TASK_TYPE_LIMITS_DEFAULT = {
+    EVENT_HUNT:       2,   // concurrent web hunts for real dated events reasoned from the calendar (2026-12-09)
     MINE_REASON:      2,   // concurrent curiosity hunts over the OWN-BOOK lane (mine-first, 2026-08-08)
     DISCOVER_SOURCES: 1,
     SCRAPE_SOURCE:    5,
@@ -1379,6 +1399,7 @@ const TASK_TYPE_LIMITS = Object.assign({}, _TASK_TYPE_LIMITS_DEFAULT, _CFG_TASK_
 // Budget-exhausted inputs (Sources, Clients, Factlets, Bookings) stay in
 // SQLite for the next Session; nothing is deleted.
 const _TASK_SESSION_BUDGETS_DEFAULT = {
+    EVENT_HUNT:       12,  // web hunts per session (the plan's web moves): a few bounded searches each
     MINE_REASON:      10,  // own-book curiosity hunts: DB queries only, zero Tavily
     DISCOVER_SOURCES: 1,
     SCRAPE_SOURCE:    25,
@@ -1456,6 +1477,7 @@ const TASK_CLAIM_PRIORITY = [
     'SHARE_BOOKING',
     'DRAFT_OUTREACH',
     'APPLY_FACTLET',
+    'EVENT_HUNT',
     'MINE_REASON',
     'FIND_CLIENT_SOURCES',
     'ENRICH_CLIENT',
@@ -2100,6 +2122,9 @@ async function pipelinePlanTasksInner(id, args) {
         // args.targetHot (optional int): "loop until N new hot leedz". The conductor counts
         // ->hot promotions and stops self-feed at N. No target => run continuously (until rest).
         armConductor({ targetHot: args.targetHot });
+        appendPlan(`## ${hhmm()} -- workflow started` +
+            `${Number(args.targetHot) > 0 ? ` (goal: ${args.targetHot} new hot leed${Number(args.targetHot) > 1 ? 'z' : ''})` : ' (continuous)'}. ` +
+            `Target dates ${VALUE_PROP.earliestBookingDate || 'any'} to ${VALUE_PROP.latestBookingDate || 'any'}.`);
     }
 
     // Objective ('marketplace' | 'outreach' | 'hybrid') gates SHARE_BOOKING
@@ -2290,7 +2315,9 @@ async function pipelinePlanTasksInner(id, args) {
             logInfo(`Planner factlet prune skipped: ${e.message}`);
         }
 
-        // ---------- Stage 1: MINE_REASON -- mine the existing client base FIRST ----------
+        // ---------- Stage 1: THE PLAN OF ATTACK -- reason from the calendar to hot leedz ----------
+        // (2026-12-09) Every session opens with a plan: fire (social asks) -> LAST_30_DAYS,
+        // event (dated events) -> EVENT_HUNT, client-book reasons -> MINE_REASON.
         // Mine-first inversion (2026-08-08): generate recontact REASONS (seasonal /
         // trajectory / referral), hunt backwards to affected clients, and suppress
         // the outbound lanes while the mining lane is active. Discovery is the
@@ -2316,7 +2343,7 @@ async function pipelinePlanTasksInner(id, args) {
                 status: 'done',
                 // DRILL_DOWN / DRILL_CONTAINER / MINE_REASON added (2026-11-28): a drill that
                 // completed a booking (email + zip + date) was never judged, so it sat brewing.
-                type:   { in: ['SCRAPE_SOURCE', 'ENRICH_CLIENT', 'APPLY_FACTLET', 'DRILL_DOWN', 'DRILL_CONTAINER', 'MINE_REASON'] }
+                type:   { in: ['SCRAPE_SOURCE', 'ENRICH_CLIENT', 'APPLY_FACTLET', 'DRILL_DOWN', 'DRILL_CONTAINER', 'MINE_REASON', 'EVENT_HUNT'] }
             },
             orderBy: { finishedAt: 'desc' },
             take: 50
@@ -3305,23 +3332,9 @@ async function pipelinePlanTasksInner(id, args) {
             }
         }
 
-        // ---------- Stage 8: LAST_30_DAYS -- last30days seeder ----------
-        // Topic-driven demand sensing: runs the last30days CLI on VALUE_PROP buyer
-        // occasions and ingests high-score dated-event candidates as Clients +
-        // Factlets + Bookings + Sources (the event+contact pairing scraping rarely
-        // gets). The search itself is deterministic Python (no LLM), so it is cheap
-        // to run wide -- capped by CPU/RAM (TASK_TYPE_LIMITS.LAST_30_DAYS), not cost.
-        // Fires when the funnel needs fresh input; spawns a batch up to the limit so
-        // several run in parallel instead of one-at-a-time.
-        if (!suppressed.has('LAST_30_DAYS') && shouldPlanDiscovery) {
-            const want = TASK_TYPE_LIMITS.LAST_30_DAYS || 1;
-            for (let i = 0; i < want; i++) {
-                if ((await createBudget('LAST_30_DAYS')).eff <= 0) break;
-                // Topic is chosen deterministically in Node (nextTopic rotates a buyer-occasion
-                // list), NOT by the model at runtime. The worker reads it from task.input.topic.
-                if (!(await createTask('LAST_30_DAYS', { targetType: 'none', input: { topic: nextTopic() } }))) break;
-            }
-        }
+        // ---------- Stage 8: LAST_30_DAYS -- planned by the session's plan of attack ----------
+        // No fixed topic list (2026-12-09). The plan's FIRE reasons (people publicly asking for
+        // the service right now) each become a LAST_30_DAYS search; see reasons/ReasonPlanner.js.
 
         // ---------- Stage 9: BOUNCE_SWEEP -- poll Gmail for hard bounces ----------
         // Runs in EVERY mode (bounces must be caught whether discovering or consuming),
@@ -3707,10 +3720,16 @@ async function pipelineCompleteTask(id, args) {
             finishedAt: new Date()
         }
     });
+    // Progress in the day's plan file (logs/planner_<date>.md): what each hunt and drill found.
+    if (['EVENT_HUNT', 'MINE_REASON', 'DRILL_DOWN'].includes(updated.type)) {
+        const out = output ? safeJsonParse(output) : null;
+        const said = (out && out.summary) || error || '(no summary)';
+        appendPlan(`- ${hhmm()} ${updated.type} ${status}: ${String(said).slice(0, 300)}`);
+    }
     // JUDGE NOW (2026-11-28): a vertical worker that filled a booking's missing fields
     // asks for a judge (needsJudge). Waiting for the next replan left it unjudged while
     // the queue stayed busy; the hot leed is the point of the drill, so judge at once.
-    if (updated.status === 'done' && ['DRILL_DOWN', 'DRILL_CONTAINER', 'MINE_REASON'].includes(updated.type)) {
+    if (updated.status === 'done' && ['DRILL_DOWN', 'DRILL_CONTAINER', 'MINE_REASON', 'EVENT_HUNT'].includes(updated.type)) {
         try {
             const out = output ? safeJsonParse(output) : null;
             if (out && out.needsJudge) {
