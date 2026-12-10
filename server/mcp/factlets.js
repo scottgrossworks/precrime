@@ -551,7 +551,8 @@ async function computeBookingTargetScore(bookingId) {
         serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],   // out-of-area zips are cold forever (same choke point)
         earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // VALUE_PROP TARGET DATES From
         latestBookingDate: (VALUE_PROP && VALUE_PROP.latestBookingDate) || '',      // VALUE_PROP TARGET DATES To
-        orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || []
+        orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || [],
+        recontactAfterDays: require('./gmailState').followUpConfig().recontactAfterDays   // contact is per cycle
     });
 
     let status = proc.state === 'hot_eligible' ? 'brewing' : proc.state;
@@ -612,7 +613,8 @@ function classifyBookingProcedural(booking, client) {
         serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],   // out-of-area zips are cold forever (same choke point)
         earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // VALUE_PROP TARGET DATES From
         latestBookingDate: (VALUE_PROP && VALUE_PROP.latestBookingDate) || '',      // VALUE_PROP TARGET DATES To
-        orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || []
+        orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || [],
+        recontactAfterDays: require('./gmailState').followUpConfig().recontactAfterDays   // contact is per cycle
     });
 }
 

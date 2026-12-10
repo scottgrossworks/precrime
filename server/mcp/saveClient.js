@@ -219,14 +219,30 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
     // strip any structured field (email / phone / zip) that does NOT appear
     // verbatim in that factlet's text. The worker cannot fabricate contact data
     // to clear the hot-leed gate; only real, source-backed values are written.
+    let predictedFrom = null;   // a reason factlet: bookings this save creates are PREDICTED
     if (factletId) {
         try {
-            const f = await prisma.factlet.findUnique({ where: { id: factletId }, select: { content: true } });
-            const { patch: filtered, dropped } = verify.filterVerifiedPatch(patch, (f && f.content) || '');
-            if (dropped.length) {
-                await logSessionEvent(sessionId, 'save_dropped_unverified', { factletId, dropped });
-                patch = filtered;
+            const f = await prisma.factlet.findUnique({ where: { id: factletId }, select: { content: true, source: true } });
+            // REPEAT BUYERS (2026-12-10): a recontact reason predicts the client's next occasion
+            // FROM THEIR OWN HISTORY (last year's date, venue, zip). Their past bookings are a
+            // real source, so they join the verification text: a date or zip carried forward
+            // from their book survives; an invented one still does not. Walker Advertising's
+            // Dec 11 rebooking lost its date here because only the reason text was checked.
+            let text = (f && f.content) || '';
+            if (f && String(f.source || '').startsWith('reason:') && clientId) {
+                predictedFrom = factletId;
+                const past = await prisma.booking.findMany({
+                    where: { clientId, startDate: { lt: new Date() } },
+                    select: { title: true, startDate: true, location: true, zip: true }
+                });
+                text += '\n' + past.map(b => `${b.title || ''} ${b.startDate ? new Date(b.startDate).toISOString().slice(0, 10) : ''} ${b.location || ''} ${b.zip || ''}`).join('\n');
             }
+            const { patch: filtered, dropped } = verify.filterVerifiedPatch(patch, text, { allowDateOnly: !!predictedFrom });
+            if (dropped.length) await logSessionEvent(sessionId, 'save_dropped_unverified', { factletId, dropped });
+            // ALWAYS take the filtered patch (2026-12-10): it is also where startDateParts become a
+            // verified startDate. Taking it only when something was dropped threw every verified
+            // date away whenever nothing failed.
+            patch = filtered;
         } catch (_) { /* factlet gone -- fall through with patch unchanged */ }
     }
 
@@ -747,6 +763,7 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
                         if (Object.keys(fill).length) await tx.booking.update({ where: { id: dup.id }, data: fill });
                         console.error(`[save] booking dedup — "${(existing && (existing.company || existing.name)) || clientId}" already has "${bookingData.title}" on that date; duplicate create skipped${Object.keys(fill).length ? `, merged ${Object.keys(fill).join(', ')}` : ''}.`);
                     } else {
+                        if (predictedFrom && !bookingData.source) bookingData.source = `predicted:${predictedFrom}`;
                         await tx.booking.create({ data: bookingData });
                     }
                 }

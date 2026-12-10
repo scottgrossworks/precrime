@@ -140,7 +140,7 @@ async function run(task, deps) {
     // own automatic drafts; they never override the seller.
     const ordered = !!deps.userOrdered;
     if (!ordered && isGenericEmail(client.email)) return { status: 'done', output: out('skip: generic email', clientId), summary: `draft "${label}": skip, generic inbox ${client.email}` };
-    if (!ordered && !deps.preview && (client.draftStatus === 'sent' || client.sentAt)) return { status: 'done', output: out('skip: already contacted', clientId), summary: `draft "${label}": skip, already contacted` };
+    if (!ordered && !deps.preview && require('../classification').contactedRecently(client, Date.now(), require('../gmailState').followUpConfig().recontactAfterDays)) return { status: 'done', output: out('skip: already contacted', clientId), summary: `draft "${label}": skip, already contacted` };
 
     const isoDate = booking.startDate ? new Date(booking.startDate).toISOString().slice(0, 10) : '';
     // Anniversary re-book (Stage 1, 2026-08-09): a PAST booking means this is a

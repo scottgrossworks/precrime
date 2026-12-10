@@ -120,4 +120,4 @@ async function sweepBounces() {
     return { addresses: Array.from(found), scanned, mailboxes: read };
 }
 
-module.exports = { sweepBounces, extractHardBounces, collectText };
+module.exports = { sweepBounces, extractHardBounces, collectText, _getTokens };

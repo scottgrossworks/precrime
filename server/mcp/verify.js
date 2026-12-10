@@ -79,7 +79,10 @@ function resolveVerifiedBookingDate(parts, text) {
 // `text`. Returns { patch, dropped[] }. Dossier / name / company / notes are left
 // alone (covered by existing save gates). Used by pipelineSave when the caller
 // cites the source factlet via factletId.
-function filterVerifiedPatch(patch, text) {
+// opts.allowDateOnly (2026-12-10): a PREDICTED booking (repeat buyer, dated from their own
+// history) has a verifiable date but no time until they answer. Requiring a verified time
+// dropped EVERY prediction's date, so no repeat buyer could ever be dated or go hot.
+function filterVerifiedPatch(patch, text, opts = {}) {
     const dropped = [];
     const out = Object.assign({}, patch);
     if (out.email !== undefined && !verifyEmail(out.email, text)) { dropped.push('email'); delete out.email; }
@@ -93,6 +96,11 @@ function filterVerifiedPatch(patch, text) {
             if (nb.startDateParts !== undefined) {
                 const r = resolveVerifiedBookingDate(nb.startDateParts, text);
                 if (r) { nb.startDate = r.startDate; nb.startTime = r.startTime; }
+                else if (opts.allowDateOnly && nb.startDateParts.hour == null && verifyDateParts(nb.startDateParts, text)) {
+                    const p = nb.startDateParts;
+                    const d = new Date(Date.UTC(Number(p.year) || new Date().getUTCFullYear(), Number(p.month) - 1, Number(p.day), 12));
+                    if (!isNaN(d.getTime())) nb.startDate = d.toISOString(); else dropped.push('booking.startDate');
+                }
                 else { dropped.push('booking.startDate'); }
                 delete nb.startDateParts;
             }

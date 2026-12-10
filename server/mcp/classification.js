@@ -140,6 +140,25 @@ function detectTextStates(text) {
     return Array.from(found);
 }
 
+// CONTACT IS PER CYCLE (2026-12-10). A client emailed in the last recontactAfterDays
+// (followUp.recontactAfterDays, default 300) is acted-on: cold, and the follow-up lane
+// (gmailState.js) owns it. Emailed longer ago, it is a new cycle: the annual buyer can warm
+// up and go hot again ("cold can warm again next year"). draftStatus 'sent' with no sentAt
+// (legacy rows) stays acted-on.
+const RECONTACT_AFTER_DAYS = 300;
+function contactedRecently(client, now, days) {
+    if (!client) return false;
+    const d = Number(days) > 0 ? Number(days) : RECONTACT_AFTER_DAYS;
+    if (client.sentAt) return (typeof now === 'number' ? now : Date.now()) - new Date(client.sentAt).getTime() < d * 86400000;
+    return client.draftStatus === 'sent';
+}
+// A PREDICTED booking (2026-12-10): a repeat buyer's next occasion, dated from their own
+// history ('predicted:<reason factlet>' from MINE_REASON, 'square:forward:' re-engagement).
+// Its time cannot be known until they answer, so outreach does not wait for one.
+function isPredictedBooking(b) {
+    return !!b && /^(predicted:|square:forward:)/.test(String(b.source || ''));
+}
+
 function cold(reason) {
     return { state: 'cold', reason, missing: [] };
 }
@@ -169,7 +188,7 @@ function classify(client, booking, opts) {
     // ---- COLD: nothing to judge ----
     // Acted upon -> recycle to cold (can warm again next cycle).
     if (booking && (booking.shared || booking.sharedAt || booking.leedId)) return cold('acted_on_shared');
-    if (client && (client.draftStatus === 'sent' || client.sentAt)) return cold('acted_on_outreach');
+    if (contactedRecently(client, now, o.recontactAfterDays)) return cold('acted_on_outreach');
     // Event already passed.
     if (booking && booking.startDate && new Date(booking.startDate).getTime() < now) return cold('event_passed');
     // BOOKING WINDOW (2026-10-14): VALUE_PROP '## BOOKING WINDOW' earliest date. An event
@@ -249,7 +268,7 @@ function classify(client, booking, opts) {
         if (!st) missing.push('start_date');
         else if (st < now + futureMinHours * 3600 * 1000) missing.push('start_date_not_future_enough');
 
-        if (!nonEmpty(booking.startTime)) missing.push('start_time');
+        if (!nonEmpty(booking.startTime) && !(mode === 'outreach' && isPredictedBooking(booking))) missing.push('start_time');
         // Trade gate is OBJECTIVE-AWARE. MARKETPLACE posting needs an EXPLICIT,
         // confirmed trade -- you cannot list a leed in the wrong category. But for
         // OUTREACH the trade can be INFERRED from VALUE_PROP (it's what the seller
@@ -404,5 +423,5 @@ function banText(s) {
     return String(s || '').toLowerCase().replace(/[‐-―\-]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-module.exports = { banText, bookingZip, classify, isGenericEmail, isOrgName, classifyEventClass, eventClassRank,
+module.exports = { contactedRecently, isPredictedBooking, banText, bookingZip, classify, isGenericEmail, isOrgName, classifyEventClass, eventClassRank,
     statesForZipPrefixes, detectTextStates };   // reused by the source admission gate (sourceQueue.js)

@@ -57,7 +57,12 @@ async function buildActedVetoSets() {
     const acted = await prisma.client.findMany({
         // 'ready' = draft text written but NOT confirmed in Gmail (a Gmail failure leaves it): not
         // contacted, so it must not veto the client forever. Only a real draft/send counts.
-        where: { OR: [{ draftStatus: 'sent' }, { sentAt: { not: null } }] },
+        // Per cycle (2026-12-10, classification.contactedRecently): emailed within
+        // followUp.recontactAfterDays, or legacy 'sent' with no date.
+        where: { OR: [
+            { sentAt: { gte: new Date(Date.now() - require('./gmailState').followUpConfig().recontactAfterDays * 86400000) } },
+            { sentAt: null, draftStatus: 'sent' }
+        ] },
         select: sel
     });
     for (const c of acted) addClient(c);

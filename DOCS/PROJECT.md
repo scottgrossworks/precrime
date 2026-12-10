@@ -257,6 +257,33 @@ replaced wrote formulaic plans and got facts wrong (dated Super Bowl LXI Feb 7 a
 it is in Inglewood). The planner follows VALUE_PROP's buyer priorities: what it ranks highest
 is what the plan chases first.
 
+**After the first email: the follow-up lane (2026-12-10).** PRECRIME used to mark a client
+contacted the moment its draft landed in Gmail Drafts, then never look again: it did not know
+whether the seller sent it or whether anyone answered, so the leed went cold forever and the
+planner re-found the same clients as new finds. Now:
+- **Contacted means sent.** `gmailState.js` reads Gmail (read-only, the bounce sweep's token,
+  every mailbox) for clients drafted to in the last `followUp.windowDays` (120) who still have
+  an event ahead: was it sent, did they reply. Nothing is stored: it is computed from Gmail,
+  every 30 minutes. States: not_sent, waiting, follow_up_ready, followed_up, replied.
+- **Follow-up lane.** The status report lists FOLLOW-UP (emailed, no reply after
+  `followUp.afterDays` (7), event ahead) and NOT SENT (drafted, never sent). "draft follow-ups"
+  writes a short second-try email for the next 10, soonest event first, in Gmail Drafts. A
+  predicted date (repeat buyer) is never stated as their event. One follow-up per occasion:
+  two sends with no reply is done.
+- **Repeat buyers can be hot.** Contact is per cycle: a client emailed more than
+  `followUp.recontactAfterDays` (300) ago is a new cycle and can warm up again. MINE_REASON
+  dates a repeat buyer's next occasion from their own book (last time's month and day, their
+  venue and zip). Save verifies those values against the client's past bookings (an invented
+  date or zip is still dropped) and marks the booking `source: predicted:<reason>`. A
+  predicted booking needs no start time for outreach; the judge reads it as demand case C
+  (predicted from history). Two bugs fixed on the way: a prediction's date was always dropped
+  (the verifier required a start time), and a fully verified patch was thrown away whenever
+  nothing failed verification.
+- **No re-mining.** The planner sees last year's clients tagged [EMAILED ...: follow-up lane
+  owns it] and the follow-up counts; MINE_REASON skips clients emailed in the last 10 months.
+  The scorecard's states are HOT, FOUND (with what still keeps it from hot), EMAILED (only
+  re-found clients already emailed: not a find), DRY; its header shows follow-ups due.
+
 **Spend governor (2026-12-10). The cost is designed in, not bolted on:**
 - **One plan per day.** A restart adopts the plan already made today (no planning call) and
   hunts only the moves not yet hunted. A new plan is made on the first run of a new day.

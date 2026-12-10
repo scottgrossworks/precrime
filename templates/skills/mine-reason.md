@@ -59,7 +59,10 @@ Rules of the hunt:
   honest dry hole after real effort IS a valid outcome -- report it; never force matches.
 - A `_truncated` marker means MORE rows matched than shown -- narrow, or raise limit.
 - Judge each hit like a human: does THIS client's history actually fit the reason?
-  Out of service area, no email, dismissed/contacted, or a weak stretch -> drop it.
+  Out of service area, no email, dismissed, or a weak stretch -> drop it.
+- ALREADY IN PLAY: a client whose find row says `contacted <date>` within the last 10 months
+  is owned by the follow-up lane (it reads Gmail for sends and replies). Do NOT save it again:
+  re-finding a client already emailed is not a find.
 
 ## Step 3 -- Pick the affected (max 8, best first)
 Rank by fit: repeated pattern (2+ matching bookings) > single strong match >
@@ -70,9 +73,13 @@ One save per affected client. ALWAYS pass `factletId` (server verifies
 structured values against the reason text and drops what it cannot verify).
 - `dossier`: full updated text, appending one entry:
   `[YYYY-MM-DD] [event] <the case: their history + the reason + why now>. Source: <factlet source>`
-- Predicted booking ONLY when the reason states a concrete date/window AND their
-  history supports it. OMIT booking `id` (server creates). Description must be
-  honest: `PREDICTED from <their real history>` -- never fake a confirmed event.
+- Predicted booking whenever their history shows the occasion RECURS (the same party last
+  year, or a life-event sequence) and its next date falls inside the TARGET DATES. Date it
+  from THEIR book: last time's month and day carried forward a year. Place it at their last
+  venue, with that booking's zip. The server checks the date and zip against their past
+  bookings, so take them from the rows, never invent them. OMIT booking `id` (server
+  creates). Description must be honest: `PREDICTED from <their real history>`: never fake a
+  confirmed event. A dated prediction with a real email is what makes them actionable.
 
 Every save EXCEPT the last:
 ```

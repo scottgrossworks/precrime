@@ -158,3 +158,23 @@ test('classifyEventClass: empty/null is direct, never throws', () => {
     assert.equal(classifyEventClass({}), 'direct');
     assert.equal(classifyEventClass({ title: '', description: '', location: '' }), 'direct');
 });
+
+// CONTACT IS PER CYCLE (2026-12-10): emailed recently = acted-on; emailed over
+// recontactAfterDays ago = a new cycle, the repeat buyer can go hot again.
+test('emailed 20 days ago -> cold (acted_on_outreach)', () => {
+    const c = { ...hotClient(), draftStatus: 'sent', sentAt: new Date(NOW - 20 * 24 * HOUR) };
+    assert.equal(classify(c, hotBooking(), opts).reason, 'acted_on_outreach');
+});
+test('emailed 400 days ago -> new cycle, hot_eligible', () => {
+    const c = { ...hotClient(), draftStatus: 'sent', sentAt: new Date(NOW - 400 * 24 * HOUR) };
+    assert.equal(classify(c, hotBooking(), opts).state, 'hot_eligible');
+});
+// PREDICTED booking (repeat buyer): no start time needed for outreach; still needed for marketplace.
+test('predicted booking without start time -> hot_eligible (outreach)', () => {
+    const b = { ...hotBooking(), startTime: null, source: 'predicted:reasonFactlet1' };
+    assert.equal(classify(hotClient(), b, { ...opts, mode: 'outreach' }).state, 'hot_eligible');
+});
+test('predicted booking without start time -> missing start_time (marketplace)', () => {
+    const b = { ...hotBooking(), startTime: null, source: 'predicted:reasonFactlet1', trade: 'caricatures' };
+    assert.ok(classify(hotClient(), b, { ...opts, mode: 'marketplace' }).missing.includes('start_time'));
+});

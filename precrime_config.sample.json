@@ -79,5 +79,11 @@
   "workers": {
     "_maxWorkers_note": "CONCURRENCY vs PROVIDER RPM: total simultaneous workers (goose spawns + background in-process jobs). Each worker makes ~8-12 LLM requests/min (one per tool turn) and ALL workers + the server's own judge/apply calls share ONE provider rate limit. On a 50 rpm budget (openrouter free tiers) 10 workers is ~2x over budget and guarantees rate-limit ORPHANs the moment the queue fills; 4 stays under it. Raise only on a paid tier with real rpm headroom. Focus > breadth: fewer workers also means the vertical (drill) work gets the rpm budget instead of the horizontal sweep.",
     "maxWorkers": 4
+  },
+  "followUp": {
+    "_note": "FOLLOW-UP LANE (read from Gmail, read-only). afterDays: sent with no reply this many days -> follow-up due. windowDays: how far back sends and replies are read. recontactAfterDays: a client emailed longer ago than this is a new cycle (an annual buyer can go hot again). Restart to apply.",
+    "afterDays": 7,
+    "windowDays": 120,
+    "recontactAfterDays": 300
   }
 }

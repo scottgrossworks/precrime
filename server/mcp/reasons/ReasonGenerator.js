@@ -68,10 +68,15 @@ async function lastYearBook(vp) {
     const rows = await prisma.booking.findMany({
         where: { status: 'booked', startDate: { gte: back(vp.earliestBookingDate), lte: back(vp.latestBookingDate) } },
         orderBy: { startDate: 'asc' },
-        select: { title: true, startDate: true }
+        select: { title: true, startDate: true, client: { select: { sentAt: true, draftStatus: true } } }
     });
     if (!rows.length) return 'no booked gigs in these months last year';
-    const titles = [...new Set(rows.map(r => `${String(r.title || '').trim()} (${new Date(r.startDate).toISOString().slice(0, 10)})`))];
+    // IN PLAY (2026-12-10): a client already emailed this cycle belongs to the follow-up lane.
+    const { contactedRecently } = require('../classification');
+    const recon = require('../gmailState').followUpConfig().recontactAfterDays;
+    const tag = (r) => r.client && contactedRecently(r.client, Date.now(), recon)
+        ? ` [EMAILED ${r.client.sentAt ? new Date(r.client.sentAt).toISOString().slice(5, 10) : ''}: follow-up lane owns it, NOT a move]` : '';
+    const titles = [...new Set(rows.map(r => `${String(r.title || '').trim()} (${new Date(r.startDate).toISOString().slice(0, 10)})${tag(r)}`))];
     return `${rows.length} booked gigs in these months last year, e.g.: ${titles.slice(0, 25).join('; ')}`;
 }
 
@@ -91,7 +96,10 @@ async function recentFindings() {
         try { said = (JSON.parse(r.output || '{}').summary) || said; } catch (_) {}
         return `${r.type} ${r.status}: ${String(said || '(no summary)').slice(0, 160)}`;
     });
-    return `hot leedz open now: ${hot}. Last ${lines.length} hunts and drills (newest first):\n${lines.join('\n') || '(none yet)'}`;
+    // The follow-up lane (Gmail truth): clients already emailed are handled there, not by moves.
+    const fu = require('../gmailState').snapshot().rows;
+    const fuLine = fu.length ? `Follow-up lane (from Gmail): ${fu.filter(r => r.state === 'follow_up_ready').length} emailed with no reply and an event ahead, ${fu.filter(r => r.state === 'replied').length} replied, ${fu.filter(r => r.state === 'not_sent').length} drafted but never sent. These clients are handled; spend no move re-pitching them.\n` : '';
+    return `${fuLine}hot leedz open now: ${hot}. Last ${lines.length} hunts and drills (newest first):\n${lines.join('\n') || '(none yet)'}`;
 }
 
 async function buildPrompt() {
