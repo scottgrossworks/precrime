@@ -224,8 +224,13 @@ IS one queued task. The first planning pass of the day calls the planner LLM
 (`reasons/ReasonGenerator.js` + `REASON_PROMPT.json`), retires the previous session's plan
 (its reasons deleted, their unstarted hunts cancelled), and writes
 **`logs/planner_<M>-<D>-<YYYY>.md`**:
-- **Brainstorm:** for every occasion in the next 10 weeks, at least 8 kinds of hosts and where
-  each one's plans show up online before the event.
+- **This season in the region:** the marquee events coming to the region inside the target
+  dates, with real dates, and the money each sets loose for guest entertainment.
+- **Brainstorm (who pays):** for the 4 to 6 richest occasions or events, 3 to 6 specific kinds
+  of buyers with a budget, from VALUE_PROP's buyers and the seller's own book outward, and
+  where each one's plans show up online before the event. DEPTH OVER BREADTH (2026-12-10): the
+  first version asked for 8 hosts for EVERY occasion and got the same family / church / senior
+  center template for every holiday; the quota is gone.
 - **Calendar:** every holiday and occasion from today to the end of the TARGET DATES. Code
   adds "21 days away (3 weeks)"; the model never does arithmetic.
 - **Strategy:** a few sentences on where the hot leedz most likely are in the coming weeks,
@@ -244,6 +249,13 @@ slice (including its adjacent vendor trades), **recent hunt and drill results** 
 **the seller's own book** (gigs booked in the same months last year, with titles,
 so the plan names them). Only TODAY's plan is hunted. If the planner's answer is unusable,
 nothing is hunted and it retries in 10 minutes; a stale plan never runs.
+
+**The planner model is the strongest one** (`precrime_config.json` `llm.models.reason`,
+`anthropic/claude-opus-5.5` since 2026-12-10, about $0.19 a plan). It is one call a day and it
+decides where every worker goes, so it is the one place not to save. The cheap flash model it
+replaced wrote formulaic plans and got facts wrong (dated Super Bowl LXI Feb 7 and missed that
+it is in Inglewood). The planner follows VALUE_PROP's buyer priorities: what it ranks highest
+is what the plan chases first.
 
 **Spend governor (2026-12-10). The cost is designed in, not bolted on:**
 - **One plan per day.** A restart adopts the plan already made today (no planning call) and

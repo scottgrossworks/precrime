@@ -130,10 +130,10 @@ function similar(a, b) {
     return hit / (ta.size + tb.size - hit) >= 0.55;
 }
 
-// The planner answers { calendar:[{occasion,date}], strategy:"...", moves:[{occasion,date,kind,why,hunt}] }.
+// The planner answers { calendar:[{occasion,date}], thisSeason:[{event,date,why}], brainstorm, strategy:"...", moves:[{occasion,date,kind,why,hunt}] }.
 // Every move becomes exactly one queued task.
 function parsePlan(raw) {
-    const empty = { calendar: [], strategy: '', brainstorm: [], reasons: [] };
+    const empty = { calendar: [], thisSeason: [], strategy: '', brainstorm: [], reasons: [] };
     if (!raw) return empty;
     const start = raw.indexOf('{'), end = raw.lastIndexOf('}');
     if (start === -1 || end <= start) return empty;
@@ -145,6 +145,7 @@ function parsePlan(raw) {
         calendar: list(o.calendar).filter(c => c && c.occasion && /^\d{4}-\d{2}-\d{2}$/.test(String(c.date))),
         strategy: typeof o.strategy === 'string' ? o.strategy.trim() : '',
         brainstorm: list(o.brainstorm).filter(b => b && b.occasion && Array.isArray(b.hosts)),
+        thisSeason: list(o.thisSeason).filter(e => e && e.event),
         reasons:  list(o.moves).filter(m => m && REASON_KINDS.has(m.kind) && m.why && m.hunt)
             .map(m => ({ kind: m.kind, occasion: String(m.occasion || '').trim(),
                          date: /^\d{4}-\d{2}-\d{2}$/.test(String(m.date)) ? String(m.date) : '',
@@ -261,7 +262,10 @@ async function maybeGenerateReasons(staleCutoff, logInfo) {
                 '### Calendar',
                 ...plan.calendar.filter(c => c.date >= todayIso).sort((a, b) => a.date.localeCompare(b.date)).map(calendarLine),
                 '',
-                '### Brainstorm (who hosts, and where it shows up)',
+                '### This season in the region',
+                ...(plan.thisSeason.length ? plan.thisSeason.map(e => `- **${e.event}**${e.date ? ` (${e.date})` : ''}: ${e.why || ''}`) : ['- (nothing out of the ordinary)']),
+                '',
+                '### Brainstorm (who pays, and where it shows up)',
                 ...plan.brainstorm.flatMap(b => [`- **${b.occasion}:**`, ...b.hosts.map(h => `  - ${typeof h === 'string' ? h : `${h.who || ''}${h.whereVisible ? ` -- ${h.whereVisible}` : ''}`}`)]),
                 '',
                 '### Strategy',
