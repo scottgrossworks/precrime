@@ -991,8 +991,10 @@ function todaysPlan() {
     const i = s.lastIndexOf("-- today's plan");
     if (i < 0) return 'No plan yet today: start the workflow and the planner writes one.';
     let p = s.slice(s.lastIndexOf('\n', i) + 1);
-    p = p.replace(/### Brainstorm[\s\S]*?(?=### Strategy)/, '');
-    return p.trim() + `\n\n(Full plan with the brainstorm: ${planFile()})`;
+    p = p.replace(/### Brainstorm[\s\S]*?(?=### Strategy)/, '')
+         .split('\n').filter(l => !/^Goal: |^\s+- Why: /.test(l)).join('\n')
+         .replace(/\n{3,}/g, '\n\n');
+    return "TODAY'S PLAN\n" + p.trim() + `\n\n(Full plan with the brainstorm and the why of each move: ${planFile()})`;
 }
 
 async function pipelineWorkStatus(id) {

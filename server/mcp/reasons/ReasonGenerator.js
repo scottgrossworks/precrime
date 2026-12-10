@@ -152,11 +152,11 @@ function parsePlan(raw) {
 // "New Year's Eve (2026-12-31): 21 days away" -- the arithmetic is code, the dates are the plan's.
 function daysAway(date) {
     const days = Math.round((new Date(date + 'T00:00:00Z') - new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000);
-    return days === 0 ? 'TODAY' : days === 1 ? 'tomorrow' : days < 14 ? `${days} days away` : `${days} days away (${Math.round(days / 7)} weeks)`;
+    return days < 0 ? `under way (began ${-days} days ago)` : days === 0 ? 'TODAY' : days === 1 ? 'tomorrow' : days < 14 ? `${days} days away` : `${days} days away (${Math.round(days / 7)} weeks)`;
 }
 function calendarLine(c) {
     const days = Math.round((new Date(c.date + 'T00:00:00Z') - new Date(new Date().toISOString().slice(0, 10) + 'T00:00:00Z')) / 86400000);
-    const away = days === 0 ? 'TODAY' : days === 1 ? 'tomorrow' : days < 14 ? `${days} days away` : `${days} days away (${Math.round(days / 7)} weeks)`;
+    const away = days < 0 ? `under way (began ${-days} days ago)` : days === 0 ? 'TODAY' : days === 1 ? 'tomorrow' : days < 14 ? `${days} days away` : `${days} days away (${Math.round(days / 7)} weeks)`;
     return `- ${c.occasion} (${c.date}): ${away}`;
 }
 
