@@ -99,7 +99,9 @@ async function recentFindings() {
     // The follow-up lane (Gmail truth): clients already emailed are handled there, not by moves.
     const fu = require('../gmailState').snapshot().rows;
     const fuLine = fu.length ? `Follow-up lane (from Gmail): ${fu.filter(r => r.state === 'follow_up_ready').length} emailed with no reply and an event ahead, ${fu.filter(r => r.state === 'replied').length} replied, ${fu.filter(r => r.state === 'not_sent').length} drafted but never sent. These clients are handled; spend no move re-pitching them.\n` : '';
-    return `${fuLine}hot leedz open now: ${hot}. Last ${lines.length} hunts and drills (newest first):\n${lines.join('\n') || '(none yet)'}`;
+    const rb = await require('../rebook').rebookList(prisma, (VALUE_PROP || {}).latestBookingDate);
+    const rbLine = rb.length ? `REBOOK list (shown with the plan, drafted on the user's word): ${rb.length} past clients whose occasion is back: ${rb.slice(0, 8).map(r => r.name).join(', ')}. Handled there: spend no move on them; spend the moves on NEW clients.\n` : '';
+    return `${rbLine}${fuLine}hot leedz open now: ${hot}. Last ${lines.length} hunts and drills (newest first):\n${lines.join('\n') || '(none yet)'}`;
 }
 
 async function buildPrompt() {

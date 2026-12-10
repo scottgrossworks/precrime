@@ -257,7 +257,7 @@ if (fs.existsSync(mcpSrc)) {
 // require()d at runtime (saveClient -> textSanitize; mcp_server -> bounceSweep;
 // conductor/browse -> chromeBridge) but were absent from this list, so every deploy
 // shipped a tree that threw MODULE_NOT_FOUND on the first save / bounce poll / browse.
-for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js', 'verify.js', 'sourceStore.js', 'dates.js', 'responses.js', 'runtime.js', 'find.js', 'share.js', 'toolDefs.js', 'factlets.js', 'logging.js', 'sessionLog.js', 'recycler.js', 'judge.js', 'saveClient.js', 'factletMatch.js', 'sourceQueue.js', 'textSanitize.js', 'bounceSweep.js', 'chromeBridge.js', 'workerManifest.js', 'promptLoader.js', 'urlLedger.js', 'planLog.js', 'spend.js', 'gmailState.js']) {
+for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js', 'verify.js', 'sourceStore.js', 'dates.js', 'responses.js', 'runtime.js', 'find.js', 'share.js', 'toolDefs.js', 'factlets.js', 'logging.js', 'sessionLog.js', 'recycler.js', 'judge.js', 'saveClient.js', 'factletMatch.js', 'sourceQueue.js', 'textSanitize.js', 'bounceSweep.js', 'chromeBridge.js', 'workerManifest.js', 'promptLoader.js', 'urlLedger.js', 'planLog.js', 'spend.js', 'gmailState.js', 'rebook.js']) {
   const src = path.join(PRECRIME, 'server', 'mcp', mod);
   if (fs.existsSync(src)) {
     copyFile(src, path.join(outputDir, 'server', 'mcp', mod));

@@ -257,6 +257,13 @@ replaced wrote formulaic plans and got facts wrong (dated Super Bowl LXI Feb 7 a
 it is in Inglewood). The planner follows VALUE_PROP's buyer priorities: what it ranks highest
 is what the plan chases first.
 
+**The REBOOK list is part of the daily plan (2026-12-10).** `rebook.js`, a plain DB query (no
+LLM): past paying gigs ($100+) whose anniversary falls between today and the end of the TARGET
+DATES, for addresses not emailed this cycle, soonest first. The plan shows it above the moves;
+"draft rebookings" puts the next 10 in Gmail Drafts (they then drop off the list). The planner is
+told these clients are handled, so its moves go to NEW clients. Before this, the list existed only
+when Claude ran the query by hand.
+
 **After the first email: the follow-up lane (2026-12-10).** PRECRIME used to mark a client
 contacted the moment its draft landed in Gmail Drafts, then never look again: it did not know
 whether the seller sent it or whether anyone answered, so the leed went cold forever and the

@@ -1054,8 +1054,18 @@ async function todaysPlan() {
     const model = ((RUNTIME_CONFIG || {}).llmModels || {}).worker;
     let text = '';
     try { text = fs.readFileSync(planFile(), 'utf8'); } catch (_) {}
+    // REBOOK (2026-12-10): past clients whose occasion is back and who were not emailed this
+    // season. A plain DB query (rebook.js), shown in every plan: the surest hot leedz there are.
+    const rb = await require('./rebook').rebookList(prisma, VALUE_PROP.latestBookingDate);
+    const md = (d) => new Date(d).toISOString().slice(5, 10);
+    const rebookBlock = [
+        `REBOOK  ${rb.length}   <- PAST CLIENTS, THEIR OCCASION IS BACK, NOT EMAILED THIS SEASON${rb.length ? '   (say "draft rebookings")' : ''}`,
+        ...(rb.length ? rb.slice(0, 10).map((r, i) => `${String(i + 1).padStart(2)}. ${md(r.nextDate)}  ${r.name}${r.company ? ' (' + r.company + ')' : ''}: "${String(r.title).slice(0, 40)}" ${r.lastDate.toISOString().slice(0, 10)}${r.paid ? ', $' + r.paid : ''}`)
+                      : ['  (none: every past client with an occasion ahead has been emailed this season)']),
+        ...(rb.length > 10 ? [`    + ${rb.length - 10} more`] : [])
+    ].join('\n');
     const at = text.lastIndexOf("-- today's plan");
-    if (at < 0) return 'No plan yet today. Start the workflow (1) and the planner makes one.';
+    if (at < 0) return rebookBlock + '\n\nNo plan yet today. Start the workflow (1) and the planner makes one.';
     const sec = text.slice(at);
     const grab = (h) => { const m = sec.match(new RegExp('### ' + h + '[^\\n]*\\n([\\s\\S]*?)(?=\\n### |\\n## |\\n- \\d\\d:\\d\\d |$)')); return m ? m[1].trim() : ''; };
     const made = (text.slice(text.lastIndexOf('\n', at) + 1).match(/## (\d\d:\d\d)/) || [])[1] || '';
@@ -1139,7 +1149,7 @@ async function todaysPlan() {
     const head = `TODAY'S PLAN (made ${made}): ${reasons.length} moves -- ${tally.HOT} hot, ${tally.FOUND} found (not hot yet), ${tally.EMAILED} already emailed, ${tally.DRY} dry, ${tally.RUNNING} running, ${tally.WAITING} waiting${tally.FAILED ? `, ${tally.FAILED} failed` : ''}.` +
         `\nSpend today (all workers): ${day && day.cost != null ? '$' + day.cost.toFixed(3) : 'n/a'}${day ? ` (${day.sessions} sessions, ${Math.round(day.tokens / 1000)}k tokens)` : ''}. Hot leedz open: ${hot}. Follow-ups due: ${fu}${fu ? ' (say "draft follow-ups")' : ''}.`;
     const strategy = (grab('Strategy').match(/[^.!?]+[.!?]+/g) || [grab('Strategy')]).slice(0, 2).join('').trim();
-    return [head, 'Strategy: ' + strategy, '', ...lines, '', `Full plan (calendar, brainstorm, the why of each move): ${planFile()}`].join('\n');
+    return [head, '', rebookBlock, '', 'Strategy: ' + strategy, '', ...lines, '', `Full plan (calendar, brainstorm, the why of each move): ${planFile()}`].join('\n');
 }
 
 async function pipelineWorkStatus(id) {
@@ -2102,6 +2112,21 @@ async function pipelineEnqueue(id, args) {
     // FOLLOW-UPS (2026-12-10): "draft follow-ups" = the next 10 clients Gmail shows were
     // emailed, did not reply, and still have an event ahead. Each gets a short second-try
     // letter (not the first letter again), in Gmail Drafts, for the user to send.
+    // REBOOKINGS (2026-12-10): "draft rebookings" = the plan's REBOOK list, next 10, soonest first.
+    if (type === 'DRAFT_OUTREACH' && (args.rebookings === true || args.rebookings === 'true')) {
+        const { rebookList, rebookInstructions } = require('./rebook');
+        const due = await rebookList(prisma, VALUE_PROP.latestBookingDate);
+        if (!due.length) return createUserVisibleResponse(id, 'REBOOK list is empty: every past client with an occasion ahead has been emailed this season.');
+        const batch = due.slice(0, 10);
+        const parts = [];
+        for (const r of batch) {
+            try { parts.push(await draftOneBooking(r.bookingId, { ...args, instructions: rebookInstructions(r) })); }
+            catch (e) { parts.push(`NOT DRAFTED (${r.name}): ${e.message}`); }
+        }
+        const made = parts.filter(p => p.startsWith('DRAFTED') || p.startsWith('SAMPLE')).length;
+        const left = due.length - batch.length;
+        return createUserVisibleResponse(id, `${made} of ${batch.length} rebooking emails ${args.preview ? 'sampled (nothing saved, nothing in Gmail)' : 'in Gmail Drafts'}${left ? ` (${left} more: say "draft rebookings" again)` : ''}.\n\n` + parts.join('\n\n==========\n\n'));
+    }
     if (type === 'DRAFT_OUTREACH' && (args.followUps === true || args.followUps === 'true')) {
         const gs = require('./gmailState');
         const s0 = gs.snapshot();

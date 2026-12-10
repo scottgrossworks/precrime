@@ -75,6 +75,10 @@ const TOOL_DEFS = [
                                 type: 'boolean',
                                 description: 'For action=status: true returns ONLY the pre-formatted human report text (no JSON). Always pass true when answering a user status request; echo the result verbatim.'
                             },
+                            rebookings: {
+                                type: 'boolean',
+                                description: 'For action=enqueue type=DRAFT_OUTREACH: true drafts rebooking emails for the plan\'s REBOOK list (past clients whose occasion is back, not emailed this season), next 10, soonest first ("draft rebookings"). No bookingIds needed.'
+                            },
                             followUps: {
                                 type: 'boolean',
                                 description: 'For action=enqueue type=DRAFT_OUTREACH: true drafts short second-try emails to the next 10 clients Gmail shows were emailed, did not reply, and still have an event ahead ("draft follow-ups"). No bookingIds needed.'
