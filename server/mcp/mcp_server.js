@@ -308,7 +308,23 @@ async function handlePipeline(id, params) {
         case 'add_sources':    return await pipelineAddSources(id, args.entries);
         case 'import_sources': return await pipelineImportSources(id);
         case 'work_status':    return await pipelineWorkStatus(id);
-        case 'plan':           return createSuccessResponse(id, await todaysPlan());
+        case 'plan': {
+            // --verbose (2026-12-10): the full plan (calendar, brainstorm, every move's why, every
+            // result) is long, and the chat model shortens long tool results. So it is opened in
+            // Notepad on the user's screen, whole and unedited, instead of passed through the chat.
+            if (args && args.verbose) {
+                const { planFile } = require('./planLog');
+                const f = planFile();
+                if (!require('fs').existsSync(f)) return createSuccessResponse(id, 'No plan yet today.');
+                try {
+                    require('child_process').spawn('notepad.exe', [f], { detached: true, stdio: 'ignore' }).unref();
+                    return createSuccessResponse(id, `Opened today's full plan in Notepad: ${f}`);
+                } catch (e) {
+                    return createSuccessResponse(id, `Today's full plan is in ${f} (could not open Notepad: ${e.message})`);
+                }
+            }
+            return createSuccessResponse(id, await todaysPlan());
+        }
         case 'browse': {
             // Interactive Chrome (2026-07-19): fetch a page through the user's OWN
             // logged-in Chrome via a transient mcp-chrome bridge session (chromeBridge.js).

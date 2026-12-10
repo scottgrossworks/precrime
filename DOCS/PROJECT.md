@@ -276,6 +276,10 @@ nothing is hunted and it retries in 10 minutes; a stale plan never runs.
   cheap chat model prints it whole; it rides in the chat history, never in worker prompts).
   The calendar, brainstorm and each move's why stay in the plan file. The plan is PRECRIME's
   own benchmark for the day.
+- **"show the full plan"** (plan --verbose, "show the reasoning") calls `pipeline plan verbose=true`,
+  which opens the day's plan file in Notepad: calendar, brainstorm, every move with its why,
+  every result. Opened on screen rather than passed through the chat, because the chat model
+  shortens long tool results.
 
 | Move kind | Demand signal | Hunter (task type) |
 |---|---|---|

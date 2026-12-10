@@ -75,6 +75,10 @@ const TOOL_DEFS = [
                                 type: 'boolean',
                                 description: 'For action=status: true returns ONLY the pre-formatted human report text (no JSON). Always pass true when answering a user status request; echo the result verbatim.'
                             },
+                            verbose: {
+                                type: 'boolean',
+                                description: 'For action=plan: true opens TODAY\'S FULL PLAN (calendar, brainstorm, every move with its why, every result) in Notepad on the user\'s screen ("show the full plan", "plan --verbose", "show the reasoning").'
+                            },
                             outreachAll: {
                                 type: 'boolean',
                                 description: 'For action=status with report=true: list EVERY OUTREACH-READY row, not just the first 8 ("show all outreach rows").'
