@@ -39,7 +39,7 @@ const WORKER_MANIFEST = {
             extensions: ['developer']
         }
     },
-    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['tavily'], actions: [...SAVE_COMPLETE, 'browse'], tools: ['pipeline', 'find'] },
+    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['tavily'], actions: [...SAVE_COMPLETE, 'browse'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 8 },
     DRILL_CONTAINER:     { skill: 'drill-container.md',     extensions: ['tavily'], actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'] },
     DISCOVER_SOURCES:    { skill: 'discover-sources.md',    extensions: ['tavily'], actions: ['get_config', 'complete_task', 'add_sources'], tools: ['pipeline', 'trades'] },
     // MINE_REASON (2026-08-08): the curiosity worker -- given one recontact
@@ -47,12 +47,14 @@ const WORKER_MANIFEST = {
     // affected clients are found. Deliberately a SPAWNED goose session (the
     // multi-turn query loop IS the work) and deliberately ships NO tavily
     // extension: it structurally cannot spend a web-search credit.
-    MINE_REASON:         { skill: 'mine-reason.md',         extensions: [],         actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'] },
+    MINE_REASON:         { skill: 'mine-reason.md',         extensions: [],         actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'], maxTurns: 20 },
     // EVENT_HUNT (2026-12-09): the OUTWARD twin of MINE_REASON. Given one event REASON
     // reasoned from the calendar ("OC startup groups hold year-end founder awards in early
     // December"), search the web for the REAL dated instances inside the TARGET DATES and
     // save each organizer + event. DRILL_DOWN then finds the contact; the judge makes it hot.
-    EVENT_HUNT:          { skill: 'event-hunt.md',          extensions: ['tavily'], actions: [...SAVE_COMPLETE, 'browse', 'signal'], tools: ['pipeline', 'find'] },
+    // maxTurns: hard cap on the worker's LLM calls (goose/claude --max-turns): the cost governor.
+    // maxSearches: web searches + page reads; past it the server refuses and says save and complete.
+    EVENT_HUNT:          { skill: 'event-hunt.md',          extensions: ['tavily'], actions: [...SAVE_COMPLETE, 'browse', 'signal'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 8 },
     // skill:null = IN-PROCESS (never spawns, never connects with ?scope=); the
     // entry is kept so the scope table stays total over historical task types.
     // FIND/ENRICH/DRAFT converted 2026-08-06 (workers/FindClientSourcesWorker.js,

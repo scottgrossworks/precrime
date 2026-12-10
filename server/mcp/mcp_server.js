@@ -1401,7 +1401,7 @@ const TASK_TYPE_LIMITS = Object.assign({}, _TASK_TYPE_LIMITS_DEFAULT, _CFG_TASK_
 // Budget-exhausted inputs (Sources, Clients, Factlets, Bookings) stay in
 // SQLite for the next Session; nothing is deleted.
 const _TASK_SESSION_BUDGETS_DEFAULT = {
-    EVENT_HUNT:       12,  // web hunts per session (the plan's web moves): a few bounded searches each
+    EVENT_HUNT:       5,   // web hunts per session: at most the plan's 5 moves, each turn- and search-capped
     MINE_REASON:      10,  // own-book curiosity hunts: DB queries only, zero Tavily
     DISCOVER_SOURCES: 1,
     SCRAPE_SOURCE:    25,
@@ -3723,11 +3723,8 @@ async function pipelineCompleteTask(id, args) {
         }
     });
     // Progress in the day's plan file (logs/planner_<date>.md): what each hunt and drill found.
-    if (['EVENT_HUNT', 'MINE_REASON', 'DRILL_DOWN'].includes(updated.type)) {
-        const out = output ? safeJsonParse(output) : null;
-        const said = (out && out.summary) || error || '(no summary)';
-        appendPlan(`- ${hhmm()} ${updated.type} ${status}: ${String(said).slice(0, 300)}`);
-    }
+    // (The plan-log line for EVENT_HUNT / MINE_REASON / DRILL_DOWN is written by the conductor
+    // when the worker exits, with what the task cost: conductor.js logPlanResult.)
     // JUDGE NOW (2026-11-28): a vertical worker that filled a booking's missing fields
     // asks for a judge (needsJudge). Waiting for the next replan left it unjudged while
     // the queue stayed busy; the hot leed is the point of the drill, so judge at once.
@@ -4071,7 +4068,19 @@ async function startMcpServer() {
                     if (a.action === 'complete_task' && !a.taskId && !a.id) a.taskId = urlTask;
                     if (a.completeTask && typeof a.completeTask === 'object' && !a.completeTask.taskId) a.completeTask.taskId = urlTask;
                 }
-                const response = await processJsonRpcRequest(request, scope);
+                // SEARCH CAP PER HUNT (2026-12-10): every web search and page read a worker makes
+                // is counted against its task; past the type's maxSearches the server refuses and
+                // tells it to save what it found and complete. The cap is the spend governor.
+                let capped = null;
+                if (urlTask && scope && request && request.method === 'tools/call' && request.params
+                    && request.params.name === 'pipeline' && request.params.arguments
+                    && ['web_search', 'browse'].includes(request.params.arguments.action)) {
+                    const cap = (require('./workerManifest').WORKER_MANIFEST[scope] || {}).maxSearches;
+                    const n = require('./spend').countSearch(urlTask);
+                    if (cap && n > cap) capped = createSuccessResponse(request.id, JSON.stringify({ results: [], skipped:
+                        `SEARCH CAP: this task has used its ${cap} searches and page reads. Stop searching. Save what you found and complete the task now; a hunt that found nothing completes with what it tried.` }));
+                }
+                const response = capped || await processJsonRpcRequest(request, scope);
 
                 // Echo or issue Mcp-Session-Id per Streamable HTTP spec.
                 const sessionId = req.headers['mcp-session-id'] ||

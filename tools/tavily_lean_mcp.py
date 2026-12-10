@@ -64,6 +64,11 @@ _PC_CFG = _load_precrime_config()
 BROWSE_FIRST = _PC_CFG.get("browseFirst", True) is not False
 _PIPELINE_PORT = int(((_PC_CFG.get("workers") or {}).get("port")) or 5179)
 _PIPELINE_URL = f"http://127.0.0.1:{_PIPELINE_PORT}/mcp"
+# The worker's own task (2026-12-10): the conductor passes --scope=<type> --task=<id> so the
+# server counts this worker's searches and page reads against its per-hunt cap.
+_TASK_ARGS = dict(x[2:].split("=", 1) for x in sys.argv[1:] if x.startswith("--") and "=" in x)
+if _TASK_ARGS.get("scope") and _TASK_ARGS.get("task"):
+    _PIPELINE_URL += f"?scope={_TASK_ARGS['scope']}&task={_TASK_ARGS['task']}"
 # browse rides the shared per-domain pacing queue (30s +/- jitter per hop), so a
 # queued fetch can legitimately take a couple of minutes. Stay under the
 # conductor's 300s hung-worker kill.

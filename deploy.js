@@ -257,7 +257,7 @@ if (fs.existsSync(mcpSrc)) {
 // require()d at runtime (saveClient -> textSanitize; mcp_server -> bounceSweep;
 // conductor/browse -> chromeBridge) but were absent from this list, so every deploy
 // shipped a tree that threw MODULE_NOT_FOUND on the first save / bounce poll / browse.
-for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js', 'verify.js', 'sourceStore.js', 'dates.js', 'responses.js', 'runtime.js', 'find.js', 'share.js', 'toolDefs.js', 'factlets.js', 'logging.js', 'sessionLog.js', 'recycler.js', 'judge.js', 'saveClient.js', 'factletMatch.js', 'sourceQueue.js', 'textSanitize.js', 'bounceSweep.js', 'chromeBridge.js']) {
+for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js', 'verify.js', 'sourceStore.js', 'dates.js', 'responses.js', 'runtime.js', 'find.js', 'share.js', 'toolDefs.js', 'factlets.js', 'logging.js', 'sessionLog.js', 'recycler.js', 'judge.js', 'saveClient.js', 'factletMatch.js', 'sourceQueue.js', 'textSanitize.js', 'bounceSweep.js', 'chromeBridge.js', 'workerManifest.js', 'promptLoader.js', 'urlLedger.js', 'planLog.js', 'spend.js']) {
   const src = path.join(PRECRIME, 'server', 'mcp', mod);
   if (fs.existsSync(src)) {
     copyFile(src, path.join(outputDir, 'server', 'mcp', mod));
@@ -265,6 +265,14 @@ for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js'
     console.error(`  ✗ FATAL: server/mcp/${mod} missing — mcp_server.js requires it and will not start`);
     process.exit(1);
   }
+}
+
+// 2.0b Copy server/mcp/reasons/ (the daily plan of attack: ReasonGenerator, ReasonPlanner,
+// REASON_PROMPT.json). mcp_server.js requires it at startup (2026-12-10: was never shipped).
+{
+  const rs = path.join(PRECRIME, 'server', 'mcp', 'reasons');
+  if (!fs.existsSync(rs)) { console.error('  ✗ FATAL: server/mcp/reasons/ missing'); process.exit(1); }
+  for (const f of fs.readdirSync(rs)) copyFile(path.join(rs, f), path.join(outputDir, 'server', 'mcp', 'reasons', f));
 }
 
 // 2.1a Copy server/mcp/workers/ (procedural in-process workers). mcp_server.js requires

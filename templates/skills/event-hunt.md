@@ -34,7 +34,14 @@ precrime__find({ action:"factlets", filters:{ id: factletId }, limit:1 })
 searches, sites, forums, kinds of businesses and cities. Missing ->
 complete `failed` `factlet_missing`, stop.
 
-## Step 2 -- Hunt (3 to 8 searches or page reads; be dogged, the loop is the work)
+## Step 2 -- Hunt (at most 8 searches or page reads; spend them well)
+- **Budget.** 8 searches and page reads in all; the server refuses the 9th ("SEARCH CAP") and
+  you must then save what you found and complete. Every call costs the seller money: no
+  repeated or near-duplicate queries, no reading a page whose result snippet shows it is off
+  target (wrong dates, wrong area, a vendor selling to vendors).
+- **Early stop.** After 4 searches or reads with nothing dated inside `vp.targetDates` and
+  inside `vp.geography`, the angle is dry: stop and complete (Step 4) saying so in one line.
+  A dry angle reported fast is a good result; the planner will not send a hunter there again.
 - Start with the HUNT line's own searches. Put a city and the year in every query.
 - Think like the host: where would THIS host announce the event, sell tickets, recruit
   vendors, or ask for help? Go there. Three kinds of ground:

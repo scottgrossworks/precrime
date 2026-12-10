@@ -219,8 +219,8 @@ Business-specific granularity (which buyers, which kinds of events) belongs ONLY
 VALUE_PROP, edited by the user. `REASON_PROMPT.json` and `event-hunt.md` must never carry
 lists of event types, venues, cultures or cities.
 
-**Strategy -> plan -> tasks.** Every session opens with a written plan, and every move in it
-IS one queued task. The first planning pass after the server starts calls the planner LLM
+**Strategy -> plan -> tasks.** Every day opens with a written plan, and every move in it
+IS one queued task. The first planning pass of the day calls the planner LLM
 (`reasons/ReasonGenerator.js` + `REASON_PROMPT.json`), retires the previous session's plan
 (its reasons deleted, their unstarted hunts cancelled), and writes
 **`logs/planner_<M>-<D>-<YYYY>.md`**:
@@ -230,20 +230,39 @@ IS one queued task. The first planning pass after the server starts calls the pl
   adds "21 days away (3 weeks)"; the model never does arithmetic.
 - **Strategy:** a few sentences on where the hot leedz most likely are in the coming weeks,
   and why today's moves go after them in this order.
-- **Today's moves:** up to 12, nearest occasion first, each with its occasion and date, its
+- **Today's moves:** up to 5, the strongest bets only, nearest occasion first, each with its occasion and date, its
   hunter, the WHY (who will need the service, which demand signal) and the precise TASK.
   The planner takes the NEXT step past the calendar. Example: "New Year's Eve, 3 weeks away:
   wineries, breweries, hotels and rooftop bars throwing NYE parties; hosts soliciting photo
   booths or DJs for NYE (they are buying guest entertainment); people asking for NYE
   entertainers in local Facebook groups, Reddit and Nextdoor."
-- Then one line per finished EVENT_HUNT, MINE_REASON or DRILL_DOWN with what it found, and a
-  line each time the workflow starts.
+- Then one line per finished EVENT_HUNT, MINE_REASON or DRILL_DOWN with what it found and
+  what it cost: "(7 searches, 141k tokens, $0.0049)", and a line each time the workflow starts.
 
 The planner reasons from: today, the TARGET DATES and their Occasions, the VALUE_PROP buyer
 slice (including its adjacent vendor trades), **recent hunt and drill results** (14 days), and
 **the seller's own book** (gigs booked in the same months last year, with titles,
-so the plan names them). Only THIS session's plan is hunted. If the planner's answer is
-unusable, nothing is hunted and it retries in 10 minutes; a stale plan never runs.
+so the plan names them). Only TODAY's plan is hunted. If the planner's answer is unusable,
+nothing is hunted and it retries in 10 minutes; a stale plan never runs.
+
+**Spend governor (2026-12-10). The cost is designed in, not bolted on:**
+- **One plan per day.** A restart adopts the plan already made today (no planning call) and
+  hunts only the moves not yet hunted. A new plan is made on the first run of a new day.
+- **A few strong moves:** at most 5 per plan, and the EVENT_HUNT session budget is 5.
+- **A hard cap per hunt.** `workerManifest.js` `maxTurns` (EVENT_HUNT, DRILL_DOWN,
+  MINE_REASON: 20) is passed to the worker as `--max-turns` (goose and claude), a hard limit
+  on its LLM calls. `maxSearches` (EVENT_HUNT, DRILL_DOWN: 8) counts every web search and page
+  read the task makes, including those through the tavily wrapper (it is given the task id);
+  the 9th is refused with "SEARCH CAP: save what you found and complete".
+- **Early stop.** `event-hunt.md`: after 4 searches with nothing dated inside the target dates
+  and area, the angle is dry; the hunter completes at once. Dry results go back to the
+  planner (recent findings), which does not send a hunter there again.
+- **Spend recorded with each result** (`spend.js`): searches counted by the server, tokens from
+  goose's session store (`precrime-<TYPE>-<taskId>`), $ = tokens x the worker model's price
+  from OpenRouter's public model list. Written to the plan log by the conductor when the
+  worker exits. (2026-12-10 baseline: a hunt ran 120k to 270k tokens, about $0.004 to $0.009.)
+- **The plan is on demand.** Pressing 1 starts the workflow; nothing is printed. "show the
+  plan" in the chat calls `pipeline plan`.
 
 | Move kind | Demand signal | Hunter (task type) |
 |---|---|---|
@@ -271,8 +290,9 @@ brainstorms beyond it, and EVENT_HUNT gets the Audience Segments too, so an even
 (a bridal expo, a trade show) is a buyer even when its guests are vendors.
 
 **In the chat:** "show today's plan" (or "what are you doing today") calls `pipeline plan`, which
-returns the latest plan (calendar, strategy, moves) and every hunt result since; the brainstorm
-stays in the file. The launchers wait up to 4 minutes for the first plan (it takes 25-60 s).
+returns the latest plan (calendar, strategy, moves) and every hunt result since, with its cost;
+the brainstorm stays in the file. Never printed unasked. The launchers wait up to 4 minutes for
+the first plan of the day (it takes 25-60 s).
 
 ### Interactive CRM flow (what Scott actually uses daily)
 1. **Search:** `precrime__find({action:"bookings", filters:{status:"booked", monthIn:[11,12] | startDateGte/Lte | search}})`.

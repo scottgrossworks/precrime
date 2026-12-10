@@ -134,7 +134,7 @@ function recipeExtLines(taskType, browserChannel, taskId) {
     const developer = ['  - type: builtin', '    name: developer'];
     const tavily = [
         '  - type: stdio', '    name: tavily', '    cmd: python',
-        `    args: ["${_TAVILY_ARG}"]`, '    timeout: 60',
+        `    args: ["${_TAVILY_ARG}"${taskId ? `, "--scope=${taskType}", "--task=${taskId}"` : ''}]`, '    timeout: 60',
     ];
     const rss = [
         '  - type: stdio', '    name: precrime-rss', '    cmd: node',
@@ -166,7 +166,7 @@ function claudeMcpConfig(taskType, browserChannel, taskId) {
         precrime: { type: 'http', url: `http://127.0.0.1:5179/mcp?scope=${taskType}${taskId ? `&task=${taskId}` : ''}` }
     };
     const BLOCKS = {
-        tavily: { command: 'python', args: [_TAVILY_ARG] },
+        tavily: { command: 'python', args: [_TAVILY_ARG, ...(taskId ? [`--scope=${taskType}`, `--task=${taskId}`] : [])] },
         rss:    { command: 'node', args: [_RSS_ARG] },
         chrome: { type: 'http', url: 'http://127.0.0.1:12306/mcp' }
     };
@@ -723,7 +723,7 @@ async function conductorLoop(cfg, hooks) {
                     const tmpMd  = path.join(os.tmpdir(), `precrime-${task.id}.md`);
                     const tmpBat = path.join(os.tmpdir(), `precrime-${task.id}.bat`);
                     // Deterministic session name -> per-type token/cost attribution in sessions.db.
-                    const nameFlags = workerNameFlag ? ` ${workerNameFlag} "precrime-${task.type}-${task.id}"` : '';
+                    const nameFlags = (workerNameFlag ? ` ${workerNameFlag} "precrime-${task.type}-${task.id}"` : '') + turnFlag(task.type);
                     let cmdLine;
                     if (useRecipe) {
                         // The recipe carries BOTH instructions and named/scoped extensions -> no --instructions.
@@ -769,7 +769,7 @@ async function conductorLoop(cfg, hooks) {
                     proc.once('exit',  _clean);
                     proc.once('error', _clean);
                 } else {
-                    const nameArgv = workerNameFlag ? [workerNameFlag, `precrime-${task.type}-${task.id}`] : [];
+                    const nameArgv = [...(workerNameFlag ? [workerNameFlag, `precrime-${task.type}-${task.id}`] : []), ...turnFlag(task.type).trim().split(' ').filter(Boolean)];
                     const argv = useRecipe
                         ? [...workerBaseArgs, '--recipe', tmpRecipe, ...nameArgv]
                         : (workerInstFlag
@@ -886,6 +886,7 @@ async function conductorLoop(cfg, hooks) {
                         }
                     }
                     active.delete(task.id);
+                    await logPlanResult(task);
                 });
 
                 proc.on('error', async (e) => {
@@ -973,6 +974,31 @@ function startConductor(cfg, hooks) {
 // WORKER MODEL (2026-11-21): llm.models.worker in precrime_config.json runs the background
 // workers on their own model (GOOSE_MODEL env wins over the goose config file), so a free or
 // rate-capped chat model is not also carrying every worker turn. Unset = same model as chat.
+// TURN CAP (2026-12-10): a hard limit on a worker's LLM calls, from workerManifest maxTurns.
+// goose run and claude --print both take --max-turns.
+function turnFlag(type) {
+    const n = (WORKER_MANIFEST[type] || {}).maxTurns;
+    return n ? ` --max-turns ${n}` : '';
+}
+
+// The plan log's result line for a plan move or a drill, with what it cost (2026-12-10):
+// "- 11:46 EVENT_HUNT done: <summary> (7 searches, 141k tokens, $0.0049)".
+async function logPlanResult(task) {
+    if (!['EVENT_HUNT', 'MINE_REASON', 'DRILL_DOWN'].includes(task.type)) return;
+    try {
+        const t = await prisma.task.findUnique({ where: { id: task.id }, select: { status: true, output: true, error: true } });
+        let said = (t && t.error) || '';
+        try { said = (JSON.parse((t && t.output) || '{}').summary) || said; } catch (_) {}
+        const spend = require('./spend');
+        const cost = await spend.spendLine(task.type, task.id, ((require('./runtime').RUNTIME_CONFIG || {}).llmModels || {}).worker);
+        spend.forget(task.id);
+        const { appendPlan, hhmm } = require('./planLog');
+        appendPlan(`- ${hhmm()} ${task.type} ${(t && t.status) || '?'}: ${String(said || '(no summary)').slice(0, 300)} (${cost})`);
+    } catch (e) {
+        console.error(`[conductor] plan log line failed for ${task.id}: ${e.message}`);
+    }
+}
+
 function workerModelEnv() {
     const m = ((require('./runtime').RUNTIME_CONFIG || {}).llmModels || {}).worker;
     return m ? { GOOSE_MODEL: m } : {};

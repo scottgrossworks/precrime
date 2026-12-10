@@ -40,11 +40,13 @@ const kindLabel = (k) => KIND_LABEL[k] || `CLIENT BOOK (${k}) -> MINE_REASON`;
 // 2026-08-09: was 20h -- which guaranteed an evening session after a morning
 // batch mined NOTHING. The similarity dedup below is the real duplicate guard;
 // this clock only throttles LLM calls, so it can be short.
-const COOLDOWN_HOURS = 2;
-const MAX_REASONS_PER_RUN = 12;
-let _sessionPlanned = false;   // false until this server process has made its plan
-let _planAt = null;            // when this session's plan was made: only its moves are hunted
+// ONE PLAN PER DAY (2026-12-10): the planner is called once a day, not once per restart. A
+// restart adopts today's plan (its reasons, made earlier today) and hunts only what is left.
+// A FEW STRONG MOVES: only the best bets get workers; every move costs a worker session.
+const MAX_REASONS_PER_RUN = 5;
+let _planAt = null;            // when today's plan was made: only its moves are hunted
 let _failAt = 0;               // last unusable planner answer: retry after 10 minutes, not every pass
+const _day = (d) => new Date(d).toLocaleDateString('en-CA');   // local YYYY-MM-DD
 
 // Prompt text lives in REASON_PROMPT.json (same folder) so it can be tuned
 // without touching code -- same pattern as DOCS/PROMPTS.json for the judge.
@@ -164,15 +166,22 @@ function calendarLine(c) {
 // (0 on cooldown, LLM outage, or full dedup -- never throws).
 async function maybeGenerateReasons(staleCutoff, logInfo) {
     const log = logInfo || (() => {});
-    if (!_sessionPlanned && Date.now() - _failAt < 10 * 60000) return 0;
+    const today = _day(new Date());
+    if (_planAt && _day(_planAt) === today) return 0;              // today's plan is in force
+    if (Date.now() - _failAt < 10 * 60000) return 0;
     try {
-        const newest = await prisma.factlet.findFirst({
-            where: { source: { startsWith: REASON_SOURCE_PREFIX } },
-            orderBy: { createdAt: 'desc' },
-            select: { createdAt: true }
-        });
-        if (_sessionPlanned && newest && (Date.now() - new Date(newest.createdAt).getTime()) < COOLDOWN_HOURS * 3600000) {
-            return 0;
+        if (!_planAt) {
+            // A restart: adopt the plan already made today instead of paying for a new one.
+            const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+            const first = await prisma.factlet.findFirst({
+                where: { source: { startsWith: REASON_SOURCE_PREFIX }, createdAt: { gte: midnight } },
+                orderBy: { createdAt: 'asc' }, select: { createdAt: true }
+            });
+            if (first) {
+                _planAt = first.createdAt;
+                log(`PLAN: today's plan (made ${new Date(first.createdAt).toTimeString().slice(0, 5)}) is still in force; no new planning call. "show the plan" to see it.`);
+                return 0;
+            }
         }
         // PAST-DATED REASONS ARE DEAD WATER (2026-08-14, build item #3). A seasonal
         // reason carries its literal date ("Halloween is 2026-10-31"); once every
@@ -203,9 +212,9 @@ async function maybeGenerateReasons(staleCutoff, logInfo) {
                 : `PLAN: the planner's answer was not usable (${String(raw).length} chars, ends "${String(raw).slice(-80).replace(/\s+/g, ' ')}"). No hunts until a plan exists; retrying in 10 minutes.`);
             return 0;
         }
-        // First plan of the session: the previous session's plan is retired (its reasons
-        // deleted, their unstarted hunts cancelled). Only now, with a usable new plan in hand.
-        if (!_sessionPlanned) {
+        // First plan of the day: the previous plan is retired (its reasons deleted, their
+        // unstarted hunts cancelled). Only now, with a usable new plan in hand.
+        {
             const old = await prisma.factlet.findMany({
                 where: { source: { startsWith: REASON_SOURCE_PREFIX } }, select: { id: true }
             });
@@ -216,9 +225,8 @@ async function maybeGenerateReasons(staleCutoff, logInfo) {
                     data: { status: 'cancelled', error: 'plan_replaced', finishedAt: new Date() }
                 });
                 await prisma.factlet.deleteMany({ where: { id: { in: ids } } });
-                log(`PLAN: new session, new plan -- ${old.length} reason(s) from the last plan retired.`);
+                log(`PLAN: new day, new plan -- ${old.length} reason(s) from the last plan retired.`);
             }
-            _sessionPlanned = true;
             _planAt = new Date();
         }
         const live = await prisma.factlet.findMany({

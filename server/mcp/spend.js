@@ -1,0 +1,70 @@
+// spend.js -- what each worker task costs (2026-12-10). Two numbers per task:
+//   searches: web searches + page reads it made, counted by the server as they happen
+//             (capped per task type by workerManifest maxSearches);
+//   LLM spend: tokens from goose's own session store, where each worker is a session named
+//             precrime-<TYPE>-<taskId> (claude workers have no such row). goose records no $
+//             for most models, so $ = tokens x the model's price from OpenRouter's public
+//             model list (fetched once; sends nothing about the user).
+// The plan log prints both with each hunt's result, so the plan shows what it cost.
+const path = require('path');
+const fs = require('fs');
+
+const _searches = new Map();
+
+function countSearch(taskId) {
+    const n = (_searches.get(taskId) || 0) + 1;
+    _searches.set(taskId, n);
+    return n;
+}
+
+function searchesOf(taskId) { return _searches.get(taskId) || 0; }
+function forget(taskId) { _searches.delete(taskId); }
+
+const SESSIONS_DB = path.join(process.env.APPDATA || '', 'Block', 'goose', 'data', 'sessions', 'sessions.db');
+
+// { tokens, cost } for one worker session, or null when it is not there.
+function sessionSpend(type, taskId) {
+    if (!fs.existsSync(SESSIONS_DB)) return null;
+    let db;
+    try {
+        const { DatabaseSync } = require('node:sqlite');
+        db = new DatabaseSync(SESSIONS_DB, { readOnly: true });
+        const r = db.prepare('SELECT accumulated_input_tokens i, accumulated_output_tokens o, accumulated_total_tokens t, accumulated_cost c FROM sessions WHERE name = ? ORDER BY created_at DESC LIMIT 1')
+            .get(`precrime-${type}-${taskId}`);
+        return r ? { input: Number(r.i) || 0, output: Number(r.o) || 0, tokens: Number(r.t) || 0, cost: r.c == null ? null : Number(r.c) } : null;
+    } catch (_) {
+        return null;
+    } finally {
+        try { if (db) db.close(); } catch (_) {}
+    }
+}
+
+let _prices = null;   // model id -> { p, c } $ per token
+async function priceOf(model) {
+    if (!model) return null;
+    if (!_prices) {
+        try {
+            const r = await fetch('https://openrouter.ai/api/v1/models', { signal: AbortSignal.timeout(10000) });
+            const j = await r.json();
+            _prices = {};
+            for (const m of (j.data || [])) if (m.pricing) _prices[m.id] = { p: Number(m.pricing.prompt) || 0, c: Number(m.pricing.completion) || 0 };
+        } catch (_) { return null; }
+    }
+    return _prices[String(model).replace(/^openrouter\//, '')] || null;
+}
+
+// "8 searches, 141k tokens, $0.0049" -- whatever is known.
+async function spendLine(type, taskId, model) {
+    const n = searchesOf(taskId);
+    const parts = [`${n} search${n === 1 ? '' : 'es'}`];
+    const s = sessionSpend(type, taskId);
+    if (s) {
+        parts.push(`${Math.round(s.tokens / 1000)}k tokens`);
+        let cost = s.cost;
+        if (cost == null) { const pr = await priceOf(model); if (pr) cost = s.input * pr.p + s.output * pr.c; }
+        if (cost != null) parts.push(`$${cost.toFixed(4)}`);
+    }
+    return parts.join(', ');
+}
+
+module.exports = { countSearch, searchesOf, forget, sessionSpend, spendLine };

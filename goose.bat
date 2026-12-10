@@ -355,9 +355,6 @@ exit /b 0
 :: stalling); the launcher owns it now. Failure is non-fatal (WARN) -- goose still launches.
 :arm_conductor
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$a = @{ action='plan_tasks'; mode=$env:PRECRIME_PLAN_MODE; objective=$env:PRECRIME_OBJECTIVE }; $th = 0; [void][int]::TryParse($env:PRECRIME_TARGET_HOT, [ref]$th); if ($th -gt 0) { $a.targetHot = $th }; $b = @{ jsonrpc='2.0'; id=1; method='tools/call'; params=@{ name='pipeline'; arguments=$a } } | ConvertTo-Json -Depth 8; try { Invoke-RestMethod -Uri 'http://127.0.0.1:5179/mcp' -Method Post -ContentType 'application/json' -Body $b -TimeoutSec 240 | Out-Null; $goal = ''; if ($th -gt 0) { $goal = ' (goal: ' + $th + ' new hot leedz, then auto-stop)' }; Write-Host ('  Conductor primed: plan_tasks ' + $env:PRECRIME_PLAN_MODE + $goal + '.') } catch { Write-Host ('  WARN: could not prime conductor via MCP: ' + $_.Exception.Message) }"
-:: Print TODAY'S PLAN deterministically (2026-12-10): the plan is the session's strategy and the
-:: user must see it every run, word for word. Never left to the chat model, which summarizes.
-powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $b = @{ jsonrpc='2.0'; id=1; method='tools/call'; params=@{ name='pipeline'; arguments=@{ action='plan' } } } | ConvertTo-Json -Depth 8; try { $w = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:5179/mcp' -Method Post -ContentType 'application/json' -Body $b -TimeoutSec 30; $j = [System.Text.Encoding]::UTF8.GetString($w.RawContentStream.ToArray()) | ConvertFrom-Json; Write-Host ''; Write-Host $j.result.content[0].text; Write-Host '' } catch { Write-Host ('  WARN: plan unavailable: ' + $_.Exception.Message) }"
 exit /b
 
 :launch
