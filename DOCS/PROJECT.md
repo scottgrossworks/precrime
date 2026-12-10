@@ -230,7 +230,7 @@ IS one queued task. The first planning pass of the day calls the planner LLM
   adds "21 days away (3 weeks)"; the model never does arithmetic.
 - **Strategy:** a few sentences on where the hot leedz most likely are in the coming weeks,
   and why today's moves go after them in this order.
-- **Today's moves:** up to 5, the strongest bets only, nearest occasion first, each with its occasion and date, its
+- **Today's moves:** `plan.movesPerDay` of them (default 5), the strongest bets only, nearest occasion first, each with its occasion and date, its
   hunter, the WHY (who will need the service, which demand signal) and the precise TASK.
   The planner takes the NEXT step past the calendar. Example: "New Year's Eve, 3 weeks away:
   wineries, breweries, hotels and rooftop bars throwing NYE parties; hosts soliciting photo
@@ -248,7 +248,9 @@ nothing is hunted and it retries in 10 minutes; a stale plan never runs.
 **Spend governor (2026-12-10). The cost is designed in, not bolted on:**
 - **One plan per day.** A restart adopts the plan already made today (no planning call) and
   hunts only the moves not yet hunted. A new plan is made on the first run of a new day.
-- **A few strong moves:** at most 5 per plan, and the EVENT_HUNT session budget is 5.
+- **A few strong moves, CONFIGURABLE:** `precrime_config.json` -> `plan.movesPerDay` (default 5)
+  sets how many moves the planner picks AND the EVENT_HUNT session budget. Raise it (e.g. 12)
+  on a cheap worker model. Restart to apply. The plan itself is made once per calendar day.
 - **A hard cap per hunt.** `workerManifest.js` `maxTurns` (EVENT_HUNT, DRILL_DOWN,
   MINE_REASON: 20) is passed to the worker as `--max-turns` (goose and claude), a hard limit
   on its LLM calls. `maxSearches` (EVENT_HUNT, DRILL_DOWN: 8) counts every web search and page
@@ -261,8 +263,16 @@ nothing is hunted and it retries in 10 minutes; a stale plan never runs.
   goose's session store (`precrime-<TYPE>-<taskId>`), $ = tokens x the worker model's price
   from OpenRouter's public model list. Written to the plan log by the conductor when the
   worker exits. (2026-12-10 baseline: a hunt ran 120k to 270k tokens, about $0.004 to $0.009.)
-- **The plan is on demand.** Pressing 1 starts the workflow; nothing is printed. "show the
-  plan" in the chat calls `pipeline plan`.
+- **Dry ground is never re-drilled.** A DRILL_DOWN that completed and still left a field
+  missing searched for it; the booking is drilled again only for a field no completed drill
+  has searched. Email and contact name are the client's: searched on one booking, searched for
+  all. A crashed drill gets one more try (2 per booking). (Replaced the old tiered cap that
+  allowed 6 drills for one missing field; on 2026-12-10 it skipped 20 of 24 near-hot bookings,
+  several drilled 3-6 times already.)
+- **The plan is on demand, as a scorecard.** Pressing 1 starts the workflow; nothing is
+  printed. "show the plan" calls `pipeline plan`: the day's moves found / dry / running /
+  waiting, today's worker spend and open hot leedz, then the strategy, calendar, and each move
+  with its result and cost. The plan is PRECRIME's own benchmark for the day.
 
 | Move kind | Demand signal | Hunter (task type) |
 |---|---|---|

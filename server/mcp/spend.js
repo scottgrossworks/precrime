@@ -67,4 +67,34 @@ async function spendLine(type, taskId, model) {
     return parts.join(', ');
 }
 
-module.exports = { countSearch, searchesOf, forget, sessionSpend, spendLine };
+// $ for one worker task, or null when unknown.
+async function taskCost(type, taskId, model) {
+    const s = sessionSpend(type, taskId);
+    if (!s) return null;
+    if (s.cost != null) return s.cost;
+    const pr = await priceOf(model);
+    return pr ? s.input * pr.p + s.output * pr.c : null;
+}
+
+// Every PRECRIME worker session since local midnight: { sessions, tokens, cost }.
+async function daySpend(model) {
+    if (!fs.existsSync(SESSIONS_DB)) return null;
+    let db;
+    try {
+        const { DatabaseSync } = require('node:sqlite');
+        db = new DatabaseSync(SESSIONS_DB, { readOnly: true });
+        const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+        const since = midnight.toISOString().replace('T', ' ').slice(0, 19);   // stored as UTC text
+        const r = db.prepare("SELECT count(*) n, sum(accumulated_input_tokens) i, sum(accumulated_output_tokens) o, sum(accumulated_cost) c FROM sessions WHERE name LIKE 'precrime-%' AND created_at >= ?").get(since);
+        const input = Number(r.i) || 0, output = Number(r.o) || 0;
+        let cost = r.c == null ? null : Number(r.c);
+        if (cost == null || cost === 0) { const pr = await priceOf(model); cost = pr ? input * pr.p + output * pr.c : null; }
+        return { sessions: Number(r.n) || 0, tokens: input + output, cost };
+    } catch (_) {
+        return null;
+    } finally {
+        try { if (db) db.close(); } catch (_) {}
+    }
+}
+
+module.exports = { countSearch, searchesOf, forget, sessionSpend, spendLine, taskCost, daySpend };

@@ -57,6 +57,10 @@
       "factletBacklogDiscoveryPause": 25
     }
   },
+  "plan": {
+    "_movesPerDay_note": "THE DAILY PLAN OF ATTACK. The plan is made once per calendar day (first run of the day; a restart reuses it). movesPerDay = how many moves the planner picks, each one worker task (web hunt, social search, or client-book mine); it also caps EVENT_HUNT tasks per session. Each move costs roughly 100k-270k worker tokens (about $0.004-0.009 on qwen3.7-flash, 2026-12-10). 5 = a few strong bets; raise to 12 on a cheap worker model. Restart to apply.",
+    "movesPerDay": 5
+  },
   "_workers_note": "No workers block on purpose: orchestrator is chosen by the LAUNCHER, not config. precrime.bat sets PRECRIME_WORKER_* (Claude); goose.bat sets none -> conductor uses its goose defaults (goose run --instructions <skill>). Hardcoding gooseBin here would force one orchestrator on both paths. Conductor defaults cover pollMs/maxWorkers/port/skillsRoot.",
   "recycler": {
     "factletStaleDays": 30,

@@ -26,7 +26,7 @@
 'use strict';
 
 const { prisma } = require('../db');
-const { RUNTIME_CONFIG, VALUE_PROP } = require('../runtime');
+const { RUNTIME_CONFIG, VALUE_PROP, PRECRIME_CONFIG } = require('../runtime');
 const { llmComplete } = require('../factlets');
 const { appendPlan, hhmm } = require('../planLog');
 
@@ -43,7 +43,9 @@ const kindLabel = (k) => KIND_LABEL[k] || `CLIENT BOOK (${k}) -> MINE_REASON`;
 // ONE PLAN PER DAY (2026-12-10): the planner is called once a day, not once per restart. A
 // restart adopts today's plan (its reasons, made earlier today) and hunts only what is left.
 // A FEW STRONG MOVES: only the best bets get workers; every move costs a worker session.
-const MAX_REASONS_PER_RUN = 5;
+// CONFIGURED in precrime_config.json -> plan.movesPerDay (default 5). It also sets the
+// EVENT_HUNT session budget (mcp_server.js), so one number governs the day's hunting.
+const MAX_REASONS_PER_RUN = Math.max(1, Number(((PRECRIME_CONFIG || {}).plan || {}).movesPerDay) || 5);
 let _planAt = null;            // when today's plan was made: only its moves are hunted
 let _failAt = 0;               // last unusable planner answer: retry after 10 minutes, not every pass
 const _day = (d) => new Date(d).toLocaleDateString('en-CA');   // local YYYY-MM-DD

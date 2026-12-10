@@ -308,7 +308,7 @@ async function handlePipeline(id, params) {
         case 'add_sources':    return await pipelineAddSources(id, args.entries);
         case 'import_sources': return await pipelineImportSources(id);
         case 'work_status':    return await pipelineWorkStatus(id);
-        case 'plan':           return createSuccessResponse(id, todaysPlan());
+        case 'plan':           return createSuccessResponse(id, await todaysPlan());
         case 'browse': {
             // Interactive Chrome (2026-07-19): fetch a page through the user's OWN
             // logged-in Chrome via a transient mcp-chrome bridge session (chromeBridge.js).
@@ -981,20 +981,65 @@ async function pipelineStatus(id, args) {
     }, null, 2));
 }
 
-// TODAY'S PLAN for the chat ("show today's plan"): the latest plan in logs/planner_<date>.md
-// with what has happened since. The brainstorm stays in the file (too long for chat).
-function todaysPlan() {
+// TODAY'S PLAN as a SCORECARD (2026-12-10): the plan is PRECRIME's own benchmark. On demand
+// only ("show the plan"): every move with where it stands (DONE found / DRY / RUNNING /
+// WAITING / FAILED) and what it cost, then the day's totals. Calendar and strategy come from
+// the plan file; moves and results from the DB. Compact on purpose: the chat prints it whole.
+async function todaysPlan() {
     const fs = require('fs');
     const { planFile } = require('./planLog');
-    let s = '';
-    try { s = fs.readFileSync(planFile(), 'utf8'); } catch (_) { return 'No plan yet today: start the workflow and the planner writes one.'; }
-    const i = s.lastIndexOf("-- today's plan");
-    if (i < 0) return 'No plan yet today: start the workflow and the planner writes one.';
-    let p = s.slice(s.lastIndexOf('\n', i) + 1);
-    p = p.replace(/### Brainstorm[\s\S]*?(?=### Strategy)/, '')
-         .split('\n').filter(l => !/^Goal: |^\s+- Why: /.test(l)).join('\n')
-         .replace(/\n{3,}/g, '\n\n');
-    return "TODAY'S PLAN\n" + p.trim() + `\n\n(Full plan with the brainstorm and the why of each move: ${planFile()})`;
+    const spend = require('./spend');
+    const model = ((RUNTIME_CONFIG || {}).llmModels || {}).worker;
+    let text = '';
+    try { text = fs.readFileSync(planFile(), 'utf8'); } catch (_) {}
+    const at = text.lastIndexOf("-- today's plan");
+    if (at < 0) return 'No plan yet today. Start the workflow (1) and the planner makes one.';
+    const sec = text.slice(at);
+    const grab = (h) => { const m = sec.match(new RegExp('### ' + h + '[^\\n]*\\n([\\s\\S]*?)(?=\\n### |\\n## |\\n- \\d\\d:\\d\\d |$)')); return m ? m[1].trim() : ''; };
+    const made = (text.slice(text.lastIndexOf('\n', at) + 1).match(/## (\d\d:\d\d)/) || [])[1] || '';
+
+    const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+    const { sessionPlanAt } = require('./reasons/ReasonGenerator');
+    const since = sessionPlanAt() || midnight;
+    const reasons = await prisma.factlet.findMany({
+        where: { source: { startsWith: 'reason:' }, createdAt: { gte: since } },
+        orderBy: { createdAt: 'asc' }, select: { id: true, content: true, source: true }
+    });
+    const tasks = reasons.length ? await prisma.task.findMany({
+        where: { targetType: 'Factlet', targetId: { in: reasons.map(r => r.id) } },
+        orderBy: { createdAt: 'desc' }, select: { id: true, type: true, targetId: true, status: true, output: true, error: true }
+    }) : [];
+    const HUNTER = { fire: 'LAST_30_DAYS', web: 'EVENT_HUNT' };
+    const tally = { DONE: 0, DRY: 0, RUNNING: 0, WAITING: 0, FAILED: 0 };
+    const lines = [];
+    let n = 0;
+    for (const r of reasons) {
+        n++;
+        const kind = String(r.source).slice('reason:'.length);
+        const m = String(r.content).match(/^(.*?) \((\d{4}-\d{2}-\d{2})\): /);
+        const occ = m ? `${m[1]} (${m[2].slice(5)})` : String(r.content).slice(0, 40);
+        const hunt = String(r.content).split(' HUNT: ').pop().trim();
+        const t = tasks.find(x => x.targetId === r.id);
+        const hunter = (t && t.type) || HUNTER[kind] || 'MINE_REASON';
+        let state = 'WAITING', said = `Task: ${hunt.slice(0, 150)}`;
+        if (t && t.status === 'claimed') { state = 'RUNNING'; }
+        else if (t && t.status === 'done') {
+            let out = {};
+            try { out = JSON.parse(t.output || '{}'); } catch (_) {}
+            const found = ['bookingIds', 'clientIds', 'signalIds'].some(k => Array.isArray(out[k]) && out[k].length);
+            state = found ? 'DONE' : 'DRY';
+            said = String(out.summary || '(no summary)').slice(0, 170);
+        } else if (t && ['failed', 'cancelled'].includes(t.status)) { state = 'FAILED'; said = String(t.error || t.status).slice(0, 120); }
+        tally[state]++;
+        const cost = t && ['done', 'failed'].includes(t.status) ? await spend.taskCost(t.type, t.id, model) : null;
+        lines.push(`${String(n).padStart(2)}. ${state.padEnd(7)} ${occ} [${hunter}] ${said}${cost != null ? ` ($${cost.toFixed(4)})` : ''}`);
+    }
+    const day = await spend.daySpend(model);
+    const hot = await prisma.booking.count({ where: { status: 'hot', startDate: { gte: new Date() } } });
+    const head = `TODAY'S PLAN (made ${made}): ${reasons.length} moves -- ${tally.DONE} found, ${tally.DRY} dry, ${tally.RUNNING} running, ${tally.WAITING} waiting${tally.FAILED ? `, ${tally.FAILED} failed` : ''}.` +
+        `\nSpend today (all workers): ${day && day.cost != null ? '$' + day.cost.toFixed(3) : 'n/a'}${day ? ` (${day.sessions} sessions, ${Math.round(day.tokens / 1000)}k tokens)` : ''}. Hot leedz open: ${hot}.`;
+    return [head, '', 'STRATEGY: ' + grab('Strategy'), '', 'CALENDAR:', grab('Calendar'), '', 'MOVES:', ...lines, '',
+        `(Full plan with the brainstorm and the why of each move: ${planFile()})`].join('\n');
 }
 
 async function pipelineWorkStatus(id) {
@@ -1401,7 +1446,7 @@ const TASK_TYPE_LIMITS = Object.assign({}, _TASK_TYPE_LIMITS_DEFAULT, _CFG_TASK_
 // Budget-exhausted inputs (Sources, Clients, Factlets, Bookings) stay in
 // SQLite for the next Session; nothing is deleted.
 const _TASK_SESSION_BUDGETS_DEFAULT = {
-    EVENT_HUNT:       5,   // web hunts per session: at most the plan's 5 moves, each turn- and search-capped
+    EVENT_HUNT:       Math.max(1, Number(((PRECRIME_CONFIG || {}).plan || {}).movesPerDay) || 5),   // = precrime_config.json plan.movesPerDay: the plan's moves, each turn- and search-capped
     MINE_REASON:      10,  // own-book curiosity hunts: DB queries only, zero Tavily
     DISCOVER_SOURCES: 1,
     SCRAPE_SOURCE:    25,
@@ -2783,14 +2828,6 @@ async function pipelinePlanTasksInner(id, args) {
                 catch (e) { logInfo(`near-hot compute skipped: ${e.message}`); }
                 // Finish-one-leed mode: concentrate the budget on the single top booking.
                 if (args.focus === 'one_leed' && nearHot.length) nearHot = [nearHot[0]];
-                // Prior terminal DRILL_DOWN count per booking (tiered-cap decay).
-                const drillCounts = new Map();
-                const priorDrills = await prisma.task.groupBy({
-                    by: ['targetId'],
-                    where: { type: 'DRILL_DOWN', targetType: 'Booking', status: { in: TASK_TERMINAL_STATUSES } },
-                    _count: { targetId: true }
-                });
-                for (const r of priorDrills) if (r.targetId) drillCounts.set(r.targetId, r._count.targetId);
                 // Skip bookings already mid-drill (this session or open).
                 const openDrill = await prisma.task.findMany({
                     where: { type: 'DRILL_DOWN', targetType: 'Booking',
@@ -2798,27 +2835,52 @@ async function pipelinePlanTasksInner(id, args) {
                     select: { targetId: true }
                 });
                 const skipB = new Set(openDrill.map(t => t.targetId).filter(Boolean));
-                // PER-CLIENT CAP FOR CLIENT FIELDS (2026-11-28): the email belongs to the CLIENT,
-                // so a client with 3 bookings was drilled up to 3x6 times for one address (New
-                // Scene Live: 5 drills, same pages, same dead end). When every missing field is
-                // client-level, count and skip by client across all of its bookings.
+                // DRY GROUND IS NEVER RE-DRILLED (2026-12-10). A drill that COMPLETED and still left
+                // a field missing searched for it and came up empty; another drill for the same
+                // field pays twice for the same dead end (Katie Hayes, 11:40 and 12:07: "email not
+                // found" both times). So a booking is drilled again only for a field no completed
+                // drill has searched. The email and the contact name belong to the CLIENT: once
+                // searched on any of the client's bookings, they are searched for all of them.
+                // A drill that crashed searched nothing: one more try (2 attempts per booking).
                 const CLIENT_FIELDS = new Set(['client_email', 'client_email_generic', 'client_name', 'client_name_not_person']);
-                const drillBookingIds = [...drillCounts.keys(), ...skipB];
+                const clientIds = [...new Set(nearHot.map(n => n.clientId).filter(Boolean))];
                 const bookingClient = new Map();
-                if (drillBookingIds.length) {
+                for (const n of nearHot) if (n.clientId) bookingClient.set(n.bookingId, n.clientId);
+                if (clientIds.length) {
                     for (const r of await prisma.booking.findMany({
-                        where: { id: { in: drillBookingIds } }, select: { id: true, clientId: true }
+                        where: { clientId: { in: clientIds } }, select: { id: true, clientId: true }
                     })) bookingClient.set(r.id, r.clientId);
                 }
-                const clientDrillCounts = new Map();
-                for (const [bid, n] of drillCounts) {
-                    const c = bookingClient.get(bid);
-                    if (c) clientDrillCounts.set(c, (clientDrillCounts.get(c) || 0) + n);
+                const searched = new Map();        // bookingId -> fields a completed drill searched
+                const clientSearched = new Map();  // clientId  -> client fields searched on any booking
+                const tries = new Map();           // bookingId -> drills that ran (done or failed)
+                const priorIds = [...new Set([...bookingClient.keys(), ...nearHot.map(n => n.bookingId)])];
+                if (priorIds.length) {
+                    for (const t of await prisma.task.findMany({
+                        where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: { in: priorIds },
+                                 status: { in: ['done', 'failed'] } },
+                        select: { targetId: true, status: true, input: true }
+                    })) {
+                        tries.set(t.targetId, (tries.get(t.targetId) || 0) + 1);
+                        if (t.status !== 'done') continue;
+                        let miss = [];
+                        try { miss = (JSON.parse(t.input || '{}').missing) || []; } catch (_) {}
+                        const b = searched.get(t.targetId) || new Set();
+                        miss.forEach(m => b.add(m));
+                        searched.set(t.targetId, b);
+                        const c = bookingClient.get(t.targetId);
+                        if (c) {
+                            const cs = clientSearched.get(c) || new Set();
+                            miss.filter(m => CLIENT_FIELDS.has(m)).forEach(m => cs.add(m));
+                            clientSearched.set(c, cs);
+                        }
+                    }
                 }
+                const alreadySearched = (nh) => nh.missing.length > 0 && nh.missing.every(m =>
+                    (searched.get(nh.bookingId) || new Set()).has(m) ||
+                    (CLIENT_FIELDS.has(m) && nh.clientId && (clientSearched.get(nh.clientId) || new Set()).has(m)));
                 const skipC = new Set([...skipB].map(b => bookingClient.get(b)).filter(Boolean));
                 const clientLevel = (nh) => nh.missing.length && nh.missing.every(m => CLIENT_FIELDS.has(m));
-                // Tiered attempt cap by closeness: closer bookings earn more tries.
-                const capFor = (n) => n <= 1 ? 6 : (n <= 2 ? 3 : 1);
                 // Two-tier container fit-gate. Vendor bookings minted by a DRILL_CONTAINER
                 // worker carry source="container:<id>". Before we spend an EXPENSIVE spawned
                 // DRILL_DOWN worker chasing that vendor's email, run the CHEAP in-process gate
@@ -2839,10 +2901,10 @@ async function pipelinePlanTasksInner(id, args) {
                 for (const nh of nearHot) {
                     if ((await createBudget('DRILL_DOWN')).eff <= 0) break;
                     if (skipB.has(nh.bookingId)) continue;
-                    if ((drillCounts.get(nh.bookingId) || 0) >= capFor(nh.missingCount)) continue;
+                    if (alreadySearched(nh)) continue;                       // dry ground
+                    if ((tries.get(nh.bookingId) || 0) >= 2) continue;       // crashed twice: stop
                     if (clientLevel(nh) && nh.clientId) {
                         if (skipC.has(nh.clientId)) continue;
-                        if ((clientDrillCounts.get(nh.clientId) || 0) >= capFor(nh.missingCount)) continue;
                         skipC.add(nh.clientId);
                     }
                     const meta = nhMeta.get(nh.bookingId);
