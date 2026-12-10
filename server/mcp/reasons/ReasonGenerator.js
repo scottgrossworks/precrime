@@ -48,6 +48,11 @@ const kindLabel = (k) => KIND_LABEL[k] || `CLIENT BOOK (${k}) -> MINE_REASON`;
 const MAX_REASONS_PER_RUN = Math.max(1, Number(((PRECRIME_CONFIG || {}).plan || {}).movesPerDay) || 5);
 let _planAt = null;            // when today's plan was made: only its moves are hunted
 let _failAt = 0;               // last unusable planner answer: retry after 10 minutes, not every pass
+let _replan = false;           // the user asked for a new plan today ("replan"): one planning call
+// REPLAN (2026-12-10): the user's command, never automatic. The next planning pass makes a new
+// plan even though today's is in force. If the planner fails, today's plan stays (its reasons are
+// retired only once a usable new plan is in hand) and is adopted again.
+function replan() { _replan = true; _planAt = null; _failAt = 0; }
 const _day = (d) => new Date(d).toLocaleDateString('en-CA');   // local YYYY-MM-DD
 
 // Prompt text lives in REASON_PROMPT.json (same folder) so it can be tuned
@@ -170,10 +175,11 @@ function calendarLine(c) {
 async function maybeGenerateReasons(staleCutoff, logInfo) {
     const log = logInfo || (() => {});
     const today = _day(new Date());
-    if (_planAt && _day(_planAt) === today) return 0;              // today's plan is in force
-    if (Date.now() - _failAt < 10 * 60000) return 0;
+    const forced = _replan;
+    if (!forced && _planAt && _day(_planAt) === today) return 0;   // today's plan is in force
+    if (!forced && Date.now() - _failAt < 10 * 60000) return 0;
     try {
-        if (!_planAt) {
+        if (!_planAt && !forced) {
             // A restart: adopt the plan already made today instead of paying for a new one.
             const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
             const first = await prisma.factlet.findFirst({
@@ -210,6 +216,7 @@ async function maybeGenerateReasons(staleCutoff, logInfo) {
         const proposed = plan.reasons;
         if (!proposed.length) {
             _failAt = Date.now();
+            _replan = false;
             log(raw === null
                 ? 'PLAN: the planner LLM did not answer. No hunts until a plan exists; retrying in 10 minutes.'
                 : `PLAN: the planner's answer was not usable (${String(raw).length} chars, ends "${String(raw).slice(-80).replace(/\s+/g, ' ')}"). No hunts until a plan exists; retrying in 10 minutes.`);
@@ -228,9 +235,10 @@ async function maybeGenerateReasons(staleCutoff, logInfo) {
                     data: { status: 'cancelled', error: 'plan_replaced', finishedAt: new Date() }
                 });
                 await prisma.factlet.deleteMany({ where: { id: { in: ids } } });
-                log(`PLAN: new day, new plan -- ${old.length} reason(s) from the last plan retired.`);
+                log(`PLAN: ${forced ? 'REPLAN on request' : 'new day, new plan'} -- ${old.length} reason(s) from the last plan retired (running hunts finish).`);
             }
             _planAt = new Date();
+            _replan = false;
         }
         const live = await prisma.factlet.findMany({
             where: { source: { startsWith: REASON_SOURCE_PREFIX }, createdAt: { gte: staleCutoff } },
@@ -287,4 +295,4 @@ async function maybeGenerateReasons(staleCutoff, logInfo) {
     }
 }
 
-module.exports = { maybeGenerateReasons, REASON_SOURCE_PREFIX, sessionPlanAt: () => _planAt };
+module.exports = { maybeGenerateReasons, REASON_SOURCE_PREFIX, sessionPlanAt: () => _planAt, replan };

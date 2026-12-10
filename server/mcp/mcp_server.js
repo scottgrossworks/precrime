@@ -323,6 +323,14 @@ async function handlePipeline(id, params) {
                     return createSuccessResponse(id, `Today's full plan is in ${f} (could not open Notepad: ${e.message})`);
                 }
             }
+            // REPLAN (2026-12-10): the user's command only. One planning call now (it reads today's
+            // results, so it learns from them); waiting hunts of the old plan are cancelled,
+            // running ones finish. Then the new scorecard.
+            if (args && args.replan) {
+                require('./reasons/ReasonGenerator').replan();
+                const r = JSON.parse((await pipelinePlanTasks('conductor-replan', { mode: 'workflow' })).result.content[0].text || '{}');
+                if (r.skipped === 'plan_in_flight') return createSuccessResponse(id, 'A planning pass is running; the new plan is made on the next pass. Ask for the plan in a minute.');
+            }
             return createSuccessResponse(id, await todaysPlan());
         }
         case 'browse': {

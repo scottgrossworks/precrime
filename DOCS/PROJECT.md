@@ -292,6 +292,10 @@ is what the plan chases first.
   which opens the day's plan file in Notepad: calendar, brainstorm, every move with its why,
   every result. Opened on screen rather than passed through the chat, because the chat model
   shortens long tool results.
+- **"replan"** ("make a new plan") calls `pipeline plan replan=true`: one planning call now, on the
+  user's command only. It reads today's results, so the new plan learns from them. Waiting hunts
+  of the old plan are cancelled; running ones finish. If the planner fails, today's plan stays.
+  The planner call gets 3 minutes (a strong model takes 30-45s); every other LLM call keeps 30s.
 
 | Move kind | Demand signal | Hunter (task type) |
 |---|---|---|

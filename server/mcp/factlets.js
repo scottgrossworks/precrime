@@ -315,6 +315,9 @@ const REASONING_EFFORT = { draft: 'high' };
 // the user fills the map.
 async function _llmComplete(prompt, cfg, maxTokens = 64, role = null) {
     if (!cfg || !cfg.llmApiKey) return null;
+    // The daily planner (role "reason") writes a long plan on a strong model: 30s is too short
+    // (claude-opus-5.5 took ~30s, 2026-12-10). One call a day, so a long wait costs nothing.
+    const timeoutMs = role === "reason" ? 180000 : LLM_TIMEOUT_MS;
     const provider = (cfg.llmProvider || 'anthropic').toLowerCase();
     // Model resolution is CONFIG-ONLY: llm.models.<role> override, else llm.model.
     // NO hardcoded fallback model (removed 2026-08-08) -- an unconfigured model is
@@ -338,7 +341,7 @@ async function _llmComplete(prompt, cfg, maxTokens = 64, role = null) {
                     max_tokens: maxTokens,
                     messages: [{ role: 'user', content: prompt }]
                 }),
-                signal: AbortSignal.timeout(LLM_TIMEOUT_MS)
+                signal: AbortSignal.timeout(timeoutMs)
             });
             if (!res.ok) { console.error(`[judge-llm] http ${res.status}`); return null; }
             const j = await res.json();
@@ -388,7 +391,7 @@ async function _llmComplete(prompt, cfg, maxTokens = 64, role = null) {
             method: 'POST',
             headers,
             body: JSON.stringify(body),
-            signal: AbortSignal.timeout(LLM_TIMEOUT_MS)
+            signal: AbortSignal.timeout(timeoutMs)
         });
         let res = await post();
         if (res.status === 400 && effort === 'off' && provider === 'openrouter') {   // reasoning mandatory for this model
