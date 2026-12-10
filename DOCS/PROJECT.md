@@ -292,6 +292,9 @@ is what the plan chases first.
   which opens the day's plan file in Notepad: calendar, brainstorm, every move with its why,
   every result. Opened on screen rather than passed through the chat, because the chat model
   shortens long tool results.
+- **The plan prints itself.** The plan result carries MCP annotations: the scorecard is
+  audience:user, priority 1, so Goose prints it on screen word for word; the chat model gets only
+  an audience:assistant note. Told to "output EXACTLY", the chat model had still cut it to one line.
 - **"replan"** ("make a new plan") calls `pipeline plan replan=true`: one planning call now, on the
   user's command only. It reads today's results, so the new plan learns from them. Waiting hunts
   of the old plan are cancelled; running ones finish. If the planner fails, today's plan stays.

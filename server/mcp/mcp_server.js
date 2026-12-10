@@ -309,18 +309,30 @@ async function handlePipeline(id, params) {
         case 'import_sources': return await pipelineImportSources(id);
         case 'work_status':    return await pipelineWorkStatus(id);
         case 'plan': {
+            // ON SCREEN, NOT THROUGH THE CHAT MODEL (2026-12-10). Told to "output EXACTLY", the chat
+            // model still boiled the scorecard down to one sentence. MCP content annotations fix it
+            // mechanically: the audience:user part is printed by Goose itself on the user's screen
+            // (priority 1 = shown at every GOOSE_CLI_MIN_PRIORITY setting); the model only gets
+            // the audience:assistant note, so it has nothing to summarize.
+            const onScreen = (text) => ({
+                jsonrpc: '2.0', id,
+                result: { content: [
+                    { type: 'text', text: '```text\n' + text + '\n```', annotations: { audience: ['user'], priority: 1 } },
+                    { type: 'text', text: 'Already printed on the user\'s screen, word for word. Do not repeat, restate or summarize it. Reply with nothing, or at most: "Plan shown above."', annotations: { audience: ['assistant'] } }
+                ] }
+            });
             // --verbose (2026-12-10): the full plan (calendar, brainstorm, every move's why, every
             // result) is long, and the chat model shortens long tool results. So it is opened in
             // Notepad on the user's screen, whole and unedited, instead of passed through the chat.
             if (args && args.verbose) {
                 const { planFile } = require('./planLog');
                 const f = planFile();
-                if (!require('fs').existsSync(f)) return createSuccessResponse(id, 'No plan yet today.');
+                if (!require('fs').existsSync(f)) return onScreen('No plan yet today.');
                 try {
                     require('child_process').spawn('notepad.exe', [f], { detached: true, stdio: 'ignore' }).unref();
-                    return createSuccessResponse(id, `Opened today's full plan in Notepad: ${f}`);
+                    return onScreen(`Opened today's full plan in Notepad: ${f}`);
                 } catch (e) {
-                    return createSuccessResponse(id, `Today's full plan is in ${f} (could not open Notepad: ${e.message})`);
+                    return onScreen(`Today's full plan is in ${f} (could not open Notepad: ${e.message})`);
                 }
             }
             // REPLAN (2026-12-10): the user's command only. One planning call now (it reads today's
@@ -329,9 +341,9 @@ async function handlePipeline(id, params) {
             if (args && args.replan) {
                 require('./reasons/ReasonGenerator').replan();
                 const r = JSON.parse((await pipelinePlanTasks('conductor-replan', { mode: 'workflow' })).result.content[0].text || '{}');
-                if (r.skipped === 'plan_in_flight') return createSuccessResponse(id, 'A planning pass is running; the new plan is made on the next pass. Ask for the plan in a minute.');
+                if (r.skipped === 'plan_in_flight') return onScreen('A planning pass is running; the new plan is made on the next pass. Ask for the plan in a minute.');
             }
-            return createSuccessResponse(id, await todaysPlan());
+            return onScreen(await todaysPlan());
         }
         case 'browse': {
             // Interactive Chrome (2026-07-19): fetch a page through the user's OWN
