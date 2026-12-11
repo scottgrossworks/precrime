@@ -2938,13 +2938,16 @@ async function pipelinePlanTasksInner(id, args) {
                     select: { targetId: true }
                 });
                 const skipB = new Set(openDrill.map(t => t.targetId).filter(Boolean));
-                // DRY GROUND IS NEVER RE-DRILLED (2026-12-10). A drill that COMPLETED and still left
-                // a field missing searched for it and came up empty; another drill for the same
-                // field pays twice for the same dead end (Katie Hayes, 11:40 and 12:07: "email not
-                // found" both times). So a booking is drilled again only for a field no completed
-                // drill has searched. The email and the contact name belong to the CLIENT: once
-                // searched on any of the client's bookings, they are searched for all of them.
-                // A drill that crashed searched nothing: one more try (2 attempts per booking).
+                // DOGGED, NOT BLIND (Scott, 2026-12-11: "keep digging until it gets that email").
+                // A field gets up to DRILL_TRIES completed hunts, each from a NEW ANGLE (the skill's
+                // attempt playbook: 1 the org's own site, 2 the decision-maker by name, 3 the event
+                // listing and the organizer's posts), and each attempt is told what the earlier ones
+                // already tried. Replaces the 2026-12-10 one-try rule, which gave up after one miss.
+                // The same angle twice would pay twice for the same dead end (Katie Hayes, 11:40 and
+                // 12:07), so attempts never repeat. The email and the contact name belong to the
+                // CLIENT: a hunt on any of the client's bookings counts for all of them.
+                // A drill that crashed searched nothing and is not counted; 2 crashes = stop.
+                const DRILL_TRIES = 3;
                 const CLIENT_FIELDS = new Set(['client_email', 'client_email_generic', 'client_name', 'client_name_not_person']);
                 const clientIds = [...new Set(nearHot.map(n => n.clientId).filter(Boolean))];
                 const bookingClient = new Map();
@@ -2954,34 +2957,34 @@ async function pipelinePlanTasksInner(id, args) {
                         where: { clientId: { in: clientIds } }, select: { id: true, clientId: true }
                     })) bookingClient.set(r.id, r.clientId);
                 }
-                const searched = new Map();        // bookingId -> fields a completed drill searched
-                const clientSearched = new Map();  // clientId  -> client fields searched on any booking
-                const tries = new Map();           // bookingId -> drills that ran (done or failed)
+                const searched = new Map();        // bookingId -> Map(field -> completed hunts)
+                const clientSearched = new Map();  // clientId  -> Map(client field -> completed hunts)
+                const crashes = new Map();         // bookingId -> drills that failed
+                const priorNotes = new Map();      // bookingId|clientId -> what earlier attempts said
                 const priorIds = [...new Set([...bookingClient.keys(), ...nearHot.map(n => n.bookingId)])];
                 if (priorIds.length) {
                     for (const t of await prisma.task.findMany({
                         where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: { in: priorIds },
                                  status: { in: ['done', 'failed'] } },
-                        select: { targetId: true, status: true, input: true }
+                        select: { targetId: true, status: true, input: true, output: true },
+                        orderBy: { createdAt: 'asc' }
                     })) {
-                        tries.set(t.targetId, (tries.get(t.targetId) || 0) + 1);
-                        if (t.status !== 'done') continue;
+                        if (t.status !== 'done') { crashes.set(t.targetId, (crashes.get(t.targetId) || 0) + 1); continue; }
                         let miss = [];
                         try { miss = (JSON.parse(t.input || '{}').missing) || []; } catch (_) {}
-                        const b = searched.get(t.targetId) || new Set();
-                        miss.forEach(m => b.add(m));
-                        searched.set(t.targetId, b);
+                        const bump = (map, key, fields) => { const m = map.get(key) || new Map(); fields.forEach(x => m.set(x, (m.get(x) || 0) + 1)); map.set(key, m); };
+                        bump(searched, t.targetId, miss);
                         const c = bookingClient.get(t.targetId);
-                        if (c) {
-                            const cs = clientSearched.get(c) || new Set();
-                            miss.filter(m => CLIENT_FIELDS.has(m)).forEach(m => cs.add(m));
-                            clientSearched.set(c, cs);
-                        }
+                        if (c) bump(clientSearched, c, miss.filter(m => CLIENT_FIELDS.has(m)));
+                        let said = '';
+                        try { said = (JSON.parse(t.output || '{}').summary) || ''; } catch (_) {}
+                        if (said) for (const k of [t.targetId, c].filter(Boolean)) priorNotes.set(k, (priorNotes.get(k) || []).concat(String(said).slice(0, 240)));
                     }
                 }
-                const alreadySearched = (nh) => nh.missing.length > 0 && nh.missing.every(m =>
-                    (searched.get(nh.bookingId) || new Set()).has(m) ||
-                    (CLIENT_FIELDS.has(m) && nh.clientId && (clientSearched.get(nh.clientId) || new Set()).has(m)));
+                // Completed hunts for one missing field of this booking (client fields: across the client).
+                const huntsFor = (nh, m) => Math.max(((searched.get(nh.bookingId) || new Map()).get(m)) || 0,
+                    CLIENT_FIELDS.has(m) && nh.clientId ? (((clientSearched.get(nh.clientId) || new Map()).get(m)) || 0) : 0);
+                const alreadySearched = (nh) => nh.missing.length > 0 && nh.missing.every(m => huntsFor(nh, m) >= DRILL_TRIES);
                 const skipC = new Set([...skipB].map(b => bookingClient.get(b)).filter(Boolean));
                 const clientLevel = (nh) => nh.missing.length && nh.missing.every(m => CLIENT_FIELDS.has(m));
                 // Two-tier container fit-gate. Vendor bookings minted by a DRILL_CONTAINER
@@ -3005,7 +3008,7 @@ async function pipelinePlanTasksInner(id, args) {
                     if ((await createBudget('DRILL_DOWN')).eff <= 0) break;
                     if (skipB.has(nh.bookingId)) continue;
                     if (alreadySearched(nh)) continue;                       // dry ground
-                    if ((tries.get(nh.bookingId) || 0) >= 2) continue;       // crashed twice: stop
+                    if ((crashes.get(nh.bookingId) || 0) >= 2) continue;     // crashed twice: stop
                     if (clientLevel(nh) && nh.clientId) {
                         if (skipC.has(nh.clientId)) continue;
                         skipC.add(nh.clientId);
@@ -3035,7 +3038,9 @@ async function pipelinePlanTasksInner(id, args) {
                     }
                     const row = await createTask('DRILL_DOWN', {
                         targetType: 'Booking', targetId: nh.bookingId,
-                        input: { clientId: nh.clientId, missing: nh.missing, startDate: nh.startDate }
+                        input: { clientId: nh.clientId, missing: nh.missing, startDate: nh.startDate,
+                                 attempt: Math.min(DRILL_TRIES, 1 + Math.max(0, ...nh.missing.map(m => huntsFor(nh, m)))),
+                                 earlierAttempts: [...new Set([...(priorNotes.get(nh.bookingId) || []), ...(priorNotes.get(nh.clientId) || [])])].slice(-3) }
                     });
                     if (!row) break;
                 }

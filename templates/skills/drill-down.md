@@ -31,6 +31,26 @@ extract you make serves finding that address:
   BOTH `search_depth:"advanced"` AND `allow_advanced:true` (it bills double — earn it).
 - Only after the email trail is exhausted do you work the other missing codes.
 
+## ATTEMPT: WHICH ANGLE IS YOURS
+
+A missing email gets up to THREE hunts, each from a different angle. `task.input.attempt` says
+which one you are; `task.input.earlierAttempts` holds what the earlier hunts reported. Read
+them first: never repeat a search, page, or source an earlier attempt already tried.
+
+- **attempt 1 (or none given): THE ORGANIZATION'S OWN SITE.** Its contact / about / team /
+  staff / events pages, press releases, linked PDFs (event packets, sponsor decks, programs).
+- **attempt 2: THE DECISION-MAKER BY NAME.** Find WHO runs events (events director, community
+  relations, marketing, the host) by name: LinkedIn, the org's staff pages, news quotes. Then
+  hunt that person's address: their name with "@" and the org's domain, their bio and socials,
+  conference speaker pages, board and chamber listings.
+- **attempt 3: THE EVENT ITSELF.** The listing that announced the event (Eventbrite, city
+  calendar, venue calendar, patch.com, local news), its "contact the organizer" or RSVP details,
+  the organizer's social posts and comments, co-sponsors and the venue's event coordinator.
+
+This is the LAST hunt when attempt is 3: go to the end of the trail. Still no direct address
+after your angle is exhausted -> say so plainly in the summary with what you tried (the next
+attempt, if any, reads it).
+
 ## Step 0 — Load task (already provided — do NOT call get_task)
 - Your task packet is the **ASSIGNED TASK** JSON block in these instructions. Set `task` = that packet, `taskId = task.id`. Do NOT call `precrime__pipeline({ action:"get_task" })` — it is already here.
 - If `task.type` ≠ `"DRILL_DOWN"` → complete `failed` `wrong_task_type`, stop.

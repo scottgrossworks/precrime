@@ -279,6 +279,14 @@ Hard gate in ApplyFactletWorker (`namesClient`): the factlet text must contain t
 company, full name, website host, or a non-freemail email domain. 1125 pasted entries were
 removed from 404 client files (snapshot taken first).
 
+**Drills dig up to three times, each from a new angle (2026-12-11).** A missing field (the email
+above all) gets up to 3 completed DRILL_DOWN hunts. The task carries `attempt` and
+`earlierAttempts` (what the earlier hunts reported); drill-down.md gives each attempt its own
+angle: 1 the org's own site, 2 the decision-maker by name, 3 the event listing and the
+organizer's posts, never repeating a search an earlier attempt made. Replaces the 2026-12-10
+one-try rule. Crashed drills do not count; 2 crashes stop it. Seed stubs and Square
+re-engagement rows stay out (no real event behind them; sourceUrl gate).
+
 **Ignore from chat.** "ignore <name>" (PRECRIME_SYS rule (l)) = `action=ignore`: written to
 DOCS/BLACKLIST.md for good, merged live into bannedTerms, every matching booking goes cold.
 
