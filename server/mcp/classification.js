@@ -141,8 +141,8 @@ function detectTextStates(text) {
 }
 
 // CONTACT IS PER CYCLE (2026-12-10). A client emailed in the last recontactAfterDays
-// (followUp.recontactAfterDays, default 300) is acted-on: cold, and the follow-up lane
-// (gmailState.js) owns it. Emailed longer ago, it is a new cycle: the annual buyer can warm
+// (followUp.recontactAfterDays, default 300) is acted-on: cold, no second email
+// (the drafter also checks Gmail Sent, gmailState.js). Emailed longer ago, it is a new cycle: the annual buyer can warm
 // up and go hot again ("cold can warm again next year"). draftStatus 'sent' with no sentAt
 // (legacy rows) stays acted-on.
 const RECONTACT_AFTER_DAYS = 300;

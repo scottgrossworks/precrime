@@ -61,7 +61,7 @@ Rules of the hunt:
 - Judge each hit like a human: does THIS client's history actually fit the reason?
   Out of service area, no email, dismissed, or a weak stretch -> drop it.
 - ALREADY IN PLAY: a client whose find row says `contacted <date>` within the last 10 months
-  is owned by the follow-up lane (it reads Gmail for sends and replies). Do NOT save it again:
+  was already emailed: one email per client per cycle, no reply means not interested. Do NOT save it again:
   re-finding a client already emailed is not a find.
 
 ## Step 3 -- Pick the affected (max 8, best first)

@@ -140,7 +140,27 @@ async function run(task, deps) {
     // own automatic drafts; they never override the seller.
     const ordered = !!deps.userOrdered;
     if (!ordered && isGenericEmail(client.email)) return { status: 'done', output: out('skip: generic email', clientId), summary: `draft "${label}": skip, generic inbox ${client.email}` };
-    if (!ordered && !deps.preview && require('../classification').contactedRecently(client, Date.now(), require('../gmailState').followUpConfig().recontactAfterDays)) return { status: 'done', output: out('skip: already contacted', clientId), summary: `draft "${label}": skip, already contacted` };
+    // ONE EMAIL PER CLIENT PER CYCLE (Scott, 2026-12-11): "I DO NOT WANT TO BOMBARD CLIENTS WHO
+    // DO NOT REPLY TO THEIR LAST EMAIL -- unless it was a year ago." Applies to EVERY draft,
+    // ordered or automatic, before any LLM spend. Three checks: this row, any row with the same
+    // address, and the seller's Gmail Sent folder (the record; it catches hand-written emails).
+    // Gmail unreadable = no real draft (fail closed); a preview still runs.
+    const recon = require('../gmailState').followUpConfig().recontactAfterDays;
+    const addr = String(client.email).trim().toLowerCase();
+    const said = (d, how) => `draft "${label}": NOT DRAFTED, ${client.email} was emailed ${d ? d.toISOString().slice(0, 10) : 'this cycle'} (${how}); no second email within ${recon} days`;
+    if (require('../classification').contactedRecently(client, Date.now(), recon)) return { status: 'done', output: out('skip: already contacted', clientId), summary: said(client.sentAt, 'PRECRIME record') };
+    const twin = (await prisma.client.findMany({ where: { id: { not: clientId }, email: { not: null } }, select: { email: true, sentAt: true, draftStatus: true } }))
+        .find(c => String(c.email).trim().toLowerCase() === addr && require('../classification').contactedRecently(c, Date.now(), recon));
+    if (twin) return { status: 'done', output: out('skip: address already contacted', clientId), summary: said(twin.sentAt, 'another client row with this address') };
+    try {
+        const sent = await require('../gmailState').lastSentTo(client.email, recon);
+        if (sent) {
+            if (!client.sentAt || client.sentAt < sent) await prisma.client.update({ where: { id: clientId }, data: { sentAt: sent, draftStatus: 'sent' } });
+            return { status: 'done', output: out('skip: Gmail shows a send', clientId), summary: said(sent, 'your Gmail Sent folder') };
+        }
+    } catch (e) {
+        if (!deps.preview) return { status: 'failed', error: 'gmail_unreadable', output: out('gmail unreadable', clientId), summary: `draft "${label}": NOT DRAFTED, could not read Gmail Sent to check for an earlier email (${e.message}); authorize Gmail in the Leedz extension and retry` };
+    }
 
     const isoDate = booking.startDate ? new Date(booking.startDate).toISOString().slice(0, 10) : '';
     // Anniversary re-book (Stage 1, 2026-08-09): a PAST booking means this is a

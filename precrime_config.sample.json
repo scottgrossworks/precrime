@@ -81,9 +81,7 @@
     "maxWorkers": 4
   },
   "followUp": {
-    "_note": "FOLLOW-UP LANE (read from Gmail, read-only). afterDays: sent with no reply this many days -> follow-up due. windowDays: how far back sends and replies are read. recontactAfterDays: a client emailed longer ago than this is a new cycle (an annual buyer can go hot again). Restart to apply.",
-    "afterDays": 7,
-    "windowDays": 120,
+    "_note": "ONE EMAIL PER CLIENT PER CYCLE. Before any draft, Gmail Sent is checked (read-only): an address emailed within recontactAfterDays gets no draft (no reply = not interested). Emailed longer ago = a new cycle. Restart to apply.",
     "recontactAfterDays": 300
   }
 }

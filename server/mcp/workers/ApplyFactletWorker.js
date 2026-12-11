@@ -78,6 +78,27 @@ function buildPrompt(factlet, cards, vp) {
     });
 }
 
+// THE ARTICLE MUST NAME THE CLIENT (2026-12-11). The prompt leans RELEVANT, so one article about
+// public New Year's events (momsla.com) was pasted into 387 unrelated client files, and the judge
+// read that noise as signal. A hard gate, not a prompt rule: the factlet text must contain the
+// client's company, full name, website host, or a non-freemail email domain. An exhibitor or
+// vendor directory names each of its entries, so those still attach to the right clients.
+const FREEMAIL = /^(gmail|yahoo|hotmail|outlook|aol|icloud|live|msn|me|comcast|att|sbcglobal|verizon|ymail|protonmail)\./i;
+function namesClient(c, text) {
+    if (!c) return false;
+    const t = String(text || '').toLowerCase().replace(/\s+/g, ' ');
+    const keys = [];
+    for (const v of [c.company, c.name]) {
+        const k = String(v || '').toLowerCase().replace(/\s+/g, ' ').trim();
+        if (k.length >= 5) keys.push(k);
+    }
+    const host = String(c.website || '').toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split(/[\/?#]/)[0];
+    if (host.includes('.')) keys.push(host);
+    const dom = String(c.email || '').toLowerCase().split('@')[1] || '';
+    if (dom.includes('.') && !FREEMAIL.test(dom)) keys.push(dom);
+    return keys.some(k => t.includes(k));
+}
+
 // Build a pipelineSave patch from one decision. Strips null/empty fields so the
 // save path never sees placeholder values.
 function decisionPatch(d, factlet) {
@@ -163,12 +184,14 @@ async function run(task, deps) {
     }
 
     const validIds = new Set(cards.map(c => c.clientId));
+    const byId = new Map(clients.map(c => [c.id, c]));
     const affectedClients = [], affectedBookings = [];
     let applied = 0, skipped = 0;
 
     for (const d of parsed.decisions) {
         if (!d || !validIds.has(d.clientId)) continue;   // hallucinated id guard
         if (d.relevant !== true) { skipped++; continue; }
+        if (!namesClient(byId.get(d.clientId), factlet.content)) { skipped++; continue; }   // article never names them
         const patch = decisionPatch(d, factlet);
         if (!Object.keys(patch).length) { skipped++; continue; }
         try {
@@ -221,4 +244,4 @@ async function run(task, deps) {
     };
 }
 
-module.exports = { run };
+module.exports = { run, namesClient };

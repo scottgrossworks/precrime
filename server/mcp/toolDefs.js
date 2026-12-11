@@ -79,10 +79,6 @@ const TOOL_DEFS = [
                                 type: 'boolean',
                                 description: 'For action=enqueue type=DRAFT_OUTREACH: true drafts rebooking emails for the plan\'s REBOOK list (past clients whose occasion is back, not emailed this season), next 10, soonest first ("draft rebookings"). No bookingIds needed.'
                             },
-                            followUps: {
-                                type: 'boolean',
-                                description: 'For action=enqueue type=DRAFT_OUTREACH: true drafts short second-try emails to the next 10 clients Gmail shows were emailed, did not reply, and still have an event ahead ("draft follow-ups"). No bookingIds needed.'
-                            },
                             replan: {
                                 type: 'boolean',
                                 description: 'For action=plan: true throws out today\'s plan and makes a new one now (one planning call; waiting hunts cancelled, running ones finish), then returns the new plan ("replan", "make a new plan").'

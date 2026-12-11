@@ -71,11 +71,11 @@ async function lastYearBook(vp) {
         select: { title: true, startDate: true, client: { select: { sentAt: true, draftStatus: true } } }
     });
     if (!rows.length) return 'no booked gigs in these months last year';
-    // IN PLAY (2026-12-10): a client already emailed this cycle belongs to the follow-up lane.
+    // IN PLAY (2026-12-10): a client already emailed this cycle was already emailed: one email per cycle.
     const { contactedRecently } = require('../classification');
     const recon = require('../gmailState').followUpConfig().recontactAfterDays;
     const tag = (r) => r.client && contactedRecently(r.client, Date.now(), recon)
-        ? ` [EMAILED ${r.client.sentAt ? new Date(r.client.sentAt).toISOString().slice(5, 10) : ''}: follow-up lane owns it, NOT a move]` : '';
+        ? ` [EMAILED ${r.client.sentAt ? new Date(r.client.sentAt).toISOString().slice(5, 10) : ''}: already emailed, NOT a move]` : '';
     const titles = [...new Set(rows.map(r => `${String(r.title || '').trim()} (${new Date(r.startDate).toISOString().slice(0, 10)})${tag(r)}`))];
     return `${rows.length} booked gigs in these months last year, e.g.: ${titles.slice(0, 25).join('; ')}`;
 }
@@ -96,12 +96,9 @@ async function recentFindings() {
         try { said = (JSON.parse(r.output || '{}').summary) || said; } catch (_) {}
         return `${r.type} ${r.status}: ${String(said || '(no summary)').slice(0, 160)}`;
     });
-    // The follow-up lane (Gmail truth): clients already emailed are handled there, not by moves.
-    const fu = require('../gmailState').snapshot().rows;
-    const fuLine = fu.length ? `Follow-up lane (from Gmail): ${fu.filter(r => r.state === 'follow_up_ready').length} emailed with no reply and an event ahead, ${fu.filter(r => r.state === 'replied').length} replied, ${fu.filter(r => r.state === 'not_sent').length} drafted but never sent. These clients are handled; spend no move re-pitching them.\n` : '';
-    const rb = await require('../rebook').rebookList(prisma, (VALUE_PROP || {}).latestBookingDate);
+        const rb = await require('../rebook').rebookList(prisma, (VALUE_PROP || {}).latestBookingDate);
     const rbLine = rb.length ? `REBOOK list (shown with the plan, drafted on the user's word): ${rb.length} past clients whose occasion is back: ${rb.slice(0, 8).map(r => r.name).join(', ')}. Handled there: spend no move on them; spend the moves on NEW clients.\n` : '';
-    return `${rbLine}${fuLine}hot leedz open now: ${hot}. Last ${lines.length} hunts and drills (newest first):\n${lines.join('\n') || '(none yet)'}`;
+    return `${rbLine}hot leedz open now: ${hot}. Last ${lines.length} hunts and drills (newest first):\n${lines.join('\n') || '(none yet)'}`;
 }
 
 async function buildPrompt() {

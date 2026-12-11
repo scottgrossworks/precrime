@@ -264,19 +264,24 @@ DATES, for addresses not emailed this cycle, soonest first. The plan shows it ab
 told these clients are handled, so its moves go to NEW clients. Before this, the list existed only
 when Claude ran the query by hand.
 
-**After the first email: the follow-up lane (2026-12-10).** PRECRIME used to mark a client
-contacted the moment its draft landed in Gmail Drafts, then never look again: it did not know
-whether the seller sent it or whether anyone answered, so the leed went cold forever and the
-planner re-found the same clients as new finds. Now:
-- **Contacted means sent.** `gmailState.js` reads Gmail (read-only, the bounce sweep's token,
-  every mailbox) for clients drafted to in the last `followUp.windowDays` (120) who still have
-  an event ahead: was it sent, did they reply. Nothing is stored: it is computed from Gmail,
-  every 30 minutes. States: not_sent, waiting, follow_up_ready, followed_up, replied.
-- **Follow-up lane.** The status report lists FOLLOW-UP (emailed, no reply after
-  `followUp.afterDays` (7), event ahead) and NOT SENT (drafted, never sent). "draft follow-ups"
-  writes a short second-try email for the next 10, soonest event first, in Gmail Drafts. A
-  predicted date (repeat buyer) is never stated as their event. One follow-up per occasion:
-  two sends with no reply is done.
+**One email per client per cycle (2026-12-11).** Before ANY draft (ordered or automatic,
+before any LLM spend), the outreach worker checks three records: this client row, every other
+row with the same address, and the seller's Gmail Sent folder (`gmailState.lastSentTo`, read-only,
+every mailbox). An address emailed within `followUp.recontactAfterDays` (300) gets no draft: no
+reply means not interested, and a second email is bombarding. A Gmail send the DB did not know
+about (a hand-written email) is written to the client's sentAt, so it drops off every list.
+Gmail unreadable = no real draft. The 2026-12-10 follow-up lane (second-try emails, FOLLOW-UP and
+NOT SENT sections) was removed by this rule.
+
+**An article attaches only to the clients it names (2026-12-11).** APPLY_FACTLET's prompt leans
+relevant, so one listicle of public New Year's events was pasted into 387 unrelated client files.
+Hard gate in ApplyFactletWorker (`namesClient`): the factlet text must contain the client's
+company, full name, website host, or a non-freemail email domain. 1125 pasted entries were
+removed from 404 client files (snapshot taken first).
+
+**Ignore from chat.** "ignore <name>" (PRECRIME_SYS rule (l)) = `action=ignore`: written to
+DOCS/BLACKLIST.md for good, merged live into bannedTerms, every matching booking goes cold.
+
 - **Repeat buyers can be hot.** Contact is per cycle: a client emailed more than
   `followUp.recontactAfterDays` (300) ago is a new cycle and can warm up again. MINE_REASON
   dates a repeat buyer's next occasion from their own book (last time's month and day, their

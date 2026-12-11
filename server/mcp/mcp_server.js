@@ -806,8 +806,7 @@ async function pipelineStatus(id, args) {
         shared: false,
         startDate: { gte: bookingWindowStart(), ...(bookingWindowEnd() ? { lte: bookingWindowEnd() } : {}) },
         // Not already contacted: a client emailed in an earlier run is not re-listed.
-        // Per cycle (2026-12-10): emailed within followUp.recontactAfterDays = the follow-up
-        // lane's (FOLLOW-UP section), not a fresh outreach row.
+        // One email per cycle (2026-12-11): emailed within followUp.recontactAfterDays = never re-listed.
         client: { email: { not: null }, OR: [
             { sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }] },
             { sentAt: { lt: new Date(Date.now() - require('./gmailState').followUpConfig().recontactAfterDays * 86400000) } }
@@ -944,24 +943,6 @@ async function pipelineStatus(id, args) {
           }).join('\n') : '')
         : '  (nothing left over)';
 
-    // FOLLOW-UP + NOT SENT (2026-12-10): read from Gmail (gmailState.js), not from the DB.
-    const gs = require('./gmailState');
-    if (!gs.snapshot().at) await gs.refresh(prisma, { latestBookingDate: VALUE_PROP.latestBookingDate });
-    const snap = gs.snapshot();
-    const mmdd = (d) => d ? new Date(d).toISOString().slice(5, 10) : '?';
-    const fuRows = snap.rows.filter(r => r.state === 'follow_up_ready');
-    const nsRows = snap.rows.filter(r => r.state === 'not_sent');
-    const fuShow = (args && (args.outreachAll === true || args.outreachAll === 'true')) ? fuRows : fuRows.slice(0, 8);
-    const followUpBlock = [
-        `FOLLOW-UP  ${fuRows.length}   <- EMAILED, NO REPLY, EVENT AHEAD   (say "draft follow-ups": the next 10, soonest event first)`,
-        ...(fuRows.length ? fuShow.map((r, i) => `  ${i + 1}. ${clip(r.name, 30)} -- emailed ${mmdd(r.lastSent)}, no reply; ${clip(r.bookingTitle, 45)} ${mmdd(r.startDate)}`)
-                          : ['  (none)']),
-        ...(fuRows.length > fuShow.length ? [`  + ${fuRows.length - fuShow.length} more ("show all outreach rows" lists them)`] : []),
-        ...(nsRows.length ? ['', `NOT SENT  ${nsRows.length}   <- PRECRIME drafted these, Gmail shows nothing sent   (send or delete the draft; "draft outreach for <bookingId>" writes a new one)`,
-            ...nsRows.map(r => `  - ${clip(r.name, 30)}: ${clip(r.bookingTitle, 45)} ${mmdd(r.startDate)}  [${r.bookingId}]`)] : []),
-        `  (Gmail checked ${snap.at ? new Date(snap.at).toTimeString().slice(0, 5) : 'never'}${snap.reason ? ': ' + snap.reason : ''})`
-    ];
-
     const report = [
         `HOT LEEDZ  ${hotRows.length}   <- THE GOAL   (say "draft outreach for <bookingId>" or "share <bookingId>")`,
         hotLines,
@@ -972,8 +953,6 @@ async function pipelineStatus(id, args) {
         `OUTREACH-READY  ${outreachReadyCount}   <- ACT ON THESE   (say "draft outreach for <bookingId>")`,
         outreachLines,
         ...(outreachNeedName ? [`  + ${outreachNeedName} more waiting for the contact's first name (DRILL_DOWN finds it when the workflow runs)`] : []),
-        '',
-        ...followUpBlock,
         '',
         'LEEDZ PIPELINE',
         `  live / workable    ${bookingsBrewing - brewingSeedStubs}`,
@@ -1086,7 +1065,7 @@ async function todaysPlan() {
     // STATES (2026-12-10): "DONE" only meant "saved something", and the user read it as success
     // with 0 hot leedz on the board. Now: HOT (a hot leed came of it), FOUND (new leads, with
     // what still keeps them from hot), EMAILED (it only re-found clients already emailed this
-    // cycle: the follow-up lane owns them, not a find), DRY (nothing).
+    // cycle: no second email, not a find), DRY (nothing).
     const tally = { HOT: 0, FOUND: 0, EMAILED: 0, DRY: 0, RUNNING: 0, WAITING: 0, FAILED: 0 };
     const { contactedRecently } = require('./classification');
     const recon = require('./gmailState').followUpConfig().recontactAfterDays;
@@ -1145,9 +1124,8 @@ async function todaysPlan() {
     }
     const day = await spend.daySpend(model);
     const hot = await prisma.booking.count({ where: { status: 'hot', startDate: { gte: new Date() } } });
-    const fu = require('./gmailState').snapshot().rows.filter(r => r.state === 'follow_up_ready').length;
     const head = `TODAY'S PLAN (made ${made}): ${reasons.length} moves -- ${tally.HOT} hot, ${tally.FOUND} found (not hot yet), ${tally.EMAILED} already emailed, ${tally.DRY} dry, ${tally.RUNNING} running, ${tally.WAITING} waiting${tally.FAILED ? `, ${tally.FAILED} failed` : ''}.` +
-        `\nSpend today (all workers): ${day && day.cost != null ? '$' + day.cost.toFixed(3) : 'n/a'}${day ? ` (${day.sessions} sessions, ${Math.round(day.tokens / 1000)}k tokens)` : ''}. Hot leedz open: ${hot}. Follow-ups due: ${fu}${fu ? ' (say "draft follow-ups")' : ''}.`;
+        `\nSpend today (all workers): ${day && day.cost != null ? '$' + day.cost.toFixed(3) : 'n/a'}${day ? ` (${day.sessions} sessions, ${Math.round(day.tokens / 1000)}k tokens)` : ''}. Hot leedz open: ${hot}.`;
     const strategy = (grab('Strategy').match(/[^.!?]+[.!?]+/g) || [grab('Strategy')]).slice(0, 2).join('').trim();
     return [head, '', rebookBlock, '', 'Strategy: ' + strategy, '', ...lines, '', `Full plan (calendar, brainstorm, the why of each move): ${planFile()}`].join('\n');
 }
@@ -2109,9 +2087,6 @@ async function pipelineEnqueue(id, args) {
     // BATCH (2026-11-21): "draft rows 36-40" = ONE call with bookingIds[]. The chat model made
     // one call, then INVENTED an "ENQUEUED" table for 15 rows; zero drafts existed. One call,
     // one server-written result per row -- nothing left for the model to make up.
-    // FOLLOW-UPS (2026-12-10): "draft follow-ups" = the next 10 clients Gmail shows were
-    // emailed, did not reply, and still have an event ahead. Each gets a short second-try
-    // letter (not the first letter again), in Gmail Drafts, for the user to send.
     // REBOOKINGS (2026-12-10): "draft rebookings" = the plan's REBOOK list, next 10, soonest first.
     if (type === 'DRAFT_OUTREACH' && (args.rebookings === true || args.rebookings === 'true')) {
         const { rebookList, rebookInstructions } = require('./rebook');
@@ -2126,31 +2101,6 @@ async function pipelineEnqueue(id, args) {
         const made = parts.filter(p => p.startsWith('DRAFTED') || p.startsWith('SAMPLE')).length;
         const left = due.length - batch.length;
         return createUserVisibleResponse(id, `${made} of ${batch.length} rebooking emails ${args.preview ? 'sampled (nothing saved, nothing in Gmail)' : 'in Gmail Drafts'}${left ? ` (${left} more: say "draft rebookings" again)` : ''}.\n\n` + parts.join('\n\n==========\n\n'));
-    }
-    if (type === 'DRAFT_OUTREACH' && (args.followUps === true || args.followUps === 'true')) {
-        const gs = require('./gmailState');
-        const s0 = gs.snapshot();
-        if (!s0.at || Date.now() - new Date(s0.at).getTime() > 10 * 60000) await gs.refresh(prisma, { latestBookingDate: VALUE_PROP.latestBookingDate });
-        const due = gs.snapshot().rows.filter(r => r.state === 'follow_up_ready');
-        if (!due.length) return createUserVisibleResponse(id, `No follow-ups due (Gmail checked ${new Date(gs.snapshot().at).toTimeString().slice(0, 5)}).`);
-        const batch = due.slice(0, 10);
-        const parts = [];
-        for (const r of batch) {
-            const when = (d) => new Date(d).toISOString().slice(0, 10);
-            // A PREDICTED date (repeat buyer, re-engagement) is a guess from last year: never state it as their event.
-            const instructions = r.predicted
-                ? `SECOND TRY. You emailed ${r.name} on ${when(r.lastSent)} and have had no reply. They hired you before, around ${when(r.startDate).slice(5)} last year; ` +
-                  'whether they have an event this year is NOT known, so never state a date or an event as fact. Write a SHORT, warm follow-up (3 to 5 sentences), not a repeat of the first letter: ' +
-                  'recall what you did for them last time, ask whether they have something coming up this season, and offer to hold a date. No hard sell.'
-                : `SECOND TRY. You emailed ${r.name} on ${when(r.lastSent)} about "${r.bookingTitle}" (${when(r.startDate)}) and have had no reply. ` +
-                  'Write a SHORT, warm follow-up (3 to 5 sentences), not a repeat of the first letter. Name the event and its date, ask plainly whether entertainment is still open, ' +
-                  'and offer to hold the date. If they are already set, ask to be kept in mind for their next event. No hard sell.';
-            try { parts.push(await draftOneBooking(r.bookingId, { ...args, instructions })); if (!args.preview) gs.markDrafted(r.clientId); }
-            catch (e) { parts.push(`NOT DRAFTED (${r.name}): ${e.message}`); }
-        }
-        const made = parts.filter(p => p.startsWith('DRAFTED') || p.startsWith('SAMPLE')).length;
-        const left = due.length - batch.length;
-        return createUserVisibleResponse(id, `${made} of ${batch.length} follow-ups ${args.preview ? 'sampled (nothing saved, nothing in Gmail)' : 'in Gmail Drafts'}${left ? ` (${left} more due: say "draft follow-ups" again)` : ''}.\n\n` + parts.join('\n\n==========\n\n'));
     }
     if (type === 'DRAFT_OUTREACH') {
         let ids = [...new Set([].concat(args.bookingIds || [], args.bookingId || [], args.rows || []).map(s => String(s).trim()).filter(Boolean))];
@@ -4325,8 +4275,6 @@ async function startMcpServer() {
 
     server.listen(PORT, HOST, () => {
         console.error(`[MCP] Listening on http://${HOST}:${PORT}/mcp`);
-        // Gmail truth for follow-ups (gmailState.js): first read 15s after start, then every 30 min.
-        require('./gmailState').startAutoRefresh(prisma, { latestBookingDate: VALUE_PROP.latestBookingDate });
         logInfo(`HTTP transport ready on :${PORT}`);
         // Start the conductor after the port is bound so workers can connect immediately.
         // Inject conductorReplan (self-feed planner) + runInProcessTask (execute
