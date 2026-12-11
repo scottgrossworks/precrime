@@ -8,7 +8,7 @@
 // ============================================================================
 
 const { prisma } = require('./db');
-const { createSuccessResponse, createErrorResponse } = require('./responses');
+const { createSuccessResponse, createErrorResponse, createUserVisibleResponse } = require('./responses');
 const { computeBookingTargetScore, computeClientScore } = require('./factlets');
 const { logSessionEvent } = require('./sessionLog');
 
@@ -242,10 +242,25 @@ async function pipelineDismissBooking(id, args) {
             data: { dossierScore: 0, intelScore: 0 }
         });
     }
-    return createSuccessResponse(id, JSON.stringify({
-        dismissed: r.count, requested: ids.length, clientsReset: clientIds.length,
-        note: `Permanently skipped ${r.count} booking(s); reset dossier score on ${clientIds.length} client(s). They will not be presented as hot again.`
-    }, null, 2));
+    // A DISMISS IS ONE EVENT, NOT THE CLIENT (Scott, 2026-12-11). He dismissed Katy
+    // Yaroslavsky's Dec 13 leed ('not interested') and three more of her bookings stayed live,
+    // free to be drilled, judged hot and shown again. The reply now says what is left and how
+    // to drop the client for good (action=ignore), shown verbatim to the user.
+    const clients = clientIds.length ? await prisma.client.findMany({
+        where: { id: { in: clientIds } },
+        select: { name: true, company: true,
+                  bookings: { where: { status: { notIn: ['cold', 'booked', 'contacted'] }, shared: false,
+                                       OR: [{ startDate: null }, { startDate: { gte: now } }] },
+                              select: { id: true } } }
+    }) : [];
+    const lines = [`Skipped ${r.count} leed${r.count === 1 ? '' : 'z'}: cold for good.`];
+    for (const c of clients) {
+        const who = c.company || c.name || 'this client';
+        lines.push(c.bookings.length
+            ? `${who} still has ${c.bookings.length} other live leed${c.bookings.length === 1 ? '' : 'z'}. If ${who} will never hire you, say "ignore ${who}": every one goes cold and ${who} is never shown again.`
+            : `${who} has no other live leedz. To never see ${who} again, say "ignore ${who}".`);
+    }
+    return createUserVisibleResponse(id, lines.join('\n'));
 }
 
 async function pipelineJudgeAffected(id, args) {

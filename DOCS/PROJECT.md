@@ -287,8 +287,12 @@ organizer's posts, never repeating a search an earlier attempt made. Replaces th
 one-try rule. Crashed drills do not count; 2 crashes stop it. Seed stubs and Square
 re-engagement rows stay out (no real event behind them; sourceUrl gate).
 
-**Ignore from chat.** "ignore <name>" (PRECRIME_SYS rule (l)) = `action=ignore`: written to
-DOCS/BLACKLIST.md for good, merged live into bannedTerms, every matching booking goes cold.
+**Ignore from chat.** "ignore <name>", or "<client> is not interested / will never hire me"
+(PRECRIME_SYS rule (l)) = `action=ignore`: written to DOCS/BLACKLIST.md for good, merged live into
+bannedTerms, every matching booking goes cold. "Skip / demote this leed" = `dismiss_booking`, ONE
+event; its reply (shown verbatim) says how many live leedz the client still has and how to ignore
+the client. A dismissed booking already vetoes the org from HOT (judge acted-on veto), but its
+other bookings could still be drilled and enriched; ignore stops that spend.
 
 - **Repeat buyers can be hot.** Contact is per cycle: a client emailed more than
   `followUp.recontactAfterDays` (300) ago is a new cycle and can warm up again. MINE_REASON
