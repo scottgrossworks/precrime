@@ -67,7 +67,7 @@ asking and turn them into ONE verified Client + Booking. Track it down like a bi
 2. **Identify the poster**: from the page text, capture the real name of the person or org
    asking. If the post page shows only a handle, `browse` their profile URL (ONE extra fetch).
 3. **Hunt the contact**: with a name in hand, run the PRIME DIRECTIVE email hunt above
-   (tavily searches, org site, socials). The `note` text supplies event details — use its
+   (web searches, org site, socials). The `note` text supplies event details — use its
    verbatim date/venue words, never invent.
 4. **Save + complete in ONE call** (same shape as Step 3 below, but with NO `id` — this
    CREATES the client): patch `{ name, email?, phone?, bookings:[{ dateText:"<verbatim from
@@ -84,7 +84,7 @@ asking and turn them into ONE verified Client + Booking. Track it down like a bi
 ## Step 2 — Resolve EACH missing field (playbooks; escalate tools)
 Work only the codes in `missing`. Per code:
 
-- **`client_email_generic` / `client_email`** (need a direct, non-role address — see the PRIME DIRECTIVE above; this is the code you work FIRST and hardest): search the org's official site → its `contact` / `about` / `team` / `staff` page (`tavily__tavily_extract`) → LinkedIn / socials for the named decision-maker (events director, booking manager, coordinator). Goal: a real personal/role address like `jane@company.com`, NOT `info@`/`events@`.
+- **`client_email_generic` / `client_email`** (need a direct, non-role address — see the PRIME DIRECTIVE above; this is the code you work FIRST and hardest): search the org's official site → its `contact` / `about` / `team` / `staff` page (`web__read_page`) → LinkedIn / socials for the named decision-maker (events director, booking manager, coordinator). Goal: a real personal/role address like `jane@company.com`, NOT `info@`/`events@`.
 - **`client_name` / `client_name_not_person`** (need a real PERSON, not an org/team): find the named decision-maker on the org's staff/about page or LinkedIn; capture their name (and email if it appears). Save the person's full name as `patch.name` ("Michele Knudtson"); the org stays in `company`. If the client already has a direct email like `mbattiato@`, search that exact address and the org's staff page for the person it belongs to. Never guess a first name from an initial.
 - **`start_date` / `start_time` / `start_date_not_future_enough`** (need the event date): find the event's OWN listing/registration page and copy the **verbatim** date/time text. Do not invent dates.
   **PREDICTED TIME (timing ONLY):** when the DATE is scraped but the page publishes no start
@@ -107,10 +107,10 @@ that announced the demand (a Facebook group post, Nextdoor post, or Craigslist l
 posts open fine. The full post + comments carry the occasion, date, venue, and often the
 poster's replies; the truncated notification email carried almost nothing. Extract from the
 rendered post exactly as from any page: verbatim only, never invent. Spend a
-`tavily_search` only on facts the site itself does not answer. Never re-search a fact
+`web_search` only on facts the site itself does not answer. Never re-search a fact
 (hours, start time, venue) three different ways — one search, then go read the site.
 
-Use 1–4 bounded searches total. Tavily unavailable → complete `cancelled` `tavily_unavailable`, stop.
+Use 1–4 bounded searches total. Search unavailable → complete `cancelled` `search_unavailable`, stop.
 (Extract results may carry `via:"chrome_browse"` — the wrapper served the page through the
 user's own Chrome at zero Tavily cost. Identical content contract; treat it the same.)
 
@@ -137,6 +137,6 @@ Omit any field you did not find. Never write `Booking.status`, never `judge:true
 ## Step 4 — Completion for the NO-SAVE paths only
 Only when there is no save to fold into:
 - **Found nothing to save** (no missing field resolved): `precrime__pipeline({ action:"complete_task", taskId, status:"done", output:{ clientIds:[clientId], bookingIds: bookingId ? [bookingId] : [], factletIds:[], sourceIds:[], summary:"no missing fields resolved", needsJudge:false }})`
-- **Tavily down / error**: `precrime__pipeline({ action:"complete_task", taskId, status:"cancelled"|"failed", error:"<tavily_unavailable|tool_error>" })`
+- **Search down / error**: `precrime__pipeline({ action:"complete_task", taskId, status:"cancelled"|"failed", error:"<search_unavailable|tool_error>" })`
 
 Never contact anyone. Never leave a claimed task open. Then STOP.

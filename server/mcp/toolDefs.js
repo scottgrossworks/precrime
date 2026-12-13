@@ -19,6 +19,8 @@ const TOOL_DEFS = [
                         '',
                         'action="signal": BIRD-DOG a demand post you cannot attribute yet. When you see someone ASKING for an event vendor/planner/entertainment (an "ask" post) but cannot capture their name or contact, call signal with url (the post/page) and note (the VERBATIM demand text + any date/venue mentioned; channel optional, auto-detected for fb/ig). The server queues a DRILL_DOWN task; a worker chases the poster to a real person + booking. NEVER save a sparse/unnamed client instead, and NEVER drop the demand on the floor — signal it.',
                         '',
+                        'action="plan": SHOW THE PLAN. "show the plan", "the plan", "today\'s plan", "what are you doing today": call action="plan" (verbose:true for the full plan). It prints on the user\'s screen; add nothing. NEVER answer a plan request with plan_tasks or status.',
+                        '',
                         'action="plan_tasks" focus: optional user steering directive. focus:"factlets" = drain the unprocessed-factlet backlog and create NO other task types (only APPLY_FACTLET / JUDGE_AFFECTED / BOUNCE_SWEEP / SHOW_HOT_LEEDZ) until the backlog reaches the discovery-pause threshold, then focus auto-clears. focus:"none" clears immediately. In-flight tasks are never cancelled — focus only stops NEW work. When the user says "process the factlets, nothing else" call plan_tasks({ mode:"workflow", focus:"factlets" }). targetHot: the run goal — N>0 = auto-stop after N NEW hot leedz (launcher default 1); an explicit 0 = continuous ("don\'t bother me"). Update mid-session with one plan_tasks call.',
                         '',
                         'action="enqueue": USER-ORDERED TASK for ONE named client — the front-of-queue lever. When the user names a specific client/company and asks to drill, dig into, research, or enrich it ("DRILL_DOWN Rock Dimension", "dig into Acme Corp", "find their upcoming events"), THIS is the ONE correct call — NEVER plan_tasks (system-wide, cannot target a client) and NEVER an explanation of why you cannot. Pass client:"<name substring>" (or clientId), optional type ("DRILL_DOWN" default | "ENRICH_CLIENT" | "FIND_CLIENT_SOURCES"), optional missing[] gap codes (server derives sensible defaults from the client record). The task bypasses planner budgets, is timestamped to the FRONT of the queue (drills dispatch before all other work), and the conductor is auto-armed if dormant. Returns ENQUEUED/BUMPED_TO_FRONT with taskId, ALREADY_RUNNING if a worker holds it, or AMBIGUOUS with candidates[] (re-call with clientId). Quote the literal status to the user, then continue what you were doing.',
@@ -564,6 +566,10 @@ const TOOL_DEFS = [
                             offset: {
                                 type: 'number',
                                 description: 'bookings numbered table only: next page. The table tail says "call the SAME search again with offset:200".'
+                            },
+                            compact: {
+                                type: 'boolean',
+                                description: 'bookings status:"booked" only: RESEARCH read of past clients. One line per client (latest booking) with the real email, no row numbers. Use limit:1000 to read every past client in one call.'
                             },
                             table: {
                                 type: 'boolean',

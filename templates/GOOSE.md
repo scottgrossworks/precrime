@@ -107,7 +107,7 @@ The skill file is the source of truth for that skill, not your prior knowledge.
   - `ENRICH_CLIENT` -> `__PROJECT_ROOT__/skills/enrichment-agent.md`
   - `DRILL_DOWN` -> `__PROJECT_ROOT__/skills/drill-down.md` (close a near-hot booking: find its specific missing fields; research-only, never contacts anyone)
   - `SHOW_HOT_LEEDZ` -> `__PROJECT_ROOT__/skills/show-hot-leedz.md`
-- **Server-handled types**: `SHARE_BOOKING`, `JUDGE_AFFECTED`, `DISCOVER_SOURCES`, `APPLY_FACTLET` (in-process since 2026-07-19: one LLM call applies a factlet to a BATCH of clients — no goose worker). The orchestrator (`headless_flow.md`) calls `share_booking` / `judge_affected` / `tavily_search`+`add_sources` and completes the Task itself -- no worker skill exists for these.
+- **Server-handled types**: `SHARE_BOOKING`, `JUDGE_AFFECTED`, `DISCOVER_SOURCES`, `APPLY_FACTLET` (in-process since 2026-07-19: one LLM call applies a factlet to a BATCH of clients — no goose worker). The orchestrator (`headless_flow.md`) calls `share_booking` / `judge_affected` / `web_search`+`add_sources` and completes the Task itself -- no worker skill exists for these.
 - **Outreach Task**: `DRAFT_OUTREACH` -> dispatched through `__PROJECT_ROOT__/skills/outreach-drafter.md`. The Planner only schedules `DRAFT_OUTREACH` when objective is `outreach` or `hybrid`. The drafter composes via Gmail and (in headless) saves a Gmail draft rather than auto-sending unless explicitly told otherwise.
 - **Judge** = `precrime__pipeline({ action:"judge_affected" })`. The only sanctioned scoring caller in the new architecture. Workers always pass `judge:false` to `precrime__pipeline action "save"`.
 - **Presenter** = `show-hot-leedz.md` (interactive) -- reads judged state, routes user-approved shares through `share_booking`.
@@ -124,7 +124,7 @@ The skill file is the source of truth for that skill, not your prior knowledge.
 | `precrime__trades` | Canonical Leedz trade names. 10-min cache. |
 | `precrime_rss__get_top_articles` | RSS factlet harvester (used by SCRAPE_SOURCE when `channel:"rss"`). |
 | `developer__shell` / `developer__edit` / `developer__write` / `developer__tree` | Filesystem and shell. |
-| `tavily__tavily_search` / `tavily__tavily_extract` | Web search/extract with response bloat trimmed. |
+| `web__web_search` / `web__read_page` | Web search/extract with response bloat trimmed. |
 | `gmail__gmail_send` | Email send (used by `share-skill.md` `email_share` / `email_user` and by outreach paths). |
 
 The Leedz MCP proxy is not exposed to the agent. Marketplace posting is available only through `precrime__pipeline({ action:"share_booking", bookingId, mode:"post" })`, which re-runs Judge, rejects stale dates, and builds `st`/`et` server-side.

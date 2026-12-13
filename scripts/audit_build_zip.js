@@ -144,6 +144,7 @@ const REQUIRED = [
     'scripts/bootstrap_config.js',
     '.mcp.json',
     'goose_config.template.yaml',
+    'goose_chat_prompt.md',
     'rss/rss-scorer-mcp/index.js',
     'rss/rss-scorer-mcp/package.json'
 ];

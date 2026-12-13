@@ -53,7 +53,7 @@ complete `failed` `factlet_missing`, stop.
   3. **People asking** in groups and forums. The seller's logged-in browser reads them:
      `precrime__pipeline({ action:"browse", url:"<a search URL on that forum or group>" })`.
      Only posts from the last few weeks about an event inside the dates count.
-- A promising result: read the page (`tavily__tavily_extract`, or
+- A promising result: read the page (`web__read_page`, or
   `precrime__pipeline({ action:"browse", url })` when extract is blocked). Read it like a
   person: what is the event, WHEN exactly, WHERE (venue and city or zip), WHO runs it.
 - Empty results = wrong angle, not the end: change the words, the city, the listing site.
@@ -115,5 +115,5 @@ precrime__pipeline({ action:"complete_task", taskId, status:"done",
   output:{ clientIds:[], bookingIds:[], factletIds:[factletId], sourceIds:[],
     summary:"<the move in a few words>: nothing saved after <N> searches, M signal(s) filed", needsJudge:false }})
 ```
-Search tool down: same call with `status:"cancelled"`, `error:"tavily_unavailable"`.
+Search tool down: same call with `status:"cancelled"`, `error:"search_unavailable"`.
 Never contact anyone. Never leave the task open. Then STOP.

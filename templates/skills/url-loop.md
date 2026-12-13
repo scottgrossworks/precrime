@@ -21,12 +21,12 @@ to you exist.
 ## Step 1 — Scrape (one branch)
 
 ### channel === "rss"
-`precrime_rss__get_top_articles({ feedUrl: url, limit: 10 })` (do NOT use tavily_extract).
+`precrime_rss__get_top_articles({ feedUrl: url, limit: 10 })` (do NOT use read_page).
 - `{ articles:[], diag:{cause} }` → use the RSS soft-fail completion below.
 - Else treat each article's `title + snippet + content?` as evidence, its `url` as `sourceUrl`.
   Extract relevant Clients/Factlets/Bookings. Save article URLs as Sources (don't extract them here).
 
-### channel === "reddit" — old.reddit `.json` through the bridge (NOT tavily)
+### channel === "reddit" — old.reddit `.json` through the bridge (NOT read_page)
 Reddit blocks Tavily AND plain Chrome fetches; the reliable path (proven live 2026-07-20)
 is old-Reddit's raw JSON endpoints through `precrime__pipeline({ action:"browse", url })`:
 1. Rewrite the source url to its old-Reddit JSON listing:
@@ -38,11 +38,11 @@ is old-Reddit's raw JSON endpoints through `precrime__pipeline({ action:"browse"
    on `ups`). An "ask" post you cannot attribute → `signal` with
    `url: "https://old.reddit.com" + permalink` and the verbatim `title + selftext`.
 4. `browse` errors ("bridge busy"/unavailable — Chrome may be closed) → retry once, then
-   fall back to `tavily__tavily_extract({ url })`; if that also fails → complete `failed`
+   fall back to `web__read_page({ url })`; if that also fails → complete `failed`
    `reddit_blocked`.
 
 ### default web (directory, blog, website, fb, ig, x, unknown)
-`tavily__tavily_extract({ url })`. Fails → complete `failed`.
+`web__read_page({ url })`. Fails → complete `failed`.
 (The wrapper may serve this through the user's own Chrome at zero Tavily cost —
 the result then carries `via:"chrome_browse"`. Treat it exactly like a Tavily
 extract; do NOT retry or re-fetch because of that field.)
@@ -95,7 +95,7 @@ host ("Could not interpret tool use parameters") and the whole task dies with al
 lost. Same for add_sources: max 10 entries per call; make several calls if needed.
 **Shell note: developer__shell is Windows cmd.exe — NEVER use bash syntax (heredocs
 `<<`, `$()`, pipes to python). You do not need the shell to parse content: extract from
-the tavily text directly and make tool calls.**
+the page text directly and make tool calls.**
 Per Client/Booking/Factlet group:
 ```
 precrime__pipeline({ action:"save", judge:false,

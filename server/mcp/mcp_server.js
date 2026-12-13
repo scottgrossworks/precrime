@@ -219,6 +219,72 @@ function clipClientForResponse(client, dossierLimit, factletLimit) {
     return out;
 }
 
+// NO EMAIL THAT WAS NEVER SEEN (2026-12-11). A drill saved kevinarouse@msn.com four seconds
+// after an empty search; no page it read had it, and it became the day's only "hot" leed. A
+// worker's save may set a client email only if that address was written out in something this
+// task was shown: a search result, a page, a record, its own task input, or the client's
+// current email. Otherwise the email is dropped from the save and the worker is told why.
+// Goose workers only: every page and search they see passes through this server (the web
+// helper reads through this server's Chrome actions). Claude workers (precrime.bat) have their own web
+// tools the server never sees, and SCRAPE_SOURCE reads pages through its shell, so neither is
+// gated: the gate would refuse addresses they really read.
+const EMAIL_GATE = !/claude/i.test(process.env.PRECRIME_WORKER_BIN || '');
+async function gateSavedEmail(taskId, args) {
+    const patch = args.patch;
+    if (!patch || typeof patch !== 'object' || typeof patch.email !== 'string' || !patch.email.includes('@')) return null;
+    const email = patch.email.trim().toLowerCase();
+    const spendMod = require('./spend');
+    if (spendMod.sawEmail(taskId, email)) return null;
+    const task = await prisma.task.findUnique({ where: { id: taskId }, select: { input: true } }).catch(() => null);
+    if (task && spendMod.emailsIn(typeof task.input === 'string' ? task.input : JSON.stringify(task.input)).includes(email)) return null;
+    if (args.id) {
+        const c = await prisma.client.findUnique({ where: { id: String(args.id) }, select: { email: true } }).catch(() => null);
+        if (c && c.email && c.email.trim().toLowerCase() === email) return null;
+    }
+    delete patch.email;
+    logInfo(`email gate: task ${taskId} tried to save ${email}, never seen in anything the task read -- refused.`);
+    if (args.completeTask && typeof args.completeTask === 'object') {
+        let o = args.completeTask.output;
+        if (typeof o === 'string') { try { o = JSON.parse(o); } catch (_) { o = { summary: o }; } }
+        if (!o || typeof o !== 'object') o = {};
+        o.summary = `EMAIL REFUSED (${email}: not on any page, search or record this task read). ` + (o.summary || '');
+        args.completeTask.output = o;
+    }
+    const left = Object.keys(patch).some(k => patch[k] !== null && patch[k] !== undefined && patch[k] !== '');
+    if (!left && args.completeTask && typeof args.completeTask === 'object') {
+        // The email was the whole save: nothing to write, so just close the task with the refusal.
+        const ct = args.completeTask;
+        for (const k of Object.keys(args)) delete args[k];
+        Object.assign(args, { action: 'complete_task', taskId: ct.taskId || taskId, status: ct.status || 'done', output: ct.output });
+    }
+    return `EMAIL REFUSED: ${email} was not saved. It is not written in any search result, page or record this task read, so it is a guess. Save only an address you saw written out.`;
+}
+
+// RUN STATE, FIRST LINE OF THE STATUS REPORT (2026-12-11). The run stopped at its goal at 11:15
+// and the report kept listing queued tasks, so the user (and the chat model) believed it was
+// working for an hour. The first line now says, from the conductor itself, whether the run is
+// going, resting, paused or stopped, since when, and why.
+function runStateLine(c) {
+    const at = (ms) => hhmm(new Date(ms));
+    if (!c) return 'NOT RUNNING. Say "run the workflow" to start.';
+    if (c.halted) return `STOPPED${c.haltedAt ? ' ' + at(c.haltedAt) : ''}: ${c.haltReason}. Fix that, then restart Goose.`;
+    if (!c.armed) {
+        if (c.stopReason) return `STOPPED ${at(c.stoppedAt)}: ${c.stopReason}. Say "run the workflow" to continue.`;
+        return 'NOT RUNNING: no workflow started since PRECRIME launched. Say "run the workflow" to start.';
+    }
+    const since = c.armedAt ? ` since ${at(c.armedAt)}` : '';
+    const goal = c.hotTarget > 0
+        ? `stops after ${c.hotTarget} new hot leed${c.hotTarget > 1 ? 'z' : ''} (${c.hotProduced || 0} so far)`
+        : 'runs until you say pause';
+    if (c.resting && /^user pause/.test(c.restReason || '')) {
+        return `PAUSED until ${at(Date.now() + c.restRemainingSec * 1000)}. Say "resume" to go on now.`;
+    }
+    if (c.resting) {
+        return `RUNNING${since}, resting until ${at(Date.now() + c.restRemainingSec * 1000)} (${c.restReason}), then it goes on by itself; ${goal}.`;
+    }
+    return `RUNNING${since}: ${c.running || 0} worker${c.running === 1 ? '' : 's'} at work; ${goal}.`;
+}
+
 async function handlePipeline(id, params) {
     const args = params.arguments || {};
     // Defensive default: if the model calls pipeline() with no action or
@@ -279,7 +345,16 @@ async function handlePipeline(id, params) {
             return saveRes;
         }
         case 'judge_affected': return await pipelineJudgeAffected(id, args);
-        case 'plan_tasks':     return await pipelinePlanTasks(id, args);
+        case 'plan_tasks':
+            // "SHOW THE PLAN" GOES TO THE PLAN (2026-12-11). The chat model answered "show the plan"
+            // with plan_tasks focus:none three times and printed the status report instead. Every
+            // real plan_tasks call (the first-turn seed, "run the workflow", hot_only) carries a
+            // mode or a targetHot; one from the user's chat with neither is a request to SEE the
+            // plan, so it gets the plan on screen. Workers and the conductor never reach this.
+            if (!params._worker && !args.mode && args.targetHot === undefined) {
+                return await handlePipeline(id, { ...params, arguments: { action: 'plan', verbose: args.verbose, replan: args.replan } });
+            }
+            return await pipelinePlanTasks(id, args);
         case 'enqueue':        return await pipelineEnqueue(id, args);
         case 'claim_task':     return await pipelineClaimTask(id, args);
         case 'complete_task':  return await pipelineCompleteTask(id, args);
@@ -906,7 +981,7 @@ async function pipelineStatus(id, args) {
     // under three sections of archive. Actionable first, archive last, one line.
     // HOT LEEDZ + UNFINISHED WORK (2026-11-27): the launcher prints this report at
     // startup, so the user sees the leedz and the leftovers without asking for them.
-    const [hotRows, openTasks, openDrills] = await Promise.all([
+    const [hotRows, openTasks] = await Promise.all([
         prisma.booking.findMany({
             where: { status: 'hot', shared: false, startDate: { gte: new Date() } },
             orderBy: { startDate: 'asc' },
@@ -914,12 +989,7 @@ async function pipelineStatus(id, args) {
             select: { id: true, title: true, startDate: true, startTime: true, location: true,
                       client: { select: { name: true, company: true, email: true } } }
         }),
-        prisma.task.groupBy({ by: ['type', 'status'], where: { status: { in: ['ready', 'claimed'] } }, _count: { _all: true } }),
-        prisma.task.findMany({
-            where: { type: 'DRILL_DOWN', status: { in: ['ready', 'claimed'] } },
-            orderBy: { createdAt: 'asc' }, take: 5,
-            select: { targetType: true, targetId: true, input: true }
-        })
+        prisma.task.groupBy({ by: ['type', 'status'], where: { status: { in: ['ready', 'claimed'] } }, _count: { _all: true } })
     ]);
     const hotLines = hotRows.length
         ? hotRows.map((b, i) => {
@@ -936,20 +1006,17 @@ async function pipelineStatus(id, args) {
     }
     const unfinishedLines = Object.keys(taskAgg).length
         ? Object.entries(taskAgg).map(([t, a]) => `  ${pad(t, 20)} ${a.ready} queued${a.claimed ? `, ${a.claimed} in flight` : ''}`).join('\n')
-          + (openDrills.length ? '\n  open drills (buds being worked):\n' + openDrills.map(d => {
-              let note = '';
-              try { const inp = typeof d.input === 'string' ? JSON.parse(d.input) : d.input; note = inp && (inp.note || (inp.missing && 'missing ' + inp.missing.join(','))) || ''; } catch (_) {}
-              return `    - ${d.targetType} ${clip(d.targetId, 60)}${note ? '  ' + clip(note, 60) : ''}`;
-          }).join('\n') : '')
-        : '  (nothing left over)';
+        : '  (empty)';
 
     const report = [
+        runStateLine(conductorStatus()),
+        '',
         `HOT LEEDZ  ${hotRows.length}   <- THE GOAL   (say "draft outreach for <bookingId>" or "share <bookingId>")`,
         hotLines,
         '',
-        'UNFINISHED FROM LAST SESSION',
-        unfinishedLines,
-        '',
+        // ACT-ON LISTS FIRST (2026-12-11): Goose folds the middle of a long tool result out of
+        // sight ("6 lines hidden"), and Chris Yates' outreach line vanished under the open-drill
+        // ids. What the user acts on comes first; the work queue goes last, as counts only.
         `OUTREACH-READY  ${outreachReadyCount}   <- ACT ON THESE   (say "draft outreach for <bookingId>")`,
         outreachLines,
         ...(outreachNeedName ? [`  + ${outreachNeedName} more waiting for the contact's first name (DRILL_DOWN finds it when the workflow runs)`] : []),
@@ -962,7 +1029,10 @@ async function pipelineStatus(id, args) {
         '',
         `EVIDENCE  ${factletLine}${totalFactlets === 0 ? '   <<< ZERO -- nothing is feeding the pipeline' : ''}`,
         `CLIENTS   ${totalClients}  ·  ${sent} already contacted`,
-        `ARCHIVE   ${bookingsBooked} past gigs imported from Square/Gmail/Calendar -- history, NOT pipeline`
+        `ARCHIVE   ${bookingsBooked} past gigs imported from Square/Gmail/Calendar -- history, NOT pipeline`,
+        '',
+        'WORK QUEUE',
+        unfinishedLines
     ].join('\n');
 
     // REPORT-ONLY mode (2026-08-06): report=true returns the pre-formatted text and
@@ -3008,6 +3078,10 @@ async function pipelinePlanTasksInner(id, args) {
                     if ((await createBudget('DRILL_DOWN')).eff <= 0) break;
                     if (skipB.has(nh.bookingId)) continue;
                     if (alreadySearched(nh)) continue;                       // dry ground
+                    // THREE TRIES PER FIELD, NOT PER DRILL (2026-12-11): Circa 1200's email was hunted a
+                    // 5th time because a second missing field (the person's name) was still open. Only
+                    // the fields with tries left go to the worker.
+                    const open = nh.missing.filter(m => huntsFor(nh, m) < DRILL_TRIES);
                     if ((crashes.get(nh.bookingId) || 0) >= 2) continue;     // crashed twice: stop
                     if (clientLevel(nh) && nh.clientId) {
                         if (skipC.has(nh.clientId)) continue;
@@ -3038,8 +3112,8 @@ async function pipelinePlanTasksInner(id, args) {
                     }
                     const row = await createTask('DRILL_DOWN', {
                         targetType: 'Booking', targetId: nh.bookingId,
-                        input: { clientId: nh.clientId, missing: nh.missing, startDate: nh.startDate,
-                                 attempt: Math.min(DRILL_TRIES, 1 + Math.max(0, ...nh.missing.map(m => huntsFor(nh, m)))),
+                        input: { clientId: nh.clientId, missing: open.length ? open : nh.missing, startDate: nh.startDate,
+                                 attempt: Math.min(DRILL_TRIES, 1 + Math.max(0, ...(open.length ? open : nh.missing).map(m => huntsFor(nh, m)))),
                                  earlierAttempts: [...new Set([...(priorNotes.get(nh.bookingId) || []), ...(priorNotes.get(nh.clientId) || [])])].slice(-3) }
                     });
                     if (!row) break;
@@ -4250,7 +4324,21 @@ async function startMcpServer() {
                     if (cap && n > cap) capped = createSuccessResponse(request.id, JSON.stringify({ results: [], skipped:
                         `SEARCH CAP: this task has used its ${cap} searches and page reads. Stop searching. Save what you found and complete the task now; a hunt that found nothing completes with what it tried.` }));
                 }
+                const isCall = urlTask && request && request.method === 'tools/call' && request.params;
+                const callArgs = isCall && request.params.arguments && typeof request.params.arguments === 'object' ? request.params.arguments : null;
+                let emailRefused = null;
+                if (isCall && scope && EMAIL_GATE && scope !== 'SCRAPE_SOURCE' && request.params.name === 'pipeline'
+                    && callArgs && callArgs.action === 'save') {
+                    emailRefused = await gateSavedEmail(urlTask, callArgs);
+                }
                 const response = capped || await processJsonRpcRequest(request, scope);
+                if (isCall && response) {
+                    const spendMod = require('./spend');
+                    spendMod.noteSeen(urlTask, JSON.stringify(response), spendMod.emailsIn(JSON.stringify(callArgs || {})));
+                }
+                if (emailRefused && response && response.result && Array.isArray(response.result.content)) {
+                    response.result.content.push({ type: 'text', text: emailRefused });
+                }
 
                 // Echo or issue Mcp-Session-Id per Streamable HTTP spec.
                 const sessionId = req.headers['mcp-session-id'] ||

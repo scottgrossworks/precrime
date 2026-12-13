@@ -239,13 +239,14 @@ function createFindHandlers(deps) {
         // gigs; table:true forces it for any list. Worker lookups (hot/brewing/search by id)
         // keep the JSON they read.
         if (!filters.id && (where.status === 'booked' || args.table === true)) {
-            const tblLimit = Math.min(Math.max(1, parseInt(args.limit, 10) || 200), 200);
+            const tblLimit = Math.min(Math.max(1, parseInt(args.limit, 10) || 200), 1000);
             const offset = Math.max(0, parseInt(args.offset, 10) || 0);
             const totalMatched = await prisma.booking.count({ where });
             const ordered = await prisma.booking.findMany({
                 where, orderBy: [{ startDate: { sort: 'asc', nulls: 'last' } }, { id: 'asc' }], take: tblLimit, skip: offset,
                 include: { client: { select: { id: true, name: true, company: true, email: true, phone: true, segment: true } } }
             });
+            if (args.compact === true) return createSuccessResponse(id, compactPastClients(ordered, totalMatched, offset));
             return createUserVisibleResponse(id, await numberedTable(ordered, totalMatched, offset, remember));
         }
 
@@ -280,7 +281,7 @@ function createFindHandlers(deps) {
                 const mail = !c.email || !String(c.email).includes('@') ? 'no email'
                     : (s.sentAt || s.draftStatus === 'sent') ? `contacted ${s.sentAt ? new Date(s.sentAt).toISOString().slice(0, 10) : ''}`.trim()
                     : 'ready';
-                return `| ${r.row} | ${r.startDate ? new Date(r.startDate).toISOString().slice(0, 10) : ''} | ${cut(c.name, 28)} | ${cut(r.title, 44)} | ${mail} | ${r.id} | ${r.clientId || ''} |`;
+                return `| ${r.row} | ${r.startDate ? new Date(r.startDate).toISOString().slice(0, 10) : ''} | ${cut(c.company && c.company !== c.name ? `${c.name || ""} (${c.company})` : c.name, 48)} | ${cut(r.title, 44)} | ${mail} | ${r.id} | ${r.clientId || ''} |`;
             });
             // Remember row -> bookingId so "draft rows 6-10" resolves on the SERVER (mcp_server
             // DRAFT_OUTREACH), never by the chat model re-reading the table.
@@ -295,6 +296,27 @@ function createFindHandlers(deps) {
             // Table only: the old 58KB JSON dump is what made the model build its own,
             // shorter, wrong table. Details of any row: find bookings filters.id.
             return table;
+    }
+
+    // COMPACT (2026-12-13): the chat's research read of every past client. One line per client
+    // (latest booking), the real email, no ids, not remembered for row-number drafting. The full
+    // 7-column table of all 519 bookings filled the chat model's context and it quit early.
+    function compactPastClients(ordered, totalMatched, offset) {
+        const cut = (v, n) => { v = String(v || '').replace(/\s+/g, ' ').replace(/\|/g, '/').trim(); return v.length > n ? v.slice(0, n - 1) + '…' : v; };
+        const byClient = new Map();
+        for (const r of ordered) {
+            const k = r.clientId || r.id;
+            const prev = byClient.get(k);
+            if (!prev || (r.startDate && (!prev.startDate || r.startDate > prev.startDate))) byClient.set(k, r);
+        }
+        const lines = [...byClient.values()].map(r => {
+            const c = r.client || {};
+            const who = c.company && c.company !== c.name ? `${c.name || ''} (${c.company})` : (c.name || '');
+            return `${r.startDate ? new Date(r.startDate).toISOString().slice(0, 10) : ''} | ${cut(who, 60)} | ${cut(r.title, 50)} | ${c.email || ''}`;
+        });
+        const last = offset + ordered.length;
+        const tail = totalMatched > last ? `\n${totalMatched} bookings match; read the rest with offset=${last}.` : '';
+        return `PAST CLIENTS (${lines.length}, one line each, latest booking): date | client (organization) | event | email\n${lines.join('\n')}${tail}`;
     }
 
     async function findFactlets(id, args) {

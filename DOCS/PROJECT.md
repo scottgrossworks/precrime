@@ -286,6 +286,44 @@ angle: 1 the org's own site, 2 the decision-maker by name, 3 the event listing a
 organizer's posts, never repeating a search an earlier attempt made. Replaces the 2026-12-10
 one-try rule. Crashed drills do not count; 2 crashes stop it. Seed stubs and Square
 re-engagement rows stay out (no real event behind them; sourceUrl gate).
+The limit is per field: a drill carries only the fields that still have tries left (Circa 1200's
+email was hunted a 5th time because its name field was still open).
+
+**Run state is the status report's first line (2026-12-11).** From the conductor itself:
+`NOT RUNNING`, `RUNNING since HH:MM` (workers at work, goal or "runs until you say pause"),
+`PAUSED until`, resting until (pacing breather, goes on by itself), or `STOPPED HH:MM: <why>`
+(goal reached, you quit, credits exhausted). The run stopped at its goal at 11:15 on Dec 11 and the
+report said nothing for an hour.
+
+**Chrome only, no Tavily (2026-12-13).** tools/tavily_lean_mcp.py (extension `web`) serves
+`web_search` and `read_page` through the user's Chrome via this server. When Chrome fails the
+call returns "skipped" and the worker moves on; there is no paid fallback. Old names
+tavily_search / tavily_extract still work.
+
+**The chat does research itself (2026-12-13).** goose.bat loads the chat instructions from
+goose_chat_prompt.md (a cmd `set` line broke on a quoted word and the chat silently ran on the
+headless prompt). Rule R: a request to find or list organizations or contacts is done in the chat:
+every past client read by meaning (find bookings status:booked limit:1000 compact:true, one
+line per client with the email), then client searches,
+then web_search / read_page, save each client, write the list file the user names, keep going
+until the area is covered. Each row goes into the list file as soon as it is found. The Goose
+"Context: N%" line is not a reason to stop (GOOSE_AUTO_COMPACT_THRESHOLD 0.8 compacts the chat).
+Chat model: llm.model = anthropic/claude-haiku-5.5.
+
+**No email that was never seen (2026-12-11).** A goose worker's save may set a client email only
+if that address was written out in something the task was shown: a search result, a page, a record,
+its task input, or the client's current email (spend.js keeps the per-task set; every search and
+page read goes through this server's Chrome actions). "name [at] domain [dot] com" counts; a search FOR an
+address does not. Otherwise the email is dropped, the worker is told, and the task summary starts
+"EMAIL REFUSED". Not applied to Claude workers or SCRAPE_SOURCE (they read pages the server never
+sees). Cause: kevinarouse@msn.com, saved 4 seconds after an empty search.
+
+**No number = continuous.** "run the workflow" with no number sends targetHot=0 (runs until the
+user says pause); menu [1] does the same. A number still stops after that many new hot leedz.
+
+**"Show the plan" shows the plan.** A chat plan_tasks call with no mode and no targetHot is a
+request to see the plan and returns `action=plan` (the chat model answered "show the plan" with
+plan_tasks focus:none, which re-armed the conductor and printed the status report instead).
 
 **Ignore from chat.** "ignore <name>", or "<client> is not interested / will never hire me"
 (PRECRIME_SYS rule (l)) = `action=ignore`: written to DOCS/BLACKLIST.md for good, merged live into
@@ -317,7 +355,7 @@ other bookings could still be drilled and enriched; ignore stops that spend.
 - **A hard cap per hunt.** `workerManifest.js` `maxTurns` (EVENT_HUNT, DRILL_DOWN,
   MINE_REASON: 20) is passed to the worker as `--max-turns` (goose and claude), a hard limit
   on its LLM calls. `maxSearches` (EVENT_HUNT, DRILL_DOWN: 8) counts every web search and page
-  read the task makes, including those through the tavily wrapper (it is given the task id);
+  read the task makes, including those through the web helper (it is given the task id);
   the 9th is refused with "SEARCH CAP: save what you found and complete".
 - **Early stop.** `event-hunt.md`: after 4 searches with nothing dated inside the target dates
   and area, the angle is dry; the hunter completes at once. Dry results go back to the

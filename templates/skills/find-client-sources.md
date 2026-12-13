@@ -16,8 +16,8 @@ tools advertised to you exist.
 
 ## HARD RULE: SEARCH ONLY, NEVER EXTRACT
 
-This worker is **snippet-first**. `tavily_search` already returns a relevance-scored
-snippet for every hit — that snippet IS the source summary. Do NOT call `tavily_extract`
+This worker is **snippet-first**. `web_search` already returns a relevance-scored
+snippet for every hit — that snippet IS the source summary. Do NOT call `read_page`
 here. Per-URL extract is the single largest Tavily credit sink, and the ENRICH_CLIENT
 worker folds these snippets into the dossier without needing full page text. The wrapper
 enforces this (an extract call from a FIND worker is refused for 0 credits), so extracting
@@ -42,8 +42,8 @@ language:
 - `"<company/name>" event OR booking OR festival OR fundraiser` (buying occasions)
 - `"<company/name>" contact OR director OR coordinator` (decision-maker)
 
-Run `tavily__tavily_search` per query (basic depth; the wrapper clamps to basic anyway).
-Tavily unavailable → complete `cancelled` `tavily_unavailable`, stop. From the combined
+Run `web__web_search` per query (basic depth; the wrapper clamps to basic anyway).
+Search unavailable → complete `cancelled` `search_unavailable`, stop. From the combined
 results pick the top 3–5 on-topic hits (prefer official site, event pages, news,
 directories; skip social login walls).
 
@@ -71,5 +71,5 @@ Never write `dossier`, `Booking.status`, factlets, or bookings. After this call 
 ## Step 5 — Completion for the no-save paths only
 Only when there is no save to fold into:
 - **Nothing usable** (no hits found): `precrime__pipeline({ action:"complete_task", taskId, status:"done", output:{ clientIds:[clientId], bookingIds:[], factletIds:[], sourceIds:[], summary:"no sources found", needsJudge:false }})`
-- **Failure / no Tavily**: `precrime__pipeline({ action:"complete_task", taskId, status:"failed"|"cancelled", error:"<tavily_unavailable|client_missing|tool_error>", output:{ clientIds:[clientId], bookingIds:[], factletIds:[], sourceIds:[], summary:"FIND_CLIENT_SOURCES failed for <clientId>: <reason>.", needsJudge:false }})`
+- **Failure / no search**: `precrime__pipeline({ action:"complete_task", taskId, status:"failed"|"cancelled", error:"<search_unavailable|client_missing|tool_error>", output:{ clientIds:[clientId], bookingIds:[], factletIds:[], sourceIds:[], summary:"FIND_CLIENT_SOURCES failed for <clientId>: <reason>.", needsJudge:false }})`
 Never leave a claimed task open. Then STOP.

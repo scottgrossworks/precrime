@@ -133,7 +133,7 @@ function recipeExtLines(taskType, browserChannel, taskId) {
     ];
     const developer = ['  - type: builtin', '    name: developer'];
     const tavily = [
-        '  - type: stdio', '    name: tavily', '    cmd: python',
+        '  - type: stdio', '    name: web', '    cmd: python',
         `    args: ["${_TAVILY_ARG}"${taskId ? `, "--scope=${taskType}", "--task=${taskId}"` : ''}]`, '    timeout: 60',
     ];
     const rss = [
@@ -170,7 +170,7 @@ function claudeMcpConfig(taskType, browserChannel, taskId) {
         rss:    { command: 'node', args: [_RSS_ARG] },
         chrome: { type: 'http', url: 'http://127.0.0.1:12306/mcp' }
     };
-    const NAMES = { tavily: 'tavily', rss: 'precrime-rss', chrome: 'chrome' };
+    const NAMES = { tavily: 'web', rss: 'precrime-rss', chrome: 'chrome' };
     const m = WORKER_MANIFEST[taskType];
     const names = (browserChannel && taskType === 'SCRAPE_SOURCE' && m && m.browser)
         ? m.browser.extensions
@@ -247,11 +247,17 @@ let armed = false;
 // The check is a plain integer compare in Node — zero LLM tokens, no supervisory model loop.
 let hotTarget = 0;
 let hotProduced = 0;
+// RUN STATE ON SCREEN (2026-12-11): the run stopped at its goal at 11:15 and the status report
+// said nothing, so an hour passed with the user believing it was working. When the run started,
+// and when and why it stopped, are kept here; the status report's first line prints them.
+let armedAt = 0;
+let stoppedAt = 0;
+let stopReason = null;
 // Live status reporter for work_status. Reassigned inside startConductor (where it can see the
 // loop's active map + rest/halt scalars). conductorStatus() reads it. The conductor runs IN the
 // MCP server process, so the orchestrator just calls precrime__pipeline({action:"work_status"})
 // -- no stdin/IPC. Default (before start) says so.
-let _reportStatus = () => ({ started: false, note: 'conductor not started' });
+let _reportStatus = () => ({ started: false, armed, armedAt, stoppedAt, stopReason, note: 'conductor not started' });
 function conductorStatus() { return _reportStatus(); }
 // USER PAUSE LEVER (2026-07-20): pipeline pause/resume rides the SAME soft-rest
 // mechanism as the pacing/rate-limit breathers. minutes > 0 pauses (in-flight
@@ -279,6 +285,7 @@ function armConductor(opts) {
         return;
     }
     armed = true;
+    armedAt = Date.now(); stoppedAt = 0; stopReason = null;
     console.error(`[conductor] ARMED — goal: ${hotTarget ? `${hotTarget} new hot leed(s), then stop` : 'continuous'} — claiming & dispatching tasks`);
 }
 function isArmed() { return armed; }
@@ -374,6 +381,7 @@ async function conductorLoop(cfg, hooks) {
     //     run paces its spend across work/rest cycles instead of halting and waiting for a
     //     human to restart it. In-flight workers always finish first (event-driven cleanup).
     let haltReason = null;
+    let haltedAt = 0;
     let haltLogged = false;
     let restReason = null;      // set while paused for a pacing rest; cleared on resume
     let restUntil = 0;          // epoch ms the current rest ends
@@ -397,6 +405,7 @@ async function conductorLoop(cfg, hooks) {
         halted: !!haltReason,
         haltReason: haltReason || null,
         hotProduced, hotTarget,
+        armedAt, stoppedAt, stopReason, haltedAt,
     });
     let firstSpawnAt = 0;       // start of the current work window (reset after each rest)
     const maxWorkersPerRun = Number.isFinite(w.maxWorkersPerRun) ? w.maxWorkersPerRun : 150;
@@ -419,6 +428,7 @@ async function conductorLoop(cfg, hooks) {
         return { ok: true, paused: false, resumed: wasResting };
     };
     _stopControl = () => {
+        if (armed) { stoppedAt = Date.now(); stopReason = 'you quit the run'; }
         armed = false;
         const ids = [];
         for (const [taskId, a] of active.entries()) {
@@ -583,6 +593,8 @@ async function conductorLoop(cfg, hooks) {
                             // workers finish. Fixes the permanent-freeze bug: hitting the goal used
                             // to freeze the conductor for the life of the process.
                             console.error(`[conductor] GOAL REACHED — produced ${hotProduced} new hot leed(s) (goal ${hotTarget}); going dormant. RUN_WORKFLOW again to continue.`);
+                            stoppedAt = Date.now();
+                            stopReason = `goal of ${hotTarget} new hot leed${hotTarget > 1 ? 'z' : ''} reached`;
                             armed = false;
                             hotTarget = 0;
                             hotProduced = 0;
@@ -829,6 +841,7 @@ async function conductorLoop(cfg, hooks) {
                     // worker will do the same, so trip the breaker instead of spawning more.
                     if (!haltReason && CREDIT_EXHAUSTED_RE.test(outTail)) {
                         haltReason = 'openrouter credits/quota exhausted (LLM 403 key limit)';
+                        haltedAt = Date.now();
                     }
                     // Per-minute rate limit: soft-rest instead of spawning more workers into
                     // the same closed rpm window (2026-07-19: tencent/hy3:free 50rpm produced
@@ -838,6 +851,7 @@ async function conductorLoop(cfg, hooks) {
                     // per minute on failures that never ran. HALT until restart instead.
                     if (!haltReason && /free-models-per-day/i.test(outTail)) {
                         haltReason = 'free_model_daily_cap (OpenRouter free-models-per-day; resets 00:00 UTC, or set llm.models.worker to a paid model)';
+                        haltedAt = Date.now();
                         haltLogged = false;
                     }
                     if (!haltReason && !restReason && RATE_LIMIT_RE.test(outTail)) {

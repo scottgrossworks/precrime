@@ -100,11 +100,11 @@ extensions:
     display_name: Summarize
     bundled: true
     available_tools: []
-  tavily:
+  web:
     enabled: true
     type: stdio
-    name: tavily
-    description: Tavily wrapper that trims response bloat (50-86% smaller). Tools tavily_search and tavily_extract.
+    name: web
+    description: Web search and page reading through the user's own Chrome. Tools web_search and read_page.
     cmd: python
     args:
     - __PROJECT_ROOT__\tools\tavily_lean_mcp.py
@@ -115,7 +115,7 @@ extensions:
     available_tools: []
   # NO chrome extension here (2026-07-19): the :12306 bridge is single-client and
   # the PIPELINE owns it -- background fb/ig SCRAPE workers, conductor-serialized.
-  # The orchestrator uses tavily for lookups.
+  # The chat uses web_search / read_page (Chrome, through the pipeline server) for lookups.
   precrime:
     enabled: true
     type: streamable_http
@@ -159,3 +159,7 @@ GOOSE_PROVIDER: openrouter
 GOOSE_MODEL: __GOOSE_MODEL__
 GOOSE_TELEMETRY_ENABLED: false
 GOOSE_MODE: auto
+# Auto-summarize (2026-12-13): goose compacts the chat when it reaches 80% of the context limit
+# (goose default, set here so it is visible). The chat model sees a "Context: N%" line each
+# turn; goose_chat_prompt.md tells it that line is never a reason to stop.
+GOOSE_AUTO_COMPACT_THRESHOLD: 0.8

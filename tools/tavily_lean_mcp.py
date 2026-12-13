@@ -1,20 +1,13 @@
 """
-TAVILY_LEAN_MCP -- stdio MCP server that wraps Tavily and trims response bloat.
+WEB -- stdio MCP server: web search and page reading, both through the user's own Chrome
+(the pipeline server's Chrome bridge on :12306, reached via its :5179 web_search/browse
+actions). CHROME ONLY since 2026-12-13: Tavily is not called at all.
 
-Exposes two tools (matching the legacy tavily-prefix pattern so skill files using
-`tavily__tavily_search` and `tavily__tavily_extract` continue to work):
+  web_search  { query, max_results? }
+  read_page   { url, query_hint?, mode? }
 
-  tavily_search   { query, max_results?, search_depth?, include_answer? }
-  tavily_extract  { url, query_hint?, mode? }
-
-Both go through tools/tavily_lean.py. Search returns compact snippets. Extract
-defaults to cleaned full text plus assistive candidates (emails, phones, URLs,
-heading/card-like lines) so the LLM can do strict semantic extraction without
-adding another MCP server.
-
-JSON-RPC over stdio. Same protocol as mcp_server_v2.js. No SDK required.
-
-Register in goose config.yaml as extension `tavily` (stdio type).
+The old names tavily_search / tavily_extract still work (aliases). Results are trimmed by
+tools/tavily_lean.py (snippets, emails, phones). Registered as extension `web`.
 """
 
 import json
@@ -32,7 +25,7 @@ from pathlib import Path
 THIS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(THIS_DIR))
 
-from tavily_lean import search_lean, extract_lean, lean_from_page_text, pick_relevant_snippets, EMAIL_RE, PHONE_RE  # noqa: E402
+from tavily_lean import lean_from_page_text, pick_relevant_snippets, EMAIL_RE, PHONE_RE  # noqa: E402
 
 # Append-only call log so you can tail and confirm the wrapper is active.
 CALL_LOG = THIS_DIR.parent / "logs" / "tavily_lean.log"
@@ -129,7 +122,7 @@ def _browse_via_chrome(url: str):
     text = inner.get("text") or ""
     if len(text.strip()) < 200:
         # Near-empty render (JS wall, interstitial). Tavily's fetcher may do better.
-        log(f"browse-first: thin render ({len(text.strip())} chars); tavily fallback | {url[:120]}")
+        log(f"read_page: thin render ({len(text.strip())} chars) | {url[:120]}")
         return None
     return text
 
@@ -222,11 +215,15 @@ def _find_client_sources_worker() -> bool:
 _TASK_TYPE = (os.environ.get("PRECRIME_TASK_TYPE") or "").strip()
 _SEARCH_CAP = {"DRILL_DOWN": 6, "DRILL_CONTAINER": 6}.get(_TASK_TYPE, 10)
 _EXTRACT_CAP = {"DRILL_DOWN": 4, "DRILL_CONTAINER": 4}.get(_TASK_TYPE, 8)
-_used = {"tavily_search": 0, "tavily_extract": 0}
+_used = {"web_search": 0, "read_page": 0}
+_IS_WORKER = bool(_TASK_TYPE or _TASK_ARGS.get("task") or os.environ.get("PRECRIME_TASK_ID"))
+# CHROME ONLY (2026-12-13): the tools were renamed from tavily_search / tavily_extract; the old
+# names still work so any skill or model that uses them lands on the same Chrome path.
+_ALIASES = {"tavily_search": "web_search", "tavily_extract": "read_page"}
 
 
 def _over_budget(name):
-    cap = _SEARCH_CAP if name == "tavily_search" else _EXTRACT_CAP
+    cap = _SEARCH_CAP if name == "web_search" else _EXTRACT_CAP
     _used[name] += 1
     if _used[name] <= cap:
         return None
@@ -252,7 +249,7 @@ def handle_initialize(req_id):
         {
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "tavily-lean", "version": "1.0.0"},
+            "serverInfo": {"name": "web", "version": "2.0.0"},
         },
     )
 
@@ -263,13 +260,11 @@ def handle_tools_list(req_id):
         {
             "tools": [
                 {
-                    "name": "tavily_search",
+                    "name": "web_search",
                     "description": (
-                        "Web search via Tavily, with response bloat trimmed before return. "
-                        "Returns query, optional direct answer, and up to max_results hits "
-                        "with relevance-scored snippets and any extracted emails/phones. "
-                        "Roughly 50% smaller than raw tavily_search output, preserving the "
-                        "useful signal. Default max_results=5, search_depth=basic."
+                        "Web search through the user's own Chrome. Returns up to max_results "
+                        "hits with relevance-scored snippets and any emails/phones written on "
+                        "them. Default max_results=5."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -294,9 +289,9 @@ def handle_tools_list(req_id):
                     },
                 },
                 {
-                    "name": "tavily_extract",
+                    "name": "read_page",
                     "description": (
-                        "Extract content from a single URL via Tavily. Default mode='full' "
+                        "Read one page through the user's own Chrome. Default mode='full' "
                         "returns cleaned page content, length-capped (markdown image syntax and "
                         "link URLs stripped, structure preserved) plus candidates: obvious emails, "
                         "phones, outbound URLs, and heading/card-like lines. The candidates are "
@@ -305,10 +300,7 @@ def handle_tools_list(req_id):
                         "exhibitor rosters, contact directories -- anywhere structured names "
                         "matter. mode='snippet' returns only 5 relevance-scored sentences "
                         "(~800 chars), useful for teasing a long article but destructive for "
-                        "list pages -- do not use for vendor extraction. NOTE: when the "
-                        "pipeline's Chrome bridge is available the fetch is transparently "
-                        "served through the user's own logged-in Chrome at zero Tavily cost "
-                        "(result carries via='chrome_browse'); treat the result identically."
+                        "list pages -- do not use for vendor extraction."
                     ),
                     "inputSchema": {
                         "type": "object",
@@ -334,17 +326,20 @@ def handle_tools_list(req_id):
 
 def handle_tools_call(req_id, params):
     name = params.get("name")
+    name = _ALIASES.get(name, name)
     args = params.get("arguments") or {}
 
     try:
-        if name in _used:
+        # The cap is per background TASK. The user's chat (no task type, no task id) has no cap:
+        # the 10-search cap stopped Scott's list research on 2026-12-13 ("search budget used up").
+        if name in _used and _IS_WORKER:
             spent = _over_budget(name)
             if spent:
                 return ok(req_id, {"content": [{"type": "text", "text": json.dumps(spent, separators=(",", ":"))}]})
-        if name == "tavily_search":
+        if name == "web_search":
             query = args.get("query")
             if not query:
-                return err(req_id, -32602, "tavily_search requires 'query'")
+                return err(req_id, -32602, "web_search requires 'query'")
             # CREDIT GUARD (#6): a cuid-shaped token (Prisma DB id like
             # cmr1nswvb004gmzof0qmxmbbo) in a web search is ALWAYS worker confusion --
             # the public web has never heard of our row ids. Refuse at 0 credits.
@@ -361,30 +356,18 @@ def handle_tools_call(req_id, params):
             if result is not None:
                 call_log("chrome_search", query, result.get("stats", {}))
                 return ok(req_id, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, separators=(",", ":"))}]})
-            log(f"chrome-search unavailable -> tavily fallback | {query[:120]}")
-            result = search_lean(
-                query=query,
-                # Clamp: a worker asking for 10-20 hits multiplies the payload (re-billed on
-                # every later turn) without adding signal past the top 5. Depth stays
-                # caller-controllable (advanced is legitimate for hard queries).
-                max_results=min(5, max(1, int(args.get("max_results", 5)))),
-                include_answer=bool(args.get("include_answer", True)),
-                # CREDIT GUARD (#4): advanced search bills 2 Tavily credits vs 1 for basic.
-                # Default-DENY advanced: a caller only gets it by passing BOTH search_depth=
-                # "advanced" AND allow_advanced=true (reserved for the DRILL_DOWN decision-maker
-                # hunt). Everything else is clamped to basic here -- enforced in code, not by
-                # skill prose the weak model ignores. Downgrades are logged to stderr.
-                search_depth=_clamp_depth(args),
-            )
-            call_log("tavily_search", query, result.get("stats", {}))
-            # Compact JSON (no indent): pretty-printing pads every search result with
-            # whitespace the worker re-pays for on each subsequent turn.
-            return ok(req_id, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, separators=(",", ":"))}]})
+            # CHROME ONLY (2026-12-13): no Tavily fallback. Tavily kept running whenever Chrome
+            # search failed (29 Tavily searches on 2026-12-12). The worker is told and moves on.
+            log(f"chrome-search unavailable, no fallback | {query[:120]}")
+            return ok(req_id, {"content": [{"type": "text", "text": json.dumps({
+                "query": query, "hits": [], "skipped": True, "reason": "chrome_search_unavailable",
+                "hint": "Search through Chrome failed (Chrome busy, closed or blocked). Try a different query or read a known page.",
+            }, ensure_ascii=False, separators=(",", ":"))}]})
 
-        if name == "tavily_extract":
+        if name == "read_page":
             url = args.get("url")
             if not url:
-                return err(req_id, -32602, "tavily_extract requires 'url'")
+                return err(req_id, -32602, "read_page requires 'url'")
             # CREDIT GUARD (#1b): FIND_CLIENT_SOURCES is snippet-first -- it stores the
             # search-result snippets as each source summary and never extracts (per-URL
             # extract is the dominant Tavily sink). If a FIND worker calls extract anyway,
@@ -398,31 +381,24 @@ def handle_tools_call(req_id, params):
                     "hint": "FIND_CLIENT_SOURCES is snippet-first: use the search-result snippet as the summary; do not extract.",
                     "url": url,
                 }, ensure_ascii=False, separators=(",", ":"))}]})
-            # CREDIT GUARD (#5): browse-first. Route the fetch through the user's own
-            # logged-in Chrome (pipeline `browse` -> paced/serialized/cooldown-guarded
-            # bridge). Success = same lean shape, 0 credits. Any failure falls through
-            # to the billed Tavily extract so work never stalls.
-            if BROWSE_FIRST:
-                page_text = _browse_via_chrome(url)
-                if isinstance(page_text, dict):
-                    log(f"browse-first: page refused ({page_text.get('reason')}) | {url[:120]}")
-                    return ok(req_id, {"content": [{"type": "text", "text": json.dumps(page_text, ensure_ascii=False, separators=(",", ":"))}]})
-                if page_text is not None:
-                    result = lean_from_page_text(
-                        url=url,
-                        content=page_text,
-                        query_hint=str(args.get("query_hint", "")),
-                        mode=str(args.get("mode", "full")),
-                    )
-                    log(f"browse-first: served via Chrome, saved 1 credit | {url[:120]}")
-                    call_log("browse_extract", url, result.get("stats", {}))
-                    return ok(req_id, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, separators=(",", ":"))}]})
-            result = extract_lean(
+            # CHROME ONLY (2026-12-13): every page is read through the user's Chrome; no Tavily.
+            page_text = _browse_via_chrome(url)
+            if isinstance(page_text, dict):
+                log(f"read_page: page refused ({page_text.get('reason')}) | {url[:120]}")
+                return ok(req_id, {"content": [{"type": "text", "text": json.dumps(page_text, ensure_ascii=False, separators=(",", ":"))}]})
+            if page_text is None:
+                log(f"read_page: Chrome could not read the page, no fallback | {url[:120]}")
+                return ok(req_id, {"content": [{"type": "text", "text": json.dumps({
+                    "url": url, "skipped": True, "reason": "chrome_could_not_read_page",
+                    "hint": "Chrome could not read this page (blocked, empty, or Chrome busy). Try another page.",
+                }, ensure_ascii=False, separators=(",", ":"))}]})
+            result = lean_from_page_text(
                 url=url,
+                content=page_text,
                 query_hint=str(args.get("query_hint", "")),
                 mode=str(args.get("mode", "full")),
             )
-            call_log("tavily_extract", url, result.get("stats", {}))
+            call_log("browse_extract", url, result.get("stats", {}))
             return ok(req_id, {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, separators=(",", ":"))}]})
 
         return err(req_id, -32601, f"Unknown tool: {name}")
@@ -454,7 +430,7 @@ def handle_request(req: dict):
 
 
 def main():
-    log("starting (stdio JSON-RPC, tavily lean wrapper); "
+    log("starting (stdio JSON-RPC, web: Chrome-only search and page reads); "
         f"browse-first={'ON (extracts try Chrome via :' + str(_PIPELINE_PORT) + ' first)' if BROWSE_FIRST else 'OFF'}")
     for line in sys.stdin:
         line = line.strip()

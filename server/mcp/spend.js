@@ -18,7 +18,30 @@ function countSearch(taskId) {
 }
 
 function searchesOf(taskId) { return _searches.get(taskId) || 0; }
-function forget(taskId) { _searches.delete(taskId); }
+// EMAILS A TASK HAS SEEN (2026-12-11). Every address written out in a search result, page or
+// record a worker task was shown. A drill saved kevinarouse@msn.com four seconds after an EMPTY
+// search: no page it read had it. pipeline save refuses a client email that is not in here.
+const _seen = new Map();
+function emailsIn(text) {
+    const t = String(text || '')
+        .replace(/\s*[\[({]\s*at\s*[\])}]\s*/gi, '@')
+        .replace(/\s*[\[({]\s*dot\s*[\])}]\s*/gi, '.');
+    return (t.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []).map(e => e.toLowerCase());
+}
+// exclude = emails the worker itself typed into this call (a search FOR a guessed address
+// echoes it back; that echo is not a sighting).
+function noteSeen(taskId, text, exclude) {
+    if (!taskId) return;
+    const skip = new Set(exclude || []);
+    const set = _seen.get(taskId) || new Set();
+    for (const e of emailsIn(text)) if (!skip.has(e)) set.add(e);
+    _seen.set(taskId, set);
+}
+function sawEmail(taskId, email) {
+    const set = _seen.get(taskId);
+    return !!(set && set.has(String(email || '').trim().toLowerCase()));
+}
+function forget(taskId) { _searches.delete(taskId); _seen.delete(taskId); }
 
 const SESSIONS_DB = path.join(process.env.APPDATA || '', 'Block', 'goose', 'data', 'sessions', 'sessions.db');
 
@@ -97,4 +120,4 @@ async function daySpend(model) {
     }
 }
 
-module.exports = { countSearch, searchesOf, forget, sessionSpend, spendLine, taskCost, daySpend };
+module.exports = { countSearch, searchesOf, forget, emailsIn, noteSeen, sawEmail, sessionSpend, spendLine, taskCost, daySpend };

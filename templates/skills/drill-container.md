@@ -42,7 +42,7 @@ vendors who'd want booth-draw). A niche expo with booth traffic fits; a closed B
 - **One or more relevance signals present** → continue.
 
 ## Step 3 — Research (bounded; 1–4 searches total)
-Tavily unavailable → complete `cancelled` `tavily_unavailable`, stop.
+Search unavailable → complete `cancelled` `search_unavailable`, stop.
 Find the event's OWN site/listing, then gather BOTH:
 - **A NAMED organizer** — a real person (event/vendor/market coordinator) with a DIRECT email. A
   generic inbox (`info@`, `vendors@`, `events@`) is NOT acceptable; keep digging (about/team/LinkedIn).
@@ -100,5 +100,5 @@ Rules:
 ## Step 5 — Completion for the no-save paths only
 Only when 4b did NOT run (you bailed before any save):
 - **No VALUE_PROP fit** (bailed at the Step 2 fit gate): `precrime__pipeline({ action:"complete_task", taskId, status:"done", output:{ clientIds:[], bookingIds:[containerBookingId], factletIds:[], sourceIds:[], summary:"no VALUE_PROP fit for this event", needsJudge:false }})`
-- **Tavily down / error** (bailed at Step 3): `precrime__pipeline({ action:"complete_task", taskId, status:"cancelled"|"failed", error:"<tavily_unavailable|tool_error>", output:{ clientIds:[], bookingIds:[containerBookingId], factletIds:[], sourceIds:[], summary:"container drill failed: <reason>", needsJudge:false }})`
+- **Search down / error** (bailed at Step 3): `precrime__pipeline({ action:"complete_task", taskId, status:"cancelled"|"failed", error:"<search_unavailable|tool_error>", output:{ clientIds:[], bookingIds:[containerBookingId], factletIds:[], sourceIds:[], summary:"container drill failed: <reason>", needsJudge:false }})`
 Never contact anyone. Never share. Never leave a claimed task open. Then STOP.

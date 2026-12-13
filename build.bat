@@ -82,6 +82,14 @@ if exist "%ROOT%\templates\goose.bat" (
   rmdir /s /q "%TMPPARENT%"
   exit /b 1
 )
+if exist "%ROOT%\templates\goose_chat_prompt.md" (
+  copy "%ROOT%\templates\goose_chat_prompt.md" "%STAGEDIR%\goose_chat_prompt.md" >nul
+  echo   + goose_chat_prompt.md
+) else (
+  echo FATAL: templates\goose_chat_prompt.md not found -- goose.bat loads the chat instructions from it
+  rmdir /s /q "%TMPPARENT%"
+  exit /b 1
+)
 if exist "%ROOT%\templates\goose_config.template.yaml" (
   copy "%ROOT%\templates\goose_config.template.yaml" "%STAGEDIR%\goose_config.template.yaml" >nul
   echo   + goose_config.template.yaml

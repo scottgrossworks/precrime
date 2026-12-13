@@ -53,8 +53,8 @@ the national root or another city's page. An out-of-area source poisons every do
 scrape it feeds.
 
 ## Step 3 — Search
-Run `tavily__tavily_search` per query (default depth, small count, e.g. max_results 5).
-Tavily unavailable → complete `cancelled` `tavily_unavailable`, stop. Collect candidate
+Run `web__web_search` per query (default depth, small count, e.g. max_results 5).
+Search unavailable → complete `cancelled` `search_unavailable`, stop. Collect candidate
 URLs from results (and any feed/handle URLs surfaced). Skip login walls and obvious junk.
 
 ## Step 4 — Classify channel + register (add_sources)
@@ -86,6 +86,6 @@ precrime__pipeline({ action:"complete_task", taskId, status:"done",
     summary:"Discovered <added> new source(s) across <channels> (dupes <duplicates>).", needsJudge:false }})
 ```
 Nothing usable: `status:"done"`, summary `"no new sources found"`.
-Tavily down / error: `status:"cancelled"|"failed"`, `error:"<tavily_unavailable|tool_error>"`,
+Search down / error: `status:"cancelled"|"failed"`, `error:"<search_unavailable|tool_error>"`,
 summary `"DISCOVER_SOURCES failed: <reason>."`.
 Never leave a claimed task open. Then STOP.

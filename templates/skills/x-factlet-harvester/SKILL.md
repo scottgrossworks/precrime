@@ -26,7 +26,7 @@ Interactive (the `chrome` MCP present) -- build a query by subtype, then drive l
 - `keyword`  -> the keyword phrase
 - `chrome__chrome_navigate({ url: "https://x.com/search?q=<url-encoded query>&f=live" })` then `chrome__chrome_get_web_content({ textContent: true })`.
 
-Headless (no `chrome` MCP): `tavily__tavily_extract` / search `site:x.com <query>` for the same subtype query.
+Headless (no `chrome` MCP): `web__read_page` / search `site:x.com <query>` for the same subtype query.
 
 Extract only posts within the last 30 days relevant to `DOCS/VALUE_PROP.md`:
 - Clients (sparse allowed); Factlets (BROAD -> `skills/shared/factlet-rules.md`; SPECIFIC -> `skills/shared/classify-contact.md`); Bookings (trade+date+location via `skills/shared/booking-detect.md`); New Sources (referenced X accounts/hashtags, or off-X URLs worth scraping).
