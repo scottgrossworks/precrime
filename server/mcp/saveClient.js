@@ -487,13 +487,8 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
                 });
                 clientId = created.id;
                 existing = created;
-                // Booking-at-creation: if the caller supplied no booking, seed one so this
-                // new client never becomes a bookingless zombie. The upsert loop below picks
-                // it up from patch.bookings.
-                if (!Array.isArray(patch.bookings) || patch.bookings.length === 0) {
-                    patch.bookings = [buildSeedBooking()];
-                    await logSessionEvent(sessionId, 'seed_booking_created', { clientId, company: patch.company || patch.name });
-                }
+                // HONEST CONTAINERS (#7, 2026-12-14): do NOT auto-mint fake "(seed) awaiting real event"
+                // bookings on new clients. Clients without real events remain clean Client rows.
             } catch (err) {
                 await logSessionEvent(sessionId, 'save_failed', { name: patch.name, error: err.message, attemptedPatch: patch });
                 return createErrorResponse(id, -32602, `client.create failed: ${err.message}`);

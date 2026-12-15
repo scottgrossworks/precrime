@@ -92,13 +92,7 @@ const dbPath = process.env.DATABASE_URL.replace(/^file:/, '');
         console.error(`[MCP]   Fill in apiKeys.${provider} and restart.`);
         process.exit(1);
     }
-    // Tavily is OPTIONAL since 2026-10-22. Search and extract both run through the
-    // user's own Chrome (chromeBridge -> DuckDuckGo HTML / page fetch) at zero credits;
-    // Tavily is only a fallback when the bridge is down. This used to be a FATAL exit,
-    // which meant blanking a dead key stopped PRECRIME from booting at all.
-    if (!process.env.TAVILY_API_KEY) {
-        console.error('[MCP] Tavily: no key -- search + extract run through Chrome only (bridge on :12306 must be up).');
-    }
+    console.error('[MCP] Web search + page reads run through Chrome only (bridge on :12306).');
 })();
 
 // Prisma singleton lives in db.js (one instance shared with conductor.js).
@@ -273,6 +267,7 @@ function runStateLine(c) {
         return 'NOT RUNNING: no workflow started since PRECRIME launched. Say "run the workflow" to start.';
     }
     const since = c.armedAt ? ` since ${at(c.armedAt)}` : '';
+    if (c.listOnly) return `RUNNING YOUR LIST${since}: ${c.running || 0} worker${c.running === 1 ? '' : 's'} at work; stops when the last area is done.`;
     const goal = c.hotTarget > 0
         ? `stops after ${c.hotTarget} new hot leed${c.hotTarget > 1 ? 'z' : ''} (${c.hotProduced || 0} so far)`
         : 'runs until you say pause';
@@ -356,6 +351,8 @@ async function handlePipeline(id, params) {
             }
             return await pipelinePlanTasks(id, args);
         case 'enqueue':        return await pipelineEnqueue(id, args);
+        case 'research_list':  return await pipelineResearchList(id, args);
+        case 'list_row':       return await pipelineListRow(id, args);
         case 'claim_task':     return await pipelineClaimTask(id, args);
         case 'complete_task':  return await pipelineCompleteTask(id, args);
         case 'tasks':          return await pipelineTasks(id, args);
@@ -981,7 +978,10 @@ async function pipelineStatus(id, args) {
     // under three sections of archive. Actionable first, archive last, one line.
     // HOT LEEDZ + UNFINISHED WORK (2026-11-27): the launcher prints this report at
     // startup, so the user sees the leedz and the leftovers without asking for them.
-    const [hotRows, openTasks] = await Promise.all([
+    // 7-DAY FUNNEL TELEMETRY (2026-12-14): one-line proof of whether PRECRIME actually
+    // produced real events, verified emails, hot leads, and drafts -- no silent failure.
+    const weekAgo = new Date(Date.now() - 7 * 86400000);
+    const [hotRows, openTasks, recentRealEvents, recentEmails, recentDrafts] = await Promise.all([
         prisma.booking.findMany({
             where: { status: 'hot', shared: false, startDate: { gte: new Date() } },
             orderBy: { startDate: 'asc' },
@@ -989,8 +989,22 @@ async function pipelineStatus(id, args) {
             select: { id: true, title: true, startDate: true, startTime: true, location: true,
                       client: { select: { name: true, company: true, email: true } } }
         }),
-        prisma.task.groupBy({ by: ['type', 'status'], where: { status: { in: ['ready', 'claimed'] } }, _count: { _all: true } })
+        prisma.task.groupBy({ by: ['type', 'status'], where: { status: { in: ['ready', 'claimed'] } }, _count: { _all: true } }),
+        prisma.booking.count({
+            where: {
+                createdAt: { gte: weekAgo },
+                status: { not: 'booked' },
+                NOT: [{ title: { contains: '(seed)' } }, { title: { startsWith: 'Re-engagement:' } }]
+            }
+        }),
+        prisma.client.count({
+            where: { createdAt: { gte: weekAgo }, email: { not: null }, NOT: { email: '' } }
+        }),
+        prisma.task.count({
+            where: { type: 'DRAFT_OUTREACH', status: 'done', finishedAt: { gte: weekAgo } }
+        })
     ]);
+    const funnelLine = `FUNNEL (7d): ${recentRealEvents} real event(s) · ${recentEmails} new email(s) · ${hotRows.length} hot now · ${recentDrafts} drafted`;
     const hotLines = hotRows.length
         ? hotRows.map((b, i) => {
             const who = (b.client && (b.client.name || b.client.company)) || 'Unknown';
@@ -1010,7 +1024,9 @@ async function pipelineStatus(id, args) {
 
     const report = [
         runStateLine(conductorStatus()),
+        funnelLine,
         '',
+        ...(await listJobLines()),
         `HOT LEEDZ  ${hotRows.length}   <- THE GOAL   (say "draft outreach for <bookingId>" or "share <bookingId>")`,
         hotLines,
         '',
@@ -1503,6 +1519,70 @@ async function markSentMany(id, clientIds) {
     return createUserVisibleResponse(id, `mark_sent ran for ${lines.length} client(s):\n` + lines.join('\n'));
 }
 
+async function draftOneClient(target, args) {
+    let clientId = null;
+    let adhocClient = null;
+    let label = '';
+    if (typeof target === 'string') {
+        const s = target.trim();
+        if (s.includes('@')) {
+            const found = await prisma.client.findFirst({ where: { email: { contains: s } } });
+            if (found && String(found.email || '').trim().toLowerCase() === s.toLowerCase()) {
+                clientId = found.id;
+                label = found.company || found.name || found.email;
+            } else {
+                adhocClient = { name: '', company: '', email: s };
+                label = s;
+            }
+        } else {
+            const found = await prisma.client.findUnique({ where: { id: s } });
+            if (!found) return `NOT DRAFTED: no client with id "${s}".`;
+            clientId = found.id;
+            label = found.company || found.name || found.email || s;
+        }
+    } else if (target && typeof target === 'object') {
+        adhocClient = target;
+        label = target.company || target.name || target.email || 'row';
+    }
+    const { run } = require('./workers/DraftOutreachWorker');
+    const deps = {
+        ...(clientId ? { clientId } : { adhocClient }),
+        userOrdered: true,
+        force: !!(args.force === true || args.force === 'true'),
+        ...(args.preview ? { preview: true } : { pipelineSave, pipelineMarkSent })
+    };
+    const r = await run({ targetId: null, input: JSON.stringify({ instructions: args.instructions || '' }) }, deps);
+    const p = r.preview;
+    const head = args.preview ? 'SAMPLE DRAFT (nothing saved, nothing in Gmail)'
+               : /Gmail draft FAILED/.test(r.summary || '') ? `NOT IN GMAIL: ${r.summary}`
+               : `DRAFTED: ${r.summary}`;
+    return p ? `${head}\n\nTo: ${p.to}\nSubject: ${p.subject}\n\n${p.body}`
+             : `NOT DRAFTED (${label}): ${r.summary}`;
+}
+
+function parseListFileEmails(filePath) {
+    const text = fs.readFileSync(filePath, 'utf8');
+    const seen = new Set();
+    const out = [];
+    for (const line of text.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t.startsWith('|')) continue;
+        const cells = t.split('|').slice(1, -1).map(c => c.trim());
+        if (cells.length < 3) continue;
+        if (/^[-:\s]+$/.test(cells[0]) || /^name$/i.test(cells[0])) continue;
+        const name = /^not found$/i.test(cells[0]) ? '' : cells[0];
+        const company = cells[1] || '';
+        const m = cells[2].match(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/);
+        if (!m) continue;
+        const email = m[0].trim();
+        const key = email.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ name, company, email });
+    }
+    return out;
+}
+
 async function draftOneBooking(bookingId, args) {
     {
         let booking = await prisma.booking.findUnique({
@@ -1539,7 +1619,8 @@ async function draftOneBooking(bookingId, args) {
         // worker inline and return the full email. Real = also saved + Gmail Drafts + contacted.
         const { run } = require('./workers/DraftOutreachWorker');
         const r = await run({ targetId: bookingId, input: JSON.stringify({ instructions: args.instructions || '' }) },
-                            args.preview ? { preview: true, userOrdered: true } : { pipelineSave, pipelineMarkSent, userOrdered: true });
+                            args.preview ? { preview: true, userOrdered: true, force: !!(args.force === true || args.force === 'true') }
+                                         : { pipelineSave, pipelineMarkSent, userOrdered: true, force: !!(args.force === true || args.force === 'true') });
         const p = r.preview;
         // DRAFTED means IN GMAIL. A Gmail failure is NOT IN GMAIL, never counted as drafted.
         const head = args.preview ? 'SAMPLE DRAFT (nothing saved, nothing in Gmail)'
@@ -1579,6 +1660,7 @@ const { pipelineShareBooking } = require('./share').createShareHandlers({
 // Per-Task-type planner limits. Hardcoded defaults preserved as fallback;
 // precrime_config.json taskLimits overrides on a per-key basis (Subproject 10).
 const _TASK_TYPE_LIMITS_DEFAULT = {
+    LIST_RESEARCH:    2,   // a list the user asked for (research_list); the conductor runs it first (2026-12-13)
     EVENT_HUNT:       2,   // concurrent web hunts for real dated events reasoned from the calendar (2026-12-09)
     MINE_REASON:      2,   // concurrent curiosity hunts over the OWN-BOOK lane (mine-first, 2026-08-08)
     DISCOVER_SOURCES: 1,
@@ -1605,6 +1687,7 @@ const TASK_TYPE_LIMITS = Object.assign({}, _TASK_TYPE_LIMITS_DEFAULT, _CFG_TASK_
 // SQLite for the next Session; nothing is deleted.
 const _TASK_SESSION_BUDGETS_DEFAULT = {
     EVENT_HUNT:       Math.max(1, Number(((PRECRIME_CONFIG || {}).plan || {}).movesPerDay) || 5),   // = precrime_config.json plan.movesPerDay: the plan's moves, each turn- and search-capped
+    LIST_RESEARCH:    500, // one task per area of a user's list; created by research_list, not the planner
     MINE_REASON:      10,  // own-book curiosity hunts: DB queries only, zero Tavily
     DISCOVER_SOURCES: 1,
     SCRAPE_SOURCE:    25,
@@ -1681,6 +1764,7 @@ const TASK_CLAIM_PRIORITY = [
     'SHOW_HOT_LEEDZ',
     'SHARE_BOOKING',
     'DRAFT_OUTREACH',
+    'LIST_RESEARCH',
     'APPLY_FACTLET',
     'EVENT_HUNT',
     'MINE_REASON',
@@ -1924,8 +2008,15 @@ async function cleanupOpenTasksOnStartup() {
             finishedAt: now
         }
     });
+    // A LIST the user asked for survives a restart (2026-12-13): its unfinished areas stay
+    // queued (an area cut off mid-run goes back to waiting) and run again when the user says
+    // "keep going" (research_list on the same file). Everything else open is cancelled.
+    await prisma.task.updateMany({
+        where: { type: 'LIST_RESEARCH', status: 'claimed' },
+        data: { status: 'ready', claimedAt: null, claimedBy: null }
+    });
     const result = await prisma.task.updateMany({
-        where: { status: { in: ['ready', 'claimed'] } },
+        where: { status: { in: ['ready', 'claimed'] }, type: { not: 'LIST_RESEARCH' } },
         data: {
             status: 'cancelled',
             claimedAt: null,
@@ -2143,6 +2234,306 @@ let PLAN_TASKS_IN_FLIGHT = false;
 // user's order is the next task claimed. If the conductor is dormant (interactive
 // session where RUN_WORKFLOW was never picked) it is armed with a bounded goal
 // (targetHot 1) so the order actually runs instead of sitting in a dead queue.
+// ============================================================================
+// LIST RESEARCH (2026-12-13). The user asks the chat for a list ("senior centers and care
+// facilities in my area with their activities director and email, in TMP.md"). The chat does
+// NOT search. research_list turns the request into one LIST_RESEARCH task per area of the
+// VALUE_PROP service area (plus one for the user's own past clients); the conductor runs them
+// one after another until every area is done; each worker writes its finds to the file through
+// list_row. The model never decides when the list is finished: the queue does.
+// ============================================================================
+const LIST_HEADER = '| Name | Organization | Email | Past client |\n|---|---|---|---|';
+const LIST_PAST = 'PAST CLIENTS (your own database, no web)';
+
+function listFilePath(file) {
+    const f = String(file || '').trim().replace(/^["']|["']$/g, '');
+    if (!f) return null;
+    const abs = path.isAbsolute(f) ? f : path.join(PRECRIME_ROOT, f);
+    return /\.md$/i.test(abs) ? path.normalize(abs) : null;
+}
+
+// ONE SOURCE OF TRUTH: DOCS/VALUE_PROP.md owns geography, zip prefixes, and banned terms.
+// Never hardcode city lists here; derive out-of-area checks strictly from VALUE_PROP.
+function listOutOfAreaReason(text) {
+    const t = String(text || '').trim();
+    if (!t) return null;
+    const prefixes = (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [];
+    if (prefixes.length) {
+        const zm = t.match(/\b(\d{3})\d{2}\b/);
+        if (zm && !prefixes.includes(zm[1])) return `zip outside VALUE_PROP prefixes (${zm[0]})`;
+        const allowedStates = classification.statesForZipPrefixes(prefixes);
+        if (allowedStates.size) {
+            const namedStates = classification.detectTextStates(t);
+            if (namedStates.length && !namedStates.some(s => allowedStates.has(s))) {
+                return `state outside VALUE_PROP service area (${namedStates.join(',')})`;
+            }
+        }
+    }
+    return null;
+}
+
+function readListHeader(filePath) {
+    try {
+        if (!filePath || !fs.existsSync(filePath)) return '';
+        const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+        const head = [];
+        for (const l of lines) {
+            if (l.trim().startsWith('|')) break;
+            const t = l.replace(/^#+\s*/, '').trim();
+            if (t) head.push(t);
+        }
+        return head.join(' — ').slice(0, 600);
+    } catch (_) { return ''; }
+}
+
+// The areas to cover, reasoned once from VALUE_PROP's service area by the planner model.
+async function listAreas(request) {
+    const geo = String((VALUE_PROP && VALUE_PROP.geography) || '').trim();
+    const prompt = [
+        'You split a vendor\'s service area into the places a researcher covers one at a time.',
+        `SERVICE AREA, in the vendor's own words (obey EVERY exclusion strictly): ${geo || 'unknown'}`,
+        `WHAT THE VENDOR WANTS LISTED: ${request}`,
+        'Group the service area into 18 to 25 logical regional zones / city clusters (NOT 100 tiny micro-neighborhoods) so covering each zone in turn covers the WHOLE service area defined in SERVICE AREA above in ~30 minutes total. Obey ONLY the exclusions written in SERVICE AREA above — never invent extra exclusions.',
+        'Answer with ONE JSON array of strings ONLY, no prose, no code fence: ["<area>, CA", ...]'
+    ].join('\n');
+    const raw = await require('./factlets').llmComplete(prompt, RUNTIME_CONFIG, 6000, 'reason');
+    const s = String(raw || '');
+    let arr = [];
+    try { arr = JSON.parse(s.slice(s.indexOf('['), s.lastIndexOf(']') + 1)); } catch (_) { arr = []; }
+    const banned = (VALUE_PROP && VALUE_PROP.bannedTerms) || [];
+    const isBanned = (a) => {
+        const hay = classification.banText(a);
+        return banned.some(t => { const n = classification.banText(t); return n && hay.includes(n); });
+    };
+    const seen = new Set();
+    return (Array.isArray(arr) ? arr : [])
+        .map(a => String(a || '').replace(/\s+/g, ' ').trim())
+        .filter(a => a && a.length < 80 && !isBanned(a) && !listOutOfAreaReason(a))
+        .filter(a => { const k = a.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; })
+        .slice(0, 250);   // a safety bound only: the whole service area must fit (80 cut off Orange County and Santa Barbara)
+}
+
+async function pipelineResearchList(id, args) {
+    let request = String(args.request || '').trim();
+    const file = listFilePath(args.file);
+    if (!file) return createErrorResponse(id, -32602, 'research_list needs file: the .md file the user named (for example TMP.md).');
+    // TOPIC INHERITANCE (2026-12-14): when the user says "continue your work" or "30 more rows"
+    // into an existing list file (TMP.md), inherit the file's title/topic header so workers
+    // NEVER lose the original target criteria and dump random venues into the file.
+    const fileHeader = readListHeader(file);
+    if (fileHeader) {
+        const looksLikeContinuation = !request || request.length < 50 || /\b(continue|keep going|resume|finish|more rows|complete rows|keep building|carry on)\b/i.test(request);
+        if (looksLikeContinuation) {
+            request = request ? `${fileHeader} (User note: ${request})` : fileHeader;
+        }
+    }
+    if (!request) return createErrorResponse(id, -32602, 'research_list needs request: the user\'s own words, what to list.');
+    // RESUME: an unfinished list into the same file goes on where it stopped ("keep going", or
+    // after a restart). Nothing is queued twice. A different file starts a new list.
+    const open = await prisma.task.findMany({ where: { type: 'LIST_RESEARCH', status: { in: ['ready', 'claimed'] } }, select: { input: true } });
+    const same = open.filter(t => { try { return String(listFilePath(JSON.parse(t.input).file)).toLowerCase() === file.toLowerCase(); } catch (_) { return false; } });
+    if (same.length) {
+        const c = conductorStatus();
+        const wasArmed = !!(c && c.armed);
+        if (!wasArmed) armConductor({ listOnly: true });
+        const progress = (await listJobLines())[0] || '';
+        logInfo(`research_list: resumed the unfinished list into ${file} (${same.length} areas left)${wasArmed ? '' : '; conductor started for the list'}.`);
+        return createUserVisibleResponse(id, [
+            `YOUR LIST IS STILL GOING: nothing was queued twice. ${progress}`,
+            `Workers ${wasArmed ? 'are on it' : 'started again'}; every find goes into ${path.basename(file)} as it is found. They stop when the last area is done.`,
+            'A different list: name a different file.'
+        ].join('\n'));
+    }
+    if (!fs.existsSync(file)) fs.writeFileSync(file, `# ${request.slice(0, 120)}\n\n${LIST_HEADER}\n`, 'utf8');
+    const areas = await listAreas(request);
+    if (!areas.length) return createErrorResponse(id, -32603, 'research_list: the planner model did not return the areas to cover. Nothing was queued. Ask again.');
+    // A new list replaces an unfinished one: its areas not yet started are cancelled.
+    const dropped = await prisma.task.updateMany({
+        where: { type: 'LIST_RESEARCH', status: 'ready' },
+        data: { status: 'cancelled', finishedAt: new Date(), error: 'replaced by a newer list' }
+    });
+    const job = Date.now().toString(36);
+    const all = [LIST_PAST, ...areas];
+    const t0 = Date.now();
+    for (let i = 0; i < all.length; i++) {
+        await prisma.task.create({ data: {
+            type: 'LIST_RESEARCH', status: 'ready', targetType: 'List',
+            input: JSON.stringify({ job, request, area: all[i], file }),
+            createdAt: new Date(t0 + i)   // the conductor takes the oldest first: areas run in this order
+        } });
+    }
+    const c = conductorStatus();
+    let note;
+    if (c && c.armed) note = c.listOnly ? 'Workers are already running; this list is next.' : 'The run is already going; your list goes ahead of everything else.';
+    else { armConductor({ listOnly: true }); note = 'Workers start now and run only your list. They stop when the last area is done.'; }
+    logInfo(`research_list: ${all.length} areas queued (job ${job}) for "${request.slice(0, 80)}" -> ${file}${dropped.count ? `; ${dropped.count} unstarted areas of the previous list cancelled` : ''}`);
+    return createUserVisibleResponse(id, [
+        `LIST QUEUED: ${all.length} areas, one worker per area. ${note}`,
+        `Every find goes into ${path.basename(file)} the moment it is found, and is saved as a client.`,
+        `Areas: ${all.join('; ')}`,
+        ...(dropped.count ? [`(${dropped.count} areas of your previous list, not yet started, were cancelled.)`] : []),
+        'Say "status" to see how many areas are done.'
+    ].join('\n'));
+}
+
+// One find from a list worker: written to the user's file (deduplicated) and saved as a client.
+async function pipelineListRow(id, args) {
+    const task = args.taskId ? await prisma.task.findUnique({ where: { id: String(args.taskId) } }) : null;
+    if (!task || task.type !== 'LIST_RESEARCH') return createErrorResponse(id, -32602, 'list_row is for list workers only.');
+    let inp = {};
+    try { inp = JSON.parse(task.input || '{}'); } catch (_) {}
+    const file = listFilePath(inp.file);
+    if (!file) return createErrorResponse(id, -32603, 'list_row: this task has no list file.');
+    // The find rides in args.row (the advertised shape); a flat call works too.
+    let r = args.row;
+    if (typeof r === 'string') { try { r = JSON.parse(r); } catch (_) { r = null; } }
+    if (!r || typeof r !== 'object') r = args;
+    const cell = (v) => String(v == null ? '' : v).replace(/[|\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+    const org = cell(r.organization);
+    if (!org) return createErrorResponse(id, -32602, 'list_row needs organization (the place, with its city).');
+    // GEOGRAPHY GATE FROM VALUE_PROP ONLY (2026-12-14): single source of truth.
+    const outReason = listOutOfAreaReason(`${org} ${cell(r.note)}`);
+    if (outReason) {
+        return createSuccessResponse(id, JSON.stringify({
+            result: `REFUSED (${outReason}): ${org}`,
+            client: 'not saved (out of area)'
+        }));
+    }
+    // BANNED TERMS GATE (2026-12-14): enforce VALUE_PROP bannedTerms on list rows too.
+    const bannedTerms = (VALUE_PROP && VALUE_PROP.bannedTerms) || [];
+    if (bannedTerms.length) {
+        const hay = classification.banText(`${org} ${cell(r.name)} ${cell(r.note)}`);
+        const hit = bannedTerms.find(t => { const n = classification.banText(t); return n && hay.includes(n); });
+        if (hit) {
+            return createSuccessResponse(id, JSON.stringify({
+                result: `REFUSED (banned term "${hit}"): ${org}`,
+                client: `not saved (banned term "${hit}")`
+            }));
+        }
+    }
+    const name = cell(r.name) || 'not found';
+    let email = cell(r.email).toLowerCase();
+    if (email && !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(email)) email = '';
+    const notes = [];
+    // NEVER A GUESS: an address goes in only if it is written in something this task read.
+    if (email && EMAIL_GATE && !require('./spend').sawEmail(task.id, email)) {
+        notes.push(`EMAIL REFUSED: ${email} is not written in anything you read, so the row says "not found". Never guess an address.`);
+        logInfo(`list_row: task ${task.id} tried ${email}, never seen in anything it read -- refused.`);
+        email = '';
+    }
+    const phone = cell(r.phone);
+    // The same client in the database: same email (any letter case), or same company with or
+    // without the "(City)" label the list adds.
+    const orgBase = org.replace(/\s*\([^)]*\)/g, '').replace(/\s+/g, ' ').trim();
+    // "Same company" = the stored name starts with this name and the next character is not a
+    // letter or digit, spaces skipped ("X (Los Angeles)", "X, 9200 Main St" match X;
+    // "Xavier" and "X Gardens" do not).
+    let sameOrg = [];
+    if (orgBase) {
+        try {
+            const cands = await prisma.client.findMany({ where: { company: { startsWith: orgBase } }, select: { id: true, company: true }, take: 50 });
+            sameOrg = cands.filter(c => !/^[a-z0-9]/i.test(String(c.company).slice(orgBase.length).trimStart())).map(c => c.id);
+        } catch (_) { /* exact match below still applies */ }
+    }
+    const who = [...(email ? [{ email: { contains: email } }] : []), { company: org }, ...(sameOrg.length ? [{ id: { in: sameOrg } }] : [])];
+    // Past client: the database's own answer (a booked gig), else the worker's.
+    let past = cell(r.pastClient).replace(/\(\s*\)/g, '').trim();
+    let known = null;
+    try {
+        const c = await prisma.client.findFirst({
+            where: { OR: who, bookings: { some: { status: 'booked' } } },
+            select: { id: true, bookings: { where: { status: 'booked' }, orderBy: { startDate: 'desc' }, take: 1, select: { title: true, startDate: true } } }
+        });
+        if (c && c.bookings.length) {
+            const b = c.bookings[0];
+            const what = [b.startDate ? new Date(b.startDate).getFullYear() : '', cell(b.title).slice(0, 50)].filter(Boolean).join(' ');
+            past = what ? `YES (${what})` : 'YES';
+        }
+        known = c || await prisma.client.findFirst({ where: { OR: who }, select: { id: true } });
+    } catch (_) { /* the row still goes in */ }
+
+    // Read, decide, write: synchronous, so two workers can never interleave on the file.
+    const text = fs.readFileSync(file, 'utf8');
+    const eol = text.includes('\r\n') ? '\r\n' : '\n';
+    const lines = text.split(/\r?\n/);
+    const low = (s) => String(s).toLowerCase();
+    const isRow = (l) => l.trim().startsWith('|');
+    const sameEmail = email && lines.some(l => isRow(l) && low(l).includes(email));
+    // Same place: the organization as written, or the same name under a different "(City)" label.
+    const orgKey = (s) => low(s).replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+    const rowOrg = (l) => { const c = l.split('|'); return c.length >= 5 ? orgKey(c[2]) : ''; };
+    const at = lines.findIndex(l => isRow(l) && (low(l).includes(low(org)) || rowOrg(l) === orgKey(org))
+        && (name === 'not found' || low(l).includes(low(name))));
+    let result;
+    if (sameEmail) result = 'ALREADY IN THE LIST (same email)';
+    else if (at >= 0 && email && /\|\s*not found/i.test(lines[at])) {
+        const cells = lines[at].split('|');
+        if (cells.length >= 5) {
+            cells[3] = ` ${email} `;
+            lines[at] = cells.join('|');
+            fs.writeFileSync(file, lines.join(eol), 'utf8');
+            result = `EMAIL FILLED IN on the existing row for ${org}`;
+        } else result = 'ALREADY IN THE LIST';
+    } else if (at >= 0) result = 'ALREADY IN THE LIST (same name and organization)';
+    else {
+        const row = `| ${name} | ${org} | ${email || `not found${phone ? ` (phone ${phone})` : ''}`} | ${past} |`;
+        const header = lines.some(l => /^\|\s*name\s*\|/i.test(l.trim())) ? '' : eol + LIST_HEADER.split('\n').join(eol);
+        fs.writeFileSync(file, text.trimEnd() + header + eol + row + eol, 'utf8');
+        result = `ADDED: ${row}`;
+    }
+    // Saved as a client too (the normal save path, with all its gates). A role inbox stays in
+    // the file but is not saved as the client's email (the save refuses generic inboxes).
+    // A client already in the database is never saved a second time.
+    let client = 'not saved (already in the list)';
+    if (!/^ALREADY/.test(result) && known) client = 'already a client in your database (not saved again)';
+    else if (!/^ALREADY/.test(result)) {
+        const patch = {
+            name: name !== 'not found' ? name : org, company: org,
+            ...(email && !require('./factlets').isGenericEmail(email) ? { email } : {}),
+            ...(phone ? { phone } : {}),
+            ...(cell(r.website) ? { website: cell(r.website) } : {}),
+            source: cell(r.source) || cell(r.website) || 'list research',
+            ...(cell(r.note) ? { clientNotes: cell(r.note).slice(0, 500) } : {})
+        };
+        try {
+            const r = await pipelineSave(id, null, patch, null, false);
+            client = r && r.error ? `not saved: ${r.error.message || 'refused'}` : 'saved';
+        } catch (e) { client = `not saved: ${e.message}`; }
+    }
+    return createSuccessResponse(id, JSON.stringify({ result, client, ...(notes.length ? { notes } : {}) }));
+}
+
+// The status report's list line: the newest list's areas, by state.
+async function listJobLines() {
+    const last = await prisma.task.findFirst({ where: { type: 'LIST_RESEARCH' }, orderBy: { createdAt: 'desc' }, select: { input: true } });
+    if (!last) return [];
+    let inp = {};
+    try { inp = JSON.parse(last.input || '{}'); } catch (_) {}
+    if (!inp.job) return [];
+    const rows = await prisma.task.groupBy({
+        by: ['status'], where: { type: 'LIST_RESEARCH', input: { contains: `"job":"${inp.job}"` } }, _count: { _all: true }
+    });
+    const n = Object.fromEntries(rows.map(r => [r.status, r._count._all]));
+    const total = rows.reduce((a, r) => a + r._count._all, 0) - (n.cancelled || 0);
+    const bits = [`${n.done || 0} of ${total} areas done`];
+    if (n.claimed) bits.push(`${n.claimed} running`);
+    if (n.ready) bits.push(`${n.ready} waiting`);
+    if (n.failed) bits.push(`${n.failed} failed`);
+    let fileStats = '';
+    try {
+        const fp = listFilePath(inp.file);
+        if (fp && fs.existsSync(fp)) {
+            const rows = fs.readFileSync(fp, 'utf8').split(/\r?\n/).filter(l => {
+                const t = l.trim();
+                return t.startsWith('|') && !/^\|[\s:-]+\|/.test(t) && !/^\|\s*name\s*\|/i.test(t);
+            });
+            const withEmail = rows.filter(l => /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/.test(l)).length;
+            fileStats = ` — ${rows.length} rows (${withEmail} with email)`;
+        }
+    } catch (_) {}
+    return [`LIST into ${path.basename(String(inp.file || ''))}: ${bits.join(', ')}${fileStats}.`, ''];
+}
+
 async function pipelineEnqueue(id, args) {
     const type = String(args.type || 'DRILL_DOWN').toUpperCase();
     const ENQUEUE_TYPES = new Set(['DRILL_DOWN', 'ENRICH_CLIENT', 'FIND_CLIENT_SOURCES', 'DRAFT_OUTREACH']);
@@ -2173,8 +2564,44 @@ async function pipelineEnqueue(id, args) {
         return createUserVisibleResponse(id, `${made} of ${batch.length} rebooking emails ${args.preview ? 'sampled (nothing saved, nothing in Gmail)' : 'in Gmail Drafts'}${left ? ` (${left} more: say "draft rebookings" again)` : ''}.\n\n` + parts.join('\n\n==========\n\n'));
     }
     if (type === 'DRAFT_OUTREACH') {
+        const BATCH_MAX = 15;
+        // (1) List file (e.g. file:"TMP.md") -> draft every row with a valid email, no Booking needed.
+        if (args.file) {
+            const fp = listFilePath(args.file);
+            if (!fp || !fs.existsSync(fp)) return createErrorResponse(id, -32602, `DRAFT_OUTREACH file not found: ${args.file}`);
+            let targets = parseListFileEmails(fp);
+            if (!targets.length) return createUserVisibleResponse(id, `No rows with valid email addresses found in ${path.basename(fp)}.`);
+            const lim = Number(args.limit) > 0 ? Number(args.limit) : (args.preview ? 1 : BATCH_MAX);
+            const rest = targets.slice(lim);
+            targets = targets.slice(0, lim);
+            const parts = [];
+            for (const row of targets) {
+                try { parts.push(await draftOneClient(row, args)); }
+                catch (e) { parts.push(`NOT DRAFTED (${row.email}): ${e.message}`); }
+            }
+            if (rest.length && !args.preview) parts.push(`NOT RUN YET (${rest.length} more): call again with emails ${JSON.stringify(rest.map(r => r.email))}`);
+            const made = parts.filter(p => p.startsWith('DRAFTED') || p.startsWith('SAMPLE')).length;
+            const noGmail = parts.filter(p => p.startsWith('NOT IN GMAIL'));
+            const gmailLine = noGmail.length ? `\nWARNING: ${noGmail.length} written but NOT in Gmail Drafts. Reason: ${(noGmail[0].match(/Gmail draft FAILED \(([^)]*)\)/) || [])[1] || 'see below'}.` : '';
+            return createUserVisibleResponse(id, `${made} of ${targets.length}${rest.length && !args.preview ? ` (${rest.length} more left)` : ''} from ${path.basename(fp)} ${args.preview ? 'sampled (nothing saved, nothing in Gmail)' : 'in Gmail Drafts'}.${gmailLine}\n\n` + parts.join('\n\n==========\n\n'));
+        }
+        // (2) Direct clientIds or emails (no Booking required).
+        const directClients = [...new Set([].concat(args.clientIds || [], args.clientId || [], args.emails || [], args.email || []).map(s => String(s).trim()).filter(Boolean))];
         let ids = [...new Set([].concat(args.bookingIds || [], args.bookingId || [], args.rows || []).map(s => String(s).trim()).filter(Boolean))];
-        if (!ids.length) return createErrorResponse(id, -32602, 'enqueue DRAFT_OUTREACH requires bookingIds[] (or bookingId).');
+        if (!ids.length && directClients.length) {
+            const parts = [];
+            const rest = directClients.splice(BATCH_MAX);
+            for (const target of directClients) {
+                try { parts.push(await draftOneClient(target, args)); }
+                catch (e) { parts.push(`NOT DRAFTED (${target}): ${e.message}`); }
+            }
+            if (rest.length) parts.push(`NOT RUN YET (${rest.length} more): call again with emails/clientIds ${JSON.stringify(rest)}`);
+            const made = parts.filter(p => p.startsWith('DRAFTED') || p.startsWith('SAMPLE')).length;
+            const noGmail = parts.filter(p => p.startsWith('NOT IN GMAIL'));
+            const gmailLine = noGmail.length ? `\nWARNING: ${noGmail.length} written but NOT in Gmail Drafts. Reason: ${(noGmail[0].match(/Gmail draft FAILED \(([^)]*)\)/) || [])[1] || 'see below'}.` : '';
+            return createUserVisibleResponse(id, `${made} of ${directClients.length + rest.length} ${args.preview ? 'sampled' : 'in Gmail Drafts'}${rest.length ? ` (${rest.length} not run yet, see the end)` : ''}.${gmailLine}\n\n` + parts.join('\n\n==========\n\n'));
+        }
+        if (!ids.length) return createErrorResponse(id, -32602, 'enqueue DRAFT_OUTREACH requires bookingIds[], clientIds[], emails[], file, or rebookings:true.');
         // Row numbers ("1", "2-5" expanded by the model or not) -> the last printed table's ids.
         if (ids.every(s => /^\d+(-\d+)?$/.test(s))) {
             const rows = ids.flatMap(s => { const [a, b] = s.split('-').map(Number); return b ? Array.from({ length: b - a + 1 }, (_, i) => a + i) : [a]; });
@@ -2183,7 +2610,7 @@ async function pipelineEnqueue(id, args) {
             ids = [...new Set(rows.map(n => LAST_ROWS.ids[n - 1]))];
         }
         const parts = [];
-        const rest = ids.splice(10);   // ~15s per draft; 10 per call stays under the client tool timeout
+        const rest = ids.splice(BATCH_MAX);   // ~15s per draft; 15 per call stays under the client tool timeout
         for (const bid of ids) {
             try { parts.push(await draftOneBooking(bid, args)); }
             catch (e) { parts.push(`NOT DRAFTED (${bid}): ${e.message}`); }
@@ -3159,19 +3586,9 @@ async function pipelinePlanTasksInner(id, args) {
             }
         }
 
-        // ---------- Stage 4.6: DRILL_CONTAINER -- work multi-vendor events ----------
-        // A convention / expo / festival / fair / tournament is not a single prospect; it
-        // is a CONTAINER -- a public, multi-vendor event whose opportunity is the ORGANIZER,
-        // the VENDORS/EXHIBITORS, and/or the crowd, NOT the event's subject (we don't care
-        // about taekwondo any more than nursing at an AMA expo). classifyEventClass() labels
-        // each LIVE booking; anything classified 'container' routes to ONE DRILL_CONTAINER
-        // worker that judges VALUE_PROP fit, finds the organizer, expands any vendor/exhibitor
-        // list into fitting leedz, and preps a marketplace listing. Detection runs over ALL live bookings,
-        // INCLUDING hot ones: a container can be field-complete (hot_eligible) yet still need
-        // working -- the presenter demotion keeps it out of the sellable list. One attempt per
-        // booking (skip any with a prior DRILL_CONTAINER). Does NOT suppress lower stages
-        // (same priority-inversion rule as Stage 4.5).
-        {
+        // ---------- Stage 4.6: DRILL_CONTAINER -- DISABLED (2026-12-14 dead-weight cut) ----------
+        // Measured yield: 31 runs -> 0 hot leads; misclassified school festivals as conventions.
+        if (false) {
             if ((await createBudget('DRILL_CONTAINER')).eff > 0) {
                 const priorContainer = new Set((await prisma.task.findMany({
                     where: { type: 'DRILL_CONTAINER', targetType: 'Booking' },
@@ -3259,7 +3676,7 @@ async function pipelinePlanTasksInner(id, args) {
             const findPassCount = new Map(
                 findPasses.filter(r => r.targetId).map(r => [r.targetId, r._count.targetId])
             );
-            const MAX_FIND_PASSES = 3;
+            const MAX_FIND_PASSES = 1;
 
             // Enrich ONLY LIVE clients — those with a FUTURE booking — and only while
             // the lead is FRESH. Heat-first + fallow (2026-07-13):
@@ -4310,6 +4727,7 @@ async function startMcpServer() {
                     && request.params.arguments && typeof request.params.arguments === 'object') {
                     const a = request.params.arguments;
                     if (a.action === 'complete_task' && !a.taskId && !a.id) a.taskId = urlTask;
+                    if (a.action === 'list_row') a.taskId = urlTask;   // a list worker writes only for its own task
                     if (a.completeTask && typeof a.completeTask === 'object' && !a.completeTask.taskId) a.completeTask.taskId = urlTask;
                 }
                 // SEARCH CAP PER HUNT (2026-12-10): every web search and page read a worker makes

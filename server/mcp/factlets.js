@@ -40,15 +40,10 @@ function getFactletStaleDays() {
     return RUNTIME_CONFIG.factletStaleDays;
 }
 
-// Find live (non-stale) Factlet rows directly relevant to this Client via cheap
-// content/source string overlap. There is no join table; Factlet is standalone.
-// Relevance signals (any one is sufficient):
-//   - Client name appears in factlet content or source
-//   - Client company appears in factlet content or source
-//   - Client website host appears in factlet content or source
-// Filtering is case-insensitive and trims tokens shorter than 4 chars to avoid
-// matching generic words.
-async function findLiveFactletsForClient(client, staleDays) {
+// Find live (non-stale) Factlet rows directly relevant to this Client (and optionally
+// Booking) via content/source overlap. Excludes internal planner `reason:` rows so only
+// real gathered evidence ("water in the glass") counts toward the dossier and judge.
+async function findLiveFactletsForClient(client, staleDays, booking = null) {
     if (!client) return [];
     const cutoff = new Date(Date.now() - staleDays * 24 * 60 * 60 * 1000);
     const tokens = [];
@@ -66,15 +61,20 @@ async function findLiveFactletsForClient(client, staleDays) {
             addTok(u.hostname.replace(/^www\./, ''));
         } catch (_) { /* ignore unparseable */ }
     }
+    if (booking) {
+        if (booking.title && !/^\s*(\(seed\)|re-?engagement)/i.test(booking.title)) addTok(booking.title);
+        if (booking.sourceUrl) addTok(booking.sourceUrl);
+    }
     if (tokens.length === 0) return [];
 
-    // Pull only fresh Factlets to bound the scan.
+    // Pull only fresh real evidence Factlets (exclude internal planner reason:* rows).
     const fresh = await prisma.factlet.findMany({
-        where: { createdAt: { gte: cutoff } },
+        where: { createdAt: { gte: cutoff }, NOT: { source: { startsWith: 'reason:' } } },
         orderBy: { createdAt: 'desc' },
         take: 500
     });
     return fresh.filter(f => {
+        if (factletEventPassed(f)) return false;
         const hay = ((f.content || '') + ' ' + (f.source || '')).toLowerCase();
         return tokens.some(tok => hay.includes(tok));
     });
@@ -414,60 +414,61 @@ function bookingActionToMode(defaultBookingAction) {
 }
 
 // The ONLY LLM call in classification: the promote-gate from a procedurally
-// hot-eligible booking to hot. Judges product-market fit between VALUE_PROP and
-// the Client.dossier + Booking. Prompt comes from DOCS/PROMPTS.json. Returns
-// { state: 'hot' | 'brewing', reason }. Defaults to brewing: if we cannot get a
-// confident hot, keep enriching.
-async function judgeLeed(vp, dossier, booking, mode, cfg) {
+// hot-eligible booking to hot. Restored Water-in-a-Glass ontology (2026-12-14):
+// feeds the reasoning model ALL gathered evidence -- live Factlets, Client.dossier,
+// real past paid gigs, and Booking details -- so it determines whether the water
+// level is high enough for promotion. Prompt lives in DOCS/PROMPTS.json.
+async function judgeLeed(vp, dossier, booking, mode, cfg, evidence = {}) {
     if (!cfg || !cfg.llmApiKey) return { state: 'brewing', reason: 'no_llm_key' };
     const modeGuidance = (PROMPTS.judgeMode && (PROMPTS.judgeMode[mode] || PROMPTS.judgeMode.outreach)) || '';
     const isoDate = booking.startDate ? new Date(booking.startDate).toISOString().slice(0, 10) : '';
-    // startTime carries its prediction marker (2026-08-14, build item #8): a
-    // [predicted:startTime] tag in notes means the time is a PROBABILITY backed by a
-    // provenance factlet, not a scraped fact -- the prompt tells the judge how to weigh it.
     const stPredicted = String(booking.notes || '').includes('[predicted:startTime]');
-    const bookingLine = `title ${booking.title || ''} | date ${isoDate} | startTime ${booking.startTime || ''}${stPredicted ? ' (PREDICTED)' : ''} | location ${booking.location || ''} | trade ${booking.trade || ''} | notes ${String(booking.notes || '').slice(0, 500)}`;
-    // TOKEN DIET: this is the highest-volume LLM call (per hot-eligible booking, judge
-    // budget 400/session). Send ONLY the fit-relevant VP fields, compact JSON (the old
-    // full pretty-printed VP wasted ~half the prompt on indentation + signature /
-    // forbiddenPhrases / zip lists the judge never uses). Dossier: newest-last append log,
-    // so take the TAIL (latest evidence), not the head (oldest).
+    const cleanNotes = String(booking.notes || '').replace(/\s*\[judge:[^\]]*\]/g, '').trim();
+    const bookingLine = `title ${booking.title || ''} | date ${isoDate} | startTime ${booking.startTime || ''}${stPredicted ? ' (PREDICTED)' : ''} | location ${booking.location || ''} | trade ${booking.trade || ''} | notes ${cleanNotes.slice(0, 600)}`;
+    const liveFactlets = Array.isArray(evidence.liveFactlets) ? evidence.liveFactlets : [];
+    const pastGigs = Array.isArray(evidence.pastGigs) ? evidence.pastGigs : [];
+    const factletText = liveFactlets.length
+        ? liveFactlets.slice(0, 10).map(f => `- [${f.createdAt ? new Date(f.createdAt).toISOString().slice(0, 10) : '?'}] (${f.source || 'web'}): ${String(f.content || '').replace(/\s+/g, ' ').slice(0, 260)}`).join('\n')
+        : '(none)';
+    const historyText = pastGigs.length
+        ? pastGigs.slice(0, 6).map(g => `- ${g.startDate ? new Date(g.startDate).toISOString().slice(0, 10) : '?'}: ${g.title || '(gig)'}${Number(g.totalAmount || 0) >= 26 ? ` ($${Math.round(Number(g.totalAmount))})` : ''}`).join('\n')
+        : '(no past paid gigs on record)';
+    const dossierStr = String(dossier || '').trim();
+    const waterSummary = `Live factlets: ${liveFactlets.length} | Past paid gigs: ${pastGigs.length} | Dossier length: ${dossierStr.length} chars | Client: ${(evidence.clientLabel || '(unknown)')}`;
     const judgeVp = {
         trade: vp.trade, pitch: vp.pitch, buyerRoles: vp.buyerRoles,
         audienceSegments: vp.audienceSegments, notBuyer: vp.notBuyer,
         relevanceSignals: vp.relevanceSignals,
-        // Geography WAS omitted by the token diet -- but the judge prompt says
-        // "A notBuyer or out-of-area event is an automatic no" and weighs
-        // "geography / serviceZips", so omitting them made that clause dead: the
-        // model was asked to check the service area with no service area in the
-        // payload. The geography string + zip prefixes are ~40 tokens.
         geography: vp.geography || '',
         serviceZipPrefixes: vp.serviceZipPrefixes || []
     };
     const prompt = (PROMPTS.judge && Array.isArray(PROMPTS.judge.lines) ? PROMPTS.judge.lines.join('\n') : '')
         .replace('{valueProp}', JSON.stringify(judgeVp))
-        .replace('{dossier}', String(dossier || '(empty dossier)').slice(-2000))
+        .replace('{waterSummary}', waterSummary)
+        .replace('{liveFactlets}', factletText)
+        .replace('{pastHistory}', historyText)
+        .replace('{dossier}', (dossierStr || '(empty dossier)').slice(-2500))
         .replace('{bookingLine}', bookingLine)
         .replace('{modeGuidance}', modeGuidance);
 
-    const out = await _llmComplete(prompt, cfg, 64, 'judge');
+    const out = await _llmComplete(prompt, cfg, 160, 'judge');
     if (out === null) return { state: 'brewing', reason: 'judge_unavailable' };
     const word = out.trim().toLowerCase();
-    if (word.startsWith('hot')) return { state: 'hot', reason: out.trim().slice(0, 200) };
-    return { state: 'brewing', reason: out.trim().slice(0, 200) || 'judge_not_hot' };
+    if (word.startsWith('hot')) return { state: 'hot', reason: out.trim().slice(0, 220) };
+    return { state: 'brewing', reason: out.trim().slice(0, 220) || 'judge_not_hot' };
 }
 
 // MAJORITY OF 3 (2026-11-28, Scott): identical judge passes disagreed on 4-6 of 22 borderline
 // bookings even at temperature 0 (provider routing), so one call made hot a coin flip. Two
 // calls in parallel; when they agree that is the verdict, otherwise a third breaks the tie.
 // Unavailable votes never promote: an infra failure still ends brewing.
-async function judgeLeedMajority(vp, dossier, booking, mode, cfg) {
+async function judgeLeedMajority(vp, dossier, booking, mode, cfg, evidence = {}) {
     const [a, b] = await Promise.all([
-        judgeLeed(vp, dossier, booking, mode, cfg),
-        judgeLeed(vp, dossier, booking, mode, cfg)
+        judgeLeed(vp, dossier, booking, mode, cfg, evidence),
+        judgeLeed(vp, dossier, booking, mode, cfg, evidence)
     ]);
     if (a.state === b.state) return a;
-    const c = await judgeLeed(vp, dossier, booking, mode, cfg);
+    const c = await judgeLeed(vp, dossier, booking, mode, cfg, evidence);
     const hot = [a, b, c].filter(v => v.state === 'hot');
     return hot.length >= 2 ? hot[0] : ([a, b, c].find(v => v.state !== 'hot') || c);
 }
@@ -531,52 +532,66 @@ async function computeBookingTargetScore(bookingId) {
     const cfg = RUNTIME_CONFIG;
     const staleDays = getFactletStaleDays();
 
-    // Live factlets feed the client enrichment/dossier signal below (components +
-    // computeClientScore). They no longer gate promotion: classify() decides
-    // hot/brewing/cold on fields + event timing only (the stale-factlet veto is gone).
-    const liveFactlets = client ? await findLiveFactletsForClient(client, staleDays) : [];
+    // WATER-IN-A-GLASS RESTORATION (2026-12-14): load all fresh, non-expired Factlets
+    // relevant to this Client or Booking PLUS the Client's real past paid gigs, and hand
+    // them straight to the reasoning Judge so Factlets directly drive promotion.
+    const liveFactlets = client ? await findLiveFactletsForClient(client, staleDays, booking) : [];
     const fs = computeFactletStats(liveFactlets, staleDays, { booking, config: cfg });
+    const pastGigs = client ? await prisma.booking.findMany({
+        where: { clientId: client.id, status: 'booked', startDate: { lt: new Date() } },
+        orderBy: { startDate: 'desc' },
+        take: 6,
+        select: { title: true, startDate: true, totalAmount: true }
+    }) : [];
 
     // Procedural classification first (deterministic, no LLM): cold / brewing /
     // hot_eligible. See DOCS/CLASSIFICATION.md and classification.js.
     const futureMinHours = (SCORING.classification && SCORING.classification.futureMinHours) ?? 12;
-    // Mode + default trade drive the objective-aware trade gate: outreach can INFER a
-    // missing booking trade from VALUE_PROP; marketplace requires an explicit one.
     const mode = bookingActionToMode(cfg && cfg.defaultBookingAction);
     const defaultTrade = (VALUE_PROP && VALUE_PROP.trade) || (cfg && cfg.defaultTrade) || '';
     const proc = classification.classify(client, booking, {
         futureMinHours, mode, defaultTrade,
         genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
-        bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],   // banned categories are cold forever (retro-enforced in classify)
-        serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],   // out-of-area zips are cold forever (same choke point)
-        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',  // VALUE_PROP TARGET DATES From
-        latestBookingDate: (VALUE_PROP && VALUE_PROP.latestBookingDate) || '',      // VALUE_PROP TARGET DATES To
+        bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],
+        serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],
+        earliestBookingDate: (VALUE_PROP && VALUE_PROP.earliestBookingDate) || '',
+        latestBookingDate: (VALUE_PROP && VALUE_PROP.latestBookingDate) || '',
         orgNameTokens: (SCORING.classification && SCORING.classification.orgNameTokens) || [],
-        recontactAfterDays: require('./gmailState').followUpConfig().recontactAfterDays   // contact is per cycle
+        recontactAfterDays: require('./gmailState').followUpConfig().recontactAfterDays
     });
 
     let status = proc.state === 'hot_eligible' ? 'brewing' : proc.state;
     let reason = proc.reason || (proc.missing && proc.missing.length ? `missing: ${proc.missing.join(', ')}` : null);
+    let judgeTag = null;
 
-    // Only a procedurally hot-eligible leed reaches the LLM. judgeLeed is the sole
-    // promote-gate to hot, judging product-market fit (mode-aware).
-    if (proc.state === 'hot_eligible') {
-        const verdict = await judgeLeedMajority(VALUE_PROP, (client && client.dossier) || '', booking, mode, cfg);
+    // Hard disproof veto (code, not prose): if the booking's own notes explicitly state
+    // there is NO demand evidence or NO outside vendors, never promote to hot.
+    const DISPROOF_RE = /\b(no outside vendors?|no vendor booths?|staff[- ]run only|no direct .{0,25}hiring evidence|no demand evidence found|does not hire outside)\b/i;
+    const rawNotes = String(booking.notes || '').replace(/\s*\[judge:[^\]]*\]/g, '');
+    if (proc.state === 'hot_eligible' && DISPROOF_RE.test(rawNotes)) {
+        status = 'brewing';
+        reason = 'disproof_in_notes: record states no outside vendors or no demand evidence';
+        judgeTag = `[judge: brewing] ${reason}`;
+    } else if (proc.state === 'hot_eligible') {
+        const clientLabel = [client && client.name, client && client.company].filter(Boolean).join(' / ');
+        const verdict = await judgeLeedMajority(VALUE_PROP, (client && client.dossier) || '', booking, mode, cfg, {
+            liveFactlets, pastGigs, clientLabel
+        });
         status = verdict.state;          // 'hot' or 'brewing'
         reason = verdict.reason || reason;
+        judgeTag = `[judge: ${status}] ${String(reason || '').slice(0, 180)}`;
     }
 
-    // Keep the client enrichment signal (dossierScore / contactGate) fresh. KTD4:
-    // dossierScore is an internal enrichment-priority signal, never a promotion gate.
     if (client) await computeClientScore(client.id, null, { client, liveFactlets });
 
-    // Write status ONLY when it actually changed. The old unconditional update bumped
-    // booking.updatedAt on every judge pass even when nothing moved, which made the
-    // booking look "changed" to the proactive sweep's watermark and fed a re-judge
-    // churn loop (measured live: half of all judged bookings re-judged 2-6x in 48h,
-    // always landing in the same bucket).
+    // Persist status change (and judge verdict tag when status changed or first judged).
     if (status !== booking.status) {
-        await prisma.booking.update({ where: { id: bookingId }, data: { status } });
+        const updateData = { status };
+        if (judgeTag) {
+            const baseNotes = rawNotes.trim();
+            updateData.notes = baseNotes ? `${baseNotes} ${judgeTag}`.slice(0, 2000) : judgeTag;
+        }
+        await prisma.booking.update({ where: { id: bookingId }, data: updateData });
     }
 
     return {

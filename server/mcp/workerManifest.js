@@ -21,7 +21,7 @@ const SAVE_COMPLETE = ['save', 'complete_task'];
 const WORKER_MANIFEST = {
     SCRAPE_SOURCE: {
         skill: 'url-loop.md',
-        extensions: ['developer', 'tavily', 'rss'],
+        extensions: ['developer', 'web', 'rss'],
         actions: ['save', 'complete_task', 'mark_source', 'add_sources', 'signal', 'browse'],
         tools: ['pipeline'],
         // fb/ig sources swap in a harvester skill + the chrome bridge. `developer`
@@ -39,9 +39,9 @@ const WORKER_MANIFEST = {
             extensions: ['developer']
         }
     },
-    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['tavily'], actions: [...SAVE_COMPLETE, 'browse'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 8 },
-    DRILL_CONTAINER:     { skill: 'drill-container.md',     extensions: ['tavily'], actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'] },
-    DISCOVER_SOURCES:    { skill: 'discover-sources.md',    extensions: ['tavily'], actions: ['get_config', 'complete_task', 'add_sources'], tools: ['pipeline', 'trades'] },
+    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 8 },
+    DRILL_CONTAINER:     { skill: 'drill-container.md',     extensions: ['web'], actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'] },
+    DISCOVER_SOURCES:    { skill: 'discover-sources.md',    extensions: ['web'], actions: ['get_config', 'complete_task', 'add_sources'], tools: ['pipeline', 'trades'] },
     // MINE_REASON (2026-08-08): the curiosity worker -- given one recontact
     // REASON, hunt backwards through the existing client/booking DB until the
     // affected clients are found. Deliberately a SPAWNED goose session (the
@@ -54,7 +54,13 @@ const WORKER_MANIFEST = {
     // save each organizer + event. DRILL_DOWN then finds the contact; the judge makes it hot.
     // maxTurns: hard cap on the worker's LLM calls (goose/claude --max-turns): the cost governor.
     // maxSearches: web searches + page reads; past it the server refuses and says save and complete.
-    EVENT_HUNT:          { skill: 'event-hunt.md',          extensions: ['tavily'], actions: [...SAVE_COMPLETE, 'browse', 'signal'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 8 },
+    EVENT_HUNT:          { skill: 'event-hunt.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse', 'signal'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 8 },
+    // LIST_RESEARCH (2026-12-13): a list the user asked for in the chat. pipeline research_list
+    // queues one task per area of the service area; the conductor runs them one after another
+    // until every area is done. Each worker writes its finds to the user's file through list_row
+    // (the server writes the file and saves the client). model: the llm.models key it runs on
+    // (falls back to llm.models.worker).
+    LIST_RESEARCH:       { skill: 'list-research.md',       extensions: ['web'], actions: ['list_row', 'complete_task'], tools: ['pipeline', 'find'], maxTurns: 60, maxSearches: 35, model: 'research' },
     // skill:null = IN-PROCESS (never spawns, never connects with ?scope=); the
     // entry is kept so the scope table stays total over historical task types.
     // FIND/ENRICH/DRAFT converted 2026-08-06 (workers/FindClientSourcesWorker.js,

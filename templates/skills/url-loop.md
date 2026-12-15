@@ -27,7 +27,7 @@ to you exist.
   Extract relevant Clients/Factlets/Bookings. Save article URLs as Sources (don't extract them here).
 
 ### channel === "reddit" — old.reddit `.json` through the bridge (NOT read_page)
-Reddit blocks Tavily AND plain Chrome fetches; the reliable path (proven live 2026-07-20)
+Reddit blocks automated plain fetches; the reliable path (proven live 2026-07-20)
 is old-Reddit's raw JSON endpoints through `precrime__pipeline({ action:"browse", url })`:
 1. Rewrite the source url to its old-Reddit JSON listing:
    `https://old.reddit.com/r/<sub>/new.json` — and for a targeted pass,
@@ -43,8 +43,8 @@ is old-Reddit's raw JSON endpoints through `precrime__pipeline({ action:"browse"
 
 ### default web (directory, blog, website, fb, ig, x, unknown)
 `web__read_page({ url })`. Fails → complete `failed`.
-(The wrapper may serve this through the user's own Chrome at zero Tavily cost —
-the result then carries `via:"chrome_browse"`. Treat it exactly like a Tavily
+(All page reads run through the user's own Chrome at zero credit cost —
+the result carries `via:"chrome_browse"`.)
 extract; do NOT retry or re-fetch because of that field.)
 From content, extract only VALUE_PROP-relevant:
 - Clients: **BUYERS ONLY** — people/businesses that could plausibly HIRE the VALUE_PROP

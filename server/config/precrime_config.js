@@ -254,7 +254,6 @@ function applyApiKeysToProcessEnv(cfg) {
         OPENAI_API_KEY:         cfg.apiKeys.openai,
         ANTHROPIC_API_KEY:      cfg.apiKeys.anthropic,
         OPENROUTER_API_KEY:     cfg.apiKeys.openrouter,
-        TAVILY_API_KEY:         cfg.apiKeys.tavily,
         SCRAPECREATORS_API_KEY: cfg.apiKeys.scrapecreators,
         XAI_API_KEY:            cfg.apiKeys.xai
     };

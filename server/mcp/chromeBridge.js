@@ -10,9 +10,117 @@
 // nobody holds the bridge open. Calls are serialized in-module (one browse at a
 // time) so concurrent orchestrator requests never race each other.
 
+const { execFile } = require('child_process');
+
 const BRIDGE_URL = 'http://127.0.0.1:12306/mcp';
 const BRIDGE_TIMEOUT_MS = 25000;
 const MAX_TEXT_CHARS = 9000;   // lean: cap page text like tavily_lean does
+
+// PERSISTENT MINIMIZED WORKER WINDOW (2026-12-14). Opening and closing `newWindow: true`
+// on every fetch flashed a 1280x720 Chrome window in the center of the user's screen
+// every few seconds. PRECRIME now keeps ONE dedicated 420x300 worker window anchored by
+// ANCHOR_URL, parks its restore position in the upper-right corner and minimizes it
+// (SW_SHOWMINNOACTIVE, zero focus steal), and opens/closes background tabs inside it.
+const ANCHOR_URL = 'https://example.com/?precrime_worker=1';
+const WORKER_WIN_WIDTH = 420;
+const WORKER_WIN_HEIGHT = 300;
+let _workerWindowId = null;
+let _anchorTabId = null;
+
+const PS_WIN32_HELPER = `
+Add-Type @"
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+public class PrecrimeWin32 {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+
+    public static List<long> GetChromeWindows(out List<string> titles) {
+        var list = new List<long>();
+        var tlist = new List<string>();
+        EnumWindows((hWnd, lParam) => {
+            if (!IsWindowVisible(hWnd)) return true;
+            var cls = new StringBuilder(64);
+            GetClassName(hWnd, cls, 64);
+            if (cls.ToString() != "Chrome_WidgetWin_1") return true;
+            var sb = new StringBuilder(256);
+            GetWindowText(hWnd, sb, 256);
+            var title = sb.ToString();
+            if (title.Length == 0) return true;
+            list.Add(hWnd.ToInt64());
+            tlist.Add(title);
+            return true;
+        }, IntPtr.Zero);
+        titles = tlist;
+        return list;
+    }
+
+    public static bool ParkAndMinimize(long hwndVal) {
+        IntPtr hWnd = new IntPtr(hwndVal);
+        if (!IsIconic(hWnd)) {
+            int screenW = GetSystemMetrics(0);
+            int w = ${WORKER_WIN_WIDTH};
+            int h = ${WORKER_WIN_HEIGHT};
+            int x = Math.Max(0, screenW - w - 16);
+            int y = 16;
+            SetWindowPos(hWnd, IntPtr.Zero, x, y, w, h, 0x0014);
+            ShowWindow(hWnd, 7);
+        }
+        return IsIconic(hWnd);
+    }
+}
+"@
+`;
+
+function _runPsJson(body) {
+    if (process.platform !== 'win32') return Promise.resolve(null);
+    return new Promise((resolve) => {
+        execFile(
+            'powershell.exe',
+            ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', PS_WIN32_HELPER + '\n' + body],
+            { encoding: 'utf8', timeout: 6000, windowsHide: true },
+            (err, stdout) => {
+                if (err || !stdout || !stdout.trim()) return resolve(null);
+                try { resolve(JSON.parse(stdout.trim())); } catch (_) { resolve(null); }
+            }
+        );
+    });
+}
+
+async function _listChromeHwnds() {
+    const res = await _runPsJson(`
+$titles = $null
+$ids = [PrecrimeWin32]::GetChromeWindows([ref]$titles)
+$out = @()
+for ($i = 0; $i -lt $ids.Count; $i++) {
+    $h = [IntPtr]::new($ids[$i])
+    $out += @{ hwnd = $ids[$i]; title = $titles[$i]; iconic = [PrecrimeWin32]::IsIconic($h) }
+}
+$out | ConvertTo-Json -Compress
+`);
+    if (!res) return [];
+    return Array.isArray(res) ? res : [res];
+}
+
+async function _parkAndMinimizeHwnd(hwnd) {
+    if (!hwnd) return;
+    await _runPsJson(`[PrecrimeWin32]::ParkAndMinimize(${Number(hwnd)}) | ConvertTo-Json -Compress`);
+}
+
+async function _parkWorkerWindowByTitle() {
+    const wins = await _listChromeHwnds();
+    const hit = wins.find(w => /Example Domain|precrime_worker/i.test(w.title || ''));
+    if (hit && !hit.iconic) await _parkAndMinimizeHwnd(hit.hwnd);
+}
 
 // PER-DOMAIN PACING + BLOCK COOLDOWN (2026-07-20): reddit's perimeter security
 // blocked us after back-to-back machine-speed fetches. Because EVERY browse call
@@ -30,9 +138,18 @@ const PACING_MS = (() => {
         return Number.isFinite(v) && v >= 0 ? v : 30000;
     } catch (_) { return 30000; }
 })();
+const SOCIAL_PACING_DOMAINS = new Set(['reddit.com', 'facebook.com', 'instagram.com', 'x.com', 'twitter.com', 'linkedin.com', 'nextdoor.com']);
+const SEARCH_PACING_MS = 6000;   // polite ~4.2-7.8s jitter for DuckDuckGo HTML (5x faster than 30s social pacing)
+const SITE_PACING_MS   = 3000;   // polite ~2.1-3.9s jitter for ordinary org/facility websites
 const BLOCK_COOLDOWN_MS = 45 * 60 * 1000;
 const BLOCK_RE = /blocked by network security|verify (that )?you are (a )?human|are you a robot|unusual traffic from your|attention required.{0,40}cloudflare|access to this page has been denied/i;
 const _domainState = new Map();   // registrable domain -> { lastHitAt, coolUntil }
+
+function _pacingForDomain(domain) {
+    if (SOCIAL_PACING_DOMAINS.has(domain)) return PACING_MS;       // full 30s anti-bot pacing for social platforms
+    if (domain === 'duckduckgo.com') return Math.min(PACING_MS, SEARCH_PACING_MS);
+    return Math.min(PACING_MS, SITE_PACING_MS);
+}
 
 function _domainOf(url) {
     try {
@@ -86,9 +203,55 @@ function toolText(rpc) {
 // One browse at a time: chain every call onto this promise.
 let _queue = Promise.resolve();
 
+async function _ensureWorkerWindow(sid, navTo) {
+    if (_workerWindowId) return _workerWindowId;
+    try {
+        const wtRes = await bridgePost(sid, {
+            jsonrpc: '2.0', id: 90, method: 'tools/call',
+            params: { name: 'get_windows_and_tabs', arguments: {} }
+        });
+        const wt = JSON.parse(toolText(wtRes.json) || '{}');
+        for (const w of (wt.windows || [])) {
+            const hit = (w.tabs || []).find(t => String(t.url || '').includes('precrime_worker=1'));
+            if (hit) {
+                _workerWindowId = w.windowId;
+                _anchorTabId = hit.tabId;
+                const stale = (w.tabs || []).map(t => t.tabId).filter(id => id && id !== _anchorTabId);
+                if (stale.length) {
+                    await bridgePost(sid, {
+                        jsonrpc: '2.0', id: 91, method: 'tools/call',
+                        params: { name: 'chrome_close_tabs', arguments: { tabIds: stale } }
+                    }).catch(() => {});
+                }
+                await _parkWorkerWindowByTitle();
+                return _workerWindowId;
+            }
+        }
+    } catch (_) { /* fall through to create */ }
+
+    const beforeWins = await _listChromeHwnds();
+    const beforeSet = new Set(beforeWins.map(w => w.hwnd));
+    const info = await navTo({
+        url: ANCHOR_URL,
+        newWindow: true,
+        width: WORKER_WIN_WIDTH,
+        height: WORKER_WIN_HEIGHT
+    });
+    _workerWindowId = info.windowId;
+    _anchorTabId = info.tabId || (info.tabs && info.tabs[0] && info.tabs[0].tabId) || null;
+    if (!_workerWindowId) throw new Error('navigate: could not create worker window');
+
+    const afterWins = await _listChromeHwnds();
+    const created = afterWins.find(w => !beforeSet.has(w.hwnd))
+        || afterWins.find(w => /Example Domain|precrime_worker/i.test(w.title || ''));
+    if (created) await _parkAndMinimizeHwnd(created.hwnd);
+    return _workerWindowId;
+}
+
 async function _browse(url, contentArgs) {
     let sid = null;
     let tabId = null;
+    let ownedTab = false;
     try {
         const init = await bridgePost(null, {
             jsonrpc: '2.0', id: 1, method: 'initialize',
@@ -98,15 +261,10 @@ async function _browse(url, contentArgs) {
         _activeSid = sid;
         if (!sid) throw new Error('bridge gave no session id');
         await bridgePost(sid, { jsonrpc: '2.0', method: 'notifications/initialized' });
-        // BACKGROUND TAB (2026-11-18). Every navigate used to ACTIVATE the tab and focus the
-        // window, so each PRECRIME fetch yanked the cursor out of whatever the user was
-        // typing -- and it navigated the user's ACTIVE tab, replacing their page. Now PRECRIME
-        // opens its own window (background: true = never focused). The user's own tabs are
-        // never touched.
         const navTo = async (args) => {
             const r = await bridgePost(sid, {
                 jsonrpc: '2.0', id: 2, method: 'tools/call',
-                params: { name: 'chrome_navigate', arguments: { ...args, url, background: true } }
+                params: { name: 'chrome_navigate', arguments: { url, ...args, background: true } }
             });
             if (r.json && r.json.error) throw new Error(`navigate: ${r.json.error.message}`);
             let info = {};
@@ -116,14 +274,27 @@ async function _browse(url, contentArgs) {
             }
             return info;
         };
-        // OPEN, READ, CLOSE (2026-11-29). Reusing one tab leaked a new window every time the
-        // reuse navigate failed, so Chrome filled with dozens of windows. Each fetch now opens
-        // its own background window and the finally block closes it after the page is read.
-        const info = await navTo({ newWindow: true });
-        tabId = info.tabs && info.tabs[0] && info.tabs[0].tabId;
+        // Open a background tab inside ONE persistent minimized PRECRIME worker window.
+        // Never touches the user's own tabs/windows, and never flashes windows on screen.
+        let winId = await _ensureWorkerWindow(sid, navTo);
+        let info;
+        try {
+            info = await navTo({ windowId: winId });
+        } catch (e) {
+            if (/no window with id|window.*not found/i.test(e.message)) {
+                _workerWindowId = null;
+                _anchorTabId = null;
+                winId = await _ensureWorkerWindow(sid, navTo);
+                info = await navTo({ windowId: winId });
+            } else {
+                throw e;
+            }
+        }
+        tabId = info.tabId || (info.tabs && info.tabs[0] && info.tabs[0].tabId);
         if (!tabId) throw new Error('navigate: bridge did not return a tab id');
-        // Give the page a moment to render before extracting text.
-        await new Promise(r => setTimeout(r, 2000));
+        ownedTab = info.message !== 'Activated existing tab' && tabId !== _anchorTabId;
+        // Give the page a moment to render (JS-free DuckDuckGo HTML needs less wait than full JS sites).
+        await new Promise(r => setTimeout(r, contentArgs && contentArgs.htmlContent ? 800 : 1500));
         const content = await bridgePost(sid, {
             jsonrpc: '2.0', id: 3, method: 'tools/call',
             params: { name: 'chrome_get_web_content', arguments: { ...(contentArgs || { textContent: true }), tabId, background: true } }
@@ -134,8 +305,9 @@ async function _browse(url, contentArgs) {
         const text = contentArgs && contentArgs.htmlContent ? raw : raw.slice(0, MAX_TEXT_CHARS);
         return { ok: true, url, text };
     } finally {
-        // Close the tab this fetch opened (its window goes with it), success or failure.
-        if (sid && tabId) {
+        // Close ONLY the background fetch tab we created; keep _anchorTabId alive so the
+        // minimized worker window stays open and never flashes, and never close a user tab.
+        if (sid && tabId && ownedTab) {
             try {
                 await bridgePost(sid, {
                     jsonrpc: '2.0', id: 4, method: 'tools/call',
@@ -177,7 +349,7 @@ async function _pacedBrowse(url, contentArgs, enqueuedAt) {
         const min = Math.ceil((st.coolUntil - Date.now()) / 60000);
         return { ok: false, url, error: `"${domain}" triggered a bot-block earlier -- cooling down ${min} more min. Do NOT retry it now; move on to other work.` };
     }
-    const gap = PACING_MS * (0.7 + Math.random() * 0.6);   // ±30% jitter
+    const gap = _pacingForDomain(domain) * (0.7 + Math.random() * 0.6);   // ±30% jitter
     const wait = st.lastHitAt + gap - Date.now();
     // QUEUE DEADLINE: the caller (a worker tool call) gives up at 60s. If this request
     // cannot start in time, refuse it now; running it anyway helps no one and makes

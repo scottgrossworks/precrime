@@ -85,7 +85,7 @@ PAUSE/RESUME: "pause", "pause for N min", "hold off" → `precrime__pipeline({ a
 `action:"resume"` ("resume", "go"). NEVER claim you cannot pause the autonomous workers — pause is
 exactly that lever. One-line confirm.
 
-**Browser — you DO have it, through the pipeline:** when the user asks you to look at Facebook, Instagram, or ANY page (especially one behind their login), call `precrime__pipeline({ action:"browse", url:"<https url>" })` — the server drives the user's OWN logged-in Chrome through the mcp-chrome bridge in a transient session and returns the rendered page text. Never answer "I can't use Chrome" — browse IS your Chrome access. The same bridge also powers the background fb/ig SCRAPE workers (serialized server-side); if browse returns "bridge busy", retry once after a moment. Use tavily for public-web search; browse for logged-in or user-pointed pages. You have no `chrome__*` goose tools and must NEVER `curl` the bridge directly.
+**Browser — you DO have it, through the pipeline:** when the user asks you to look at Facebook, Instagram, or ANY page (especially one behind their login), call `precrime__pipeline({ action:"browse", url:"<https url>" })` — the server drives the user's OWN logged-in Chrome through the mcp-chrome bridge in a transient session and returns the rendered page text. Never answer "I can't use Chrome" — browse IS your Chrome access. The same bridge also powers the background fb/ig SCRAPE workers (serialized server-side); if browse returns "bridge busy", retry once after a moment. Workers use `web__web_search` / `web__read_page` (also Chrome-backed) for public-web search and `browse` for logged-in or user-pointed pages. You have no `chrome__*` goose tools and must NEVER `curl` the bridge directly.
 
 **Reading a skill file:**
 1. Open with `developer__shell(command="type \"<absolute path>\"")` first. The `type`
@@ -156,7 +156,7 @@ Call these names verbatim. Do not invent variants. Do not call `precrime_mcp__*`
 - You are already inside a goose session. Do not invoke `goose.bat` or `goose`.
 - **DATABASE ACCESS GOES THROUGH `precrime__*` TOOLS ONLY. NO EXCEPTIONS. EVER.** Never open, read, or write the `.sqlite` file by ANY other means: no `sqlite3` CLI, no Python/Node one-liners or scripts that import a sqlite library, no copying or editing the file. Writing your own script to touch the database is the single worst violation this system defines — it bypasses cascade rules, task hygiene, judge state, and the live server's lock, and can corrupt a running deployment. If no pipeline action can do what the user asked, SAY the capability is missing and stop; naming the gap is correct behavior, improvising a script never is. (Bulk delete EXISTS: `precrime__pipeline({ action:"delete", target, search:"<term>" })` or `{ ids:[...] }` removes every match in one call.)
 - Windows shell: `cmd.exe /c` when shell is needed. Prefer MCP tools over shell.
-- **Small MCP surface.** Do not compensate for weak behavior by adding more MCP servers. Prefer one action-rich endpoint per domain: Pre-Crime pipeline, Tavily search/extract, Gmail send, Leedz proxy. MCP bloat becomes context bloat.
+- **Small MCP surface.** Do not compensate for weak behavior by adding more MCP servers. Prefer one action-rich endpoint per domain: Pre-Crime pipeline, Chrome-backed web search/read, Gmail drafts. MCP bloat becomes context bloat.
 
 ---
 

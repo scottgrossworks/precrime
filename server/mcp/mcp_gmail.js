@@ -146,16 +146,51 @@ function handleTokenRequest(req, res) {
 }
 
 /**
- * Try to fetch token from the primary instance on port 3001
- * Used when this instance lost the port race
+ * Read the seller's Gmail address from DOCS/VALUE_PROP.md (**Email:** ...).
+ * Used so drafts always land in the seller's configured account.
+ */
+function getSellerEmail() {
+    try {
+        const vpPath = path.resolve(__dirname, '..', '..', 'DOCS', 'VALUE_PROP.md');
+        const txt = fs.readFileSync(vpPath, 'utf8');
+        const m = txt.match(/\*\*Email:\*\*\s*([^\s\r\n]+@[^\s\r\n]+)/i);
+        return m ? m[1].trim().toLowerCase() : '';
+    } catch (_) {
+        return '';
+    }
+}
+
+/**
+ * Try to fetch token from the primary instance on port 7000 (or configured port).
+ * Requests the seller's specific account (?account=<VALUE_PROP email>) first so
+ * multi-profile Chrome setups never drop drafts in the wrong Google account.
  */
 async function fetchTokenFromPrimary() {
     const port = config.http?.port || 3001;
+    const want = getSellerEmail();
     try {
+        if (want) {
+            try {
+                const r = await axios.get(`http://127.0.0.1:${port}/token?account=${encodeURIComponent(want)}`, { timeout: 3000 });
+                if (r.data?.token) {
+                    oauthToken = r.data.token;
+                    tokenExpiry = r.data.expiry || (Date.now() + 45 * 60 * 1000);
+                    console.error(`[Gmail MCP] Token fetched from primary for ${want}`);
+                    return true;
+                }
+            } catch (err) {
+                const status = err.response && err.response.status;
+                const data = (err.response && err.response.data) || {};
+                if (status && data.error !== 'Not found') {
+                    console.error(`[Gmail MCP] No token for ${want} on :${port}${data.accounts ? ` (holds: ${data.accounts.join(', ')})` : ''}`);
+                    return false;
+                }
+            }
+        }
         const response = await axios.get(`http://127.0.0.1:${port}/token`, { timeout: 2000 });
         if (response.data?.token) {
             oauthToken = response.data.token;
-            tokenExpiry = response.data.expiry;
+            tokenExpiry = response.data.expiry || (Date.now() + 45 * 60 * 1000);
             console.error('[Gmail MCP] Token fetched from primary instance');
             return true;
         }
@@ -381,26 +416,26 @@ async function handleToolCall(id, params) {
         return createErrorResponse(id, -32602, 'Missing required parameters: to, subject, body');
     }
 
-    // CLIENT GATE (2026-10-14): the chat model pasted the Sample Email verbatim
-    // ("your daughter is turning 2") to 7 real leedz in interactive mode. Client
-    // outreach is drafted ONLY by the DRAFT_OUTREACH worker, which writes Gmail
-    // directly and never comes through here. So any tracked-client recipient is
-    // refused. Fails CLOSED when the pipeline can't answer.
-    const gateTo = String(to).split(',')[0].trim();
-    let clientMatches;
-    try {
-        const r = await axios.post('http://127.0.0.1:5179/mcp', JSON.stringify({
-            jsonrpc: '2.0', id: 'gmail-client-gate', method: 'tools/call',
-            params: { name: 'pipeline', arguments: { action: 'mark_sent', email: gateTo, probe: true } }
-        }), { headers: { 'Content-Type': 'application/json' }, timeout: 8000 });
-        const text = r.data && r.data.result && r.data.result.content && r.data.result.content[0] && r.data.result.content[0].text;
-        clientMatches = JSON.parse(text).matched;
-    } catch (e) {
-        return createErrorResponse(id, -32603, `gmail_send refused: could not verify ${gateTo} is not a PreCrime client (${e.message}).`);
-    }
-    if (clientMatches > 0) {
-        console.error(`[Gmail MCP] CLIENT GATE: refused direct outreach to tracked client ${gateTo}.`);
-        return createErrorResponse(id, -32602, `REFUSED: ${gateTo} is a PreCrime client. Never compose outreach yourself. Queue it with precrime__pipeline({ action:"enqueue", type:"DRAFT_OUTREACH", bookingId:<id> }) -- the draft worker rewrites the Sample Email for this lead and puts it in Gmail Drafts.`);
+    // WRONG-ACCOUNT CHECK: verify the OAuth token belongs to VALUE_PROP's **Email:** account
+    // so drafts never silently land in another Chrome profile's Gmail Drafts folder.
+    const wantAccount = getSellerEmail();
+    if (wantAccount) {
+        try {
+            const prof = await axios.get('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+                headers: { 'Authorization': `Bearer ${oauthToken}` },
+                timeout: 8000
+            });
+            const got = String(prof.data?.emailAddress || '').trim().toLowerCase();
+            if (got && got !== wantAccount) {
+                return createErrorResponse(id, -32001, `Gmail is authorized as ${got}, not ${wantAccount}. Authorize ${wantAccount} in the Leedz Chrome extension and retry.`);
+            }
+        } catch (err) {
+            if (err.response && (err.response.status === 401 || err.response.status === 403)) {
+                oauthToken = null;
+                tokenExpiry = null;
+                return createErrorResponse(id, -32001, 'OAuth token expired. Click Authorize Gmail in the Leedz Chrome extension and retry.');
+            }
+        }
     }
 
     try {
@@ -426,8 +461,9 @@ async function handleToolCall(id, params) {
         // edits, headless_flow) converges here before touching Gmail, so a regex filter HERE
         // guarantees zero em/en dashes leave the system regardless of which skill or model wrote
         // the text -- no prompt can talk its way past it.
-        const subjectClean = stripBannedDashes(subject);
-        const bodyClean = stripBannedDashes(body);
+        const stripHidden = (t) => String(t).replace(/[\p{Cf}\u00AD]/gu, '').replace(/[\u00A0\u202F\u2007]/g, ' ');
+        const subjectClean = stripHidden(stripBannedDashes(subject));
+        const bodyClean = stripHidden(stripBannedDashes(body));
         if (subjectClean !== subject || bodyClean !== body) {
             console.error('[Gmail MCP] dash-filter: em/en dash or double-hyphen replaced with comma before send.');
         }

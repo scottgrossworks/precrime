@@ -6,7 +6,7 @@
   "defaultMode": "interactive",
   "_chromeScrape_note": "true = background fb/ig SCRAPE workers drive your logged-in Chrome via the mcp-chrome bridge (:12306), in EVERY mode. Requires mcp-chrome-bridge + the extension. The bridge is single-client and the pipeline owns it: the conductor serializes browser workers to one at a time. The orchestrator has no chrome tools.",
   "chromeScrape": false,
-  "_browseFirst_note": "true (default) = every tavily_extract call FIRST tries the user's own logged-in Chrome (pipeline browse action, paced + serialized + bot-block-cooled) at ZERO Tavily credit cost, falling back to a billed Tavily extract only when the server/bridge/Chrome is unavailable, the domain is cooling after a bot-block, or the render came back thin. Searches always stay on Tavily (never scrape Google result pages from your real IP). Redirects are logged to logs/tavily_lean.log as browse_extract lines.",
+  "_browseFirst_note": "Web search and page reads run through the user's own Chrome via the pipeline server (:5179 -> Chrome bridge :12306). Logged to logs/web_mcp.log.",
   "browseFirst": true,
   "_browsePacingMs_note": "SPEED IS NOT THE GOAL -- staying invisible is. Minimum milliseconds between chrome-bridge fetches to the SAME domain (old.reddit.com and www.reddit.com count as one). Every browse caller (workers, orchestrator, signal drills) shares ONE paced queue, and +/-30% random jitter is applied so the rhythm never looks mechanical. If a fetched page looks like a bot-block wall, that domain is automatically frozen for 45 minutes. 30000 (30s) is deliberately conservative: raise only if scraping stalls, LOWER it never below 10000, and if a platform still blocks us the answer is a higher value, not retries.",
   "browsePacingMs": 30000,
@@ -14,7 +14,6 @@
     "openai": "",
     "anthropic": "",
     "openrouter": "",
-    "tavily": "",
     "scrapecreators": "",
     "xai": "",
     "square": "",
@@ -27,9 +26,7 @@
     "_models_note": "OPTIONAL per-role overrides. Unset roles fall back to `model`. Roles: judge (hot/brewing verdicts, ~150-400/session, one word out), gate (container-vendor YES/NO, one word out), reason (re-contact reasons, short JSON list), apply (factlet/enrichment JSON), draft (the outreach email). SPEND ASYMMETRICALLY: judge+gate+reason are high-volume and want the cheapest fast model; draft is the LOWEST-volume call in the system (user-triggered only) and the only output a customer ever reads -- give it your best model, the cost is negligible.",
     "_reasoning_note": "Reasoning effort is set per-role IN CODE (server/mcp/factlets.js REASONING_EFFORT), not here: draft='high', apply='medium', everything else='low'. It is not a config knob because it must stay coupled to the max_tokens floor -- on OpenRouter, hidden reasoning tokens count against max_tokens, so raising effort without raising headroom truncates the visible answer. If you point `draft` at a reasoning model it will now actually think; if you point it at a non-reasoning model the field is ignored.",
     "models": {
-      "draft": "anthropic/claude-sonnet-5",
-      "reason": "anthropic/claude-opus-5.5",
-      "_reason_note": "The PLANNER (the daily plan of attack). One call per day, so use the strongest reasoning model: the plan decides where every worker goes. ~$0.19/plan on claude-opus-5.5 (2026-12-10). The cheap flash model wrote formulaic plans and got facts wrong."
+      "draft": "anthropic/claude-sonnet-5"
     },
     "baseUrl": "https://openrouter.ai/api/v1"
   },
@@ -59,10 +56,6 @@
       "factletBacklogDiscoveryPause": 25
     }
   },
-  "plan": {
-    "_movesPerDay_note": "THE DAILY PLAN OF ATTACK. The plan is made once per calendar day (first run of the day; a restart reuses it). movesPerDay = how many moves the planner picks, each one worker task (web hunt, social search, or client-book mine); it also caps EVENT_HUNT tasks per session. Each move costs roughly 100k-270k worker tokens (about $0.004-0.009 on qwen3.7-flash, 2026-12-10). 5 = a few strong bets; raise to 12 on a cheap worker model. Restart to apply.",
-    "movesPerDay": 5
-  },
   "_workers_note": "No workers block on purpose: orchestrator is chosen by the LAUNCHER, not config. precrime.bat sets PRECRIME_WORKER_* (Claude); goose.bat sets none -> conductor uses its goose defaults (goose run --instructions <skill>). Hardcoding gooseBin here would force one orchestrator on both paths. Conductor defaults cover pollMs/maxWorkers/port/skillsRoot.",
   "recycler": {
     "factletStaleDays": 30,
@@ -79,9 +72,5 @@
   "workers": {
     "_maxWorkers_note": "CONCURRENCY vs PROVIDER RPM: total simultaneous workers (goose spawns + background in-process jobs). Each worker makes ~8-12 LLM requests/min (one per tool turn) and ALL workers + the server's own judge/apply calls share ONE provider rate limit. On a 50 rpm budget (openrouter free tiers) 10 workers is ~2x over budget and guarantees rate-limit ORPHANs the moment the queue fills; 4 stays under it. Raise only on a paid tier with real rpm headroom. Focus > breadth: fewer workers also means the vertical (drill) work gets the rpm budget instead of the horizontal sweep.",
     "maxWorkers": 4
-  },
-  "followUp": {
-    "_note": "ONE EMAIL PER CLIENT PER CYCLE. Before any draft, Gmail Sent is checked (read-only): an address emailed within recontactAfterDays gets no draft (no reply = not interested). Emailed longer ago = a new cycle. Restart to apply.",
-    "recontactAfterDays": 300
   }
 }

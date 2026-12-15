@@ -88,20 +88,20 @@ function gooseExtArgs(taskType) {
     // function-name-must-start-with-a-letter rule (see host note above) still holds.
     const precrime  = `--with-streamable-http-extension "http://localhost:5179/mcp?scope=${taskType}"`;
     const developer = '--with-builtin developer';
-    const tavily    = ext(`python ${path.join(PRECRIME_ROOT, 'tools', 'tavily_lean_mcp.py')}`);
+    const web       = ext(`python ${path.join(PRECRIME_ROOT, 'tools', 'web_mcp.py')}`);
     const rss       = ext(`node ${path.join(PRECRIME_ROOT, 'rss', 'rss-scorer-mcp', 'index.js')}`);
     const base = [precrime, developer];            // every worker: the pipeline tool + shell
     switch (taskType) {
-        case 'SCRAPE_SOURCE':       return [...base, tavily, rss];
+        case 'SCRAPE_SOURCE':       return [...base, web, rss];
         case 'DRILL_DOWN':
         case 'DRILL_CONTAINER':
         case 'ENRICH_CLIENT':
         case 'FIND_CLIENT_SOURCES':
-        case 'DISCOVER_SOURCES':    return [...base, tavily];
+        case 'DISCOVER_SOURCES':    return [...base, web];
         case 'LAST_30_DAYS':
         case 'APPLY_FACTLET':
         case 'DRAFT_OUTREACH':      return base;   // no external research -- pipeline + shell only
-        default:                    return [...base, tavily];
+        default:                    return [...base, web];
     }
 }
 
@@ -116,8 +116,8 @@ function gooseExtArgs(taskType) {
 // (kept for reference; no longer called). Validate output with `goose recipe validate`.
 // ---------------------------------------------------------------------------
 const _fwd = p => p.replace(/\\/g, '/');                 // YAML: backslash starts an escape
-const _TAVILY_ARG = _fwd(path.join(PRECRIME_ROOT, 'tools', 'tavily_lean_mcp.py'));
-const _RSS_ARG    = _fwd(path.join(PRECRIME_ROOT, 'rss', 'rss-scorer-mcp', 'index.js'));
+const _WEB_ARG = _fwd(path.join(PRECRIME_ROOT, 'tools', 'web_mcp.py'));
+const _RSS_ARG = _fwd(path.join(PRECRIME_ROOT, 'rss', 'rss-scorer-mcp', 'index.js'));
 
 // The per-type extension SET, emitted as recipe YAML lines (2-space list indent).
 // browserChannel (fb/ig, from the task row): the worker drives the user's logged-in
@@ -126,15 +126,21 @@ const _RSS_ARG    = _fwd(path.join(PRECRIME_ROOT, 'rss', 'rss-scorer-mcp', 'inde
 // Tavily (login-wall chrome, not posts), so shipping the tavily schema would be
 // per-turn token waste. The bridge is single-client; the dispatch loop serializes
 // these workers to one at a time.
+// The server's own port, the same rule mcp_server.js listens on (env PRECRIME_PORT > config
+// workers.port > 5179). Was hard-coded 5179, so a test server's workers talked to the live one.
+function serverPort() {
+    const cfg = require('./runtime').PRECRIME_CONFIG || {};
+    return Number(process.env.PRECRIME_PORT) || (cfg.workers && cfg.workers.port) || 5179;
+}
 function recipeExtLines(taskType, browserChannel, taskId) {
     const precrime = [
         '  - type: streamable_http', '    name: precrime',
-        `    uri: "http://127.0.0.1:5179/mcp?scope=${taskType}${taskId ? `&task=${taskId}` : ''}"`, '    timeout: 60',
+        `    uri: "http://127.0.0.1:${serverPort()}/mcp?scope=${taskType}${taskId ? `&task=${taskId}` : ''}"`, '    timeout: 60',
     ];
     const developer = ['  - type: builtin', '    name: developer'];
-    const tavily = [
+    const web = [
         '  - type: stdio', '    name: web', '    cmd: python',
-        `    args: ["${_TAVILY_ARG}"${taskId ? `, "--scope=${taskType}", "--task=${taskId}"` : ''}]`, '    timeout: 60',
+        `    args: ["${_WEB_ARG}"${taskId ? `, "--scope=${taskType}", "--task=${taskId}"` : ''}]`, '    timeout: 60',
     ];
     const rss = [
         '  - type: stdio', '    name: precrime-rss', '    cmd: node',
@@ -144,17 +150,11 @@ function recipeExtLines(taskType, browserChannel, taskId) {
         '  - type: streamable_http', '    name: chrome',
         '    uri: "http://127.0.0.1:12306/mcp"', '    timeout: 60',
     ];
-    // Extension sets come from workerManifest.js (2026-08-06) -- the ONE table of
-    // worker capability. Each worker gets the absolute minimum set its skill
-    // actually calls (every extra schema is a per-turn token tax). The fb/ig
-    // browser branch ships chrome + developer: the harvester skills read shared
-    // rule files, and a DRILL_DOWN Signal task with a browserChannel still drills
-    // through the pipeline `browse` action (no chrome schema for it).
-    const EXT_BLOCKS = { developer, tavily, rss, chrome };
+    const EXT_BLOCKS = { developer, web, rss, chrome };
     const m = WORKER_MANIFEST[taskType];
     const names = (browserChannel && taskType === 'SCRAPE_SOURCE' && m && m.browser)
         ? m.browser.extensions
-        : (m ? m.extensions : ['tavily']);
+        : (m ? m.extensions : ['web']);
     return [...precrime, ...names.flatMap(n => EXT_BLOCKS[n] || [])];
 }
 
@@ -163,18 +163,18 @@ function recipeExtLines(taskType, browserChannel, taskId) {
 // like the goose recipe. 'developer' is claude's own built-in tools, so it maps to nothing.
 function claudeMcpConfig(taskType, browserChannel, taskId) {
     const servers = {
-        precrime: { type: 'http', url: `http://127.0.0.1:5179/mcp?scope=${taskType}${taskId ? `&task=${taskId}` : ''}` }
+        precrime: { type: 'http', url: `http://127.0.0.1:${serverPort()}/mcp?scope=${taskType}${taskId ? `&task=${taskId}` : ''}` }
     };
     const BLOCKS = {
-        tavily: { command: 'python', args: [_TAVILY_ARG, ...(taskId ? [`--scope=${taskType}`, `--task=${taskId}`] : [])] },
+        web:    { command: 'python', args: [_WEB_ARG, ...(taskId ? [`--scope=${taskType}`, `--task=${taskId}`] : [])] },
         rss:    { command: 'node', args: [_RSS_ARG] },
         chrome: { type: 'http', url: 'http://127.0.0.1:12306/mcp' }
     };
-    const NAMES = { tavily: 'web', rss: 'precrime-rss', chrome: 'chrome' };
+    const NAMES = { web: 'web', rss: 'precrime-rss', chrome: 'chrome' };
     const m = WORKER_MANIFEST[taskType];
     const names = (browserChannel && taskType === 'SCRAPE_SOURCE' && m && m.browser)
         ? m.browser.extensions
-        : (m ? m.extensions : ['tavily']);
+        : (m ? m.extensions : ['web']);
     for (const n of names) if (BLOCKS[n]) servers[NAMES[n]] = BLOCKS[n];
     return { mcpServers: servers };
 }
@@ -229,6 +229,7 @@ function taskDesc(task) {
         case 'APPLY_FACTLET': return `apply factlet "${tail || ''}" to matching clients`.trim();
         case 'DRAFT_OUTREACH': return `draft outreach for "${tail || ''}"`.trim();
         case 'DISCOVER_SOURCES': return 'find new scrape sources';
+        case 'LIST_RESEARCH': return `list: ${inp.area || '?'}`;
         default: return task.targetId ? `${task.targetType} ${tail}` : task.targetType;
     }
 }
@@ -269,6 +270,11 @@ function conductorPause(minutes) { return _pauseControl(minutes); }
 // caller can put them back to ready (next launch lists them as unfinished work).
 let _stopControl = () => [];
 function conductorStop() { return _stopControl(); }
+// LIST ONLY (2026-12-13): a list the user asked for (pipeline research_list) starts the
+// conductor when it is dormant, to run THAT list and nothing else: no background work, no
+// replan. When the last area is done it goes dormant again ("list finished"). "Run the
+// workflow" while a list runs turns it into a full run (the list still goes first).
+let listOnly = false;
 function armConductor(opts) {
     // A targeted (re)arm sets the goal and resets the counter for a fresh run.
     // targetHot N>0 = auto-stop after N NEW hot leedz. An EXPLICIT targetHot 0 =
@@ -278,15 +284,20 @@ function armConductor(opts) {
         const t = parseInt(opts.targetHot, 10);
         if (Number.isFinite(t) && t >= 0) { hotTarget = t; hotProduced = 0; }
     }
+    const forList = !!(opts && opts.listOnly);
     if (armed) {
+        if (!forList) listOnly = false;
         if (opts && opts.targetHot != null) {
             console.error(`[conductor] goal updated — ${hotTarget ? `${hotTarget} new hot leed(s), then stop` : 'continuous'}`);
         }
         return;
     }
     armed = true;
+    listOnly = forList;
     armedAt = Date.now(); stoppedAt = 0; stopReason = null;
-    console.error(`[conductor] ARMED — goal: ${hotTarget ? `${hotTarget} new hot leed(s), then stop` : 'continuous'} — claiming & dispatching tasks`);
+    console.error(listOnly
+        ? '[conductor] ARMED for your list only — runs the list areas, nothing else, then goes dormant'
+        : `[conductor] ARMED — goal: ${hotTarget ? `${hotTarget} new hot leed(s), then stop` : 'continuous'} — claiming & dispatching tasks`);
 }
 function isArmed() { return armed; }
 
@@ -404,7 +415,7 @@ async function conductorLoop(cfg, hooks) {
         restRemainingSec: (restReason && restUntil > Date.now()) ? Math.round((restUntil - Date.now()) / 1000) : 0,
         halted: !!haltReason,
         haltReason: haltReason || null,
-        hotProduced, hotTarget,
+        hotProduced, hotTarget, listOnly,
         armedAt, stoppedAt, stopReason, haltedAt,
     });
     let firstSpawnAt = 0;       // start of the current work window (reset after each rest)
@@ -429,7 +440,7 @@ async function conductorLoop(cfg, hooks) {
     };
     _stopControl = () => {
         if (armed) { stoppedAt = Date.now(); stopReason = 'you quit the run'; }
-        armed = false;
+        armed = false; listOnly = false;
         const ids = [];
         for (const [taskId, a] of active.entries()) {
             clearTimeout(a.killTimer);
@@ -506,7 +517,7 @@ async function conductorLoop(cfg, hooks) {
         // must reach terminal before the next replan or the pipeline deadlocks. Runs
         // synchronously in-process (no worker spawn), using the server's LLM.
         let stateChanged = false;   // did an in-process task actually change GATING state?
-        if (runInProcess) {
+        if (runInProcess && !listOnly) {
             let inproc = [];
             try {
                 inproc = await conductorGetReadyInProcessTasks(maxWorkers);
@@ -629,7 +640,7 @@ async function conductorLoop(cfg, hooks) {
         if (slots > 0) {
             let tasks;
             try {
-                tasks = await conductorGetReadyTasks(slots);
+                tasks = await conductorGetReadyTasks(slots, { listOnly });
             } catch (e) {
                 console.error('[conductor] poll error:', e.message);
                 await sleep(pollMs);
@@ -653,6 +664,15 @@ async function conductorLoop(cfg, hooks) {
                     let browserBusy = false;
                     for (const a of active.values()) { if (a.browserChannel) { browserBusy = true; break; } }
                     if (browserBusy) continue;
+                }
+
+                // LIST_RESEARCH ONE AT A TIME (2026-12-13): every web search goes through ONE paced
+                // Chrome queue (about 30s per search, chromeBridge.js), so a second list worker only
+                // collects "browser queue busy" refusals and both cover less. One worker, every search lands.
+                if (task.type === 'LIST_RESEARCH') {
+                    let listBusy = false;
+                    for (const a of active.values()) { if (a.type === 'LIST_RESEARCH') { listBusy = true; break; } }
+                    if (listBusy) continue;
                 }
 
                 // Atomic claim -- skip if another conductor or worker beat us.
@@ -710,6 +730,11 @@ async function conductorLoop(cfg, hooks) {
                         targetDates: { from: vp.earliestBookingDate || null, to: vp.latestBookingDate || null,
                                        occasions: vp.targetOccasions || [] }
                     };
+                }
+                // LIST_RESEARCH: what the vendor sells and the service area (never list a place outside it).
+                if (task.type === 'LIST_RESEARCH') {
+                    const vp = require('./runtime').VALUE_PROP || {};
+                    _packet.vp = { trade: vp.trade, geography: vp.geography };
                 }
                 // Packet + terse directive ride the end of the instructions (recency
                 // position, strong for instruction-following).
@@ -769,7 +794,7 @@ async function conductorLoop(cfg, hooks) {
                         console.error(`[conductor] cmd task=${task.id.slice(-6)}: ${cmdLine.slice(0, 160)}${cmdLine.length > 160 ? '…' : ''}`);
                     }
                     proc = spawn('cmd.exe', ['/c', tmpBat], {
-                        env:   { ...process.env, ...workerModelEnv(), PRECRIME_TASK_ID: task.id, PRECRIME_TASK_TYPE: task.type },
+                        env:   { ...process.env, ...workerModelEnv(task.type), PRECRIME_TASK_ID: task.id, PRECRIME_TASK_TYPE: task.type },
                         stdio: ['ignore', 'pipe', 'pipe']
                     });
                     const _clean = () => setTimeout(() => {
@@ -790,7 +815,7 @@ async function conductorLoop(cfg, hooks) {
                     // GUARD: log argv (skill body elided unless recipe) so the active flag is visible.
                     console.error(`[conductor] spawn → task=${task.id} cmd=${workerBin} ${argv.slice(0, useRecipe ? argv.length : -1).join(' ')}${useRecipe ? '' : ' <skill>'}`);
                     proc = spawn(workerBin, argv, {
-                        env:   { ...process.env, ...workerModelEnv(), PRECRIME_TASK_ID: task.id, PRECRIME_TASK_TYPE: task.type },
+                        env:   { ...process.env, ...workerModelEnv(task.type), PRECRIME_TASK_ID: task.id, PRECRIME_TASK_TYPE: task.type },
                         stdio: ['ignore', 'pipe', 'pipe']
                     });
                     if (tmpRecipe) {
@@ -937,6 +962,12 @@ async function conductorLoop(cfg, hooks) {
         // genuinely no work this pass; back off for idleReplanCooldownMs so we do
         // not busy-loop the planner. As each session's budget exhausts the planner
         // closes it; the next replan (session_id omitted) opens a fresh session.
+        if (listOnly && readyCount === 0 && active.size === 0) {
+            armed = false; listOnly = false;
+            stoppedAt = Date.now(); stopReason = 'your list is finished (every area done)';
+            console.error('[conductor] LIST FINISHED — every area done; dormant again.');
+            continue;
+        }
         if (replan && readyCount === 0 && active.size === 0) {
             const now = Date.now();
             if (now - lastReplanAt >= idleReplanCooldownMs) {
@@ -998,13 +1029,13 @@ function turnFlag(type) {
 // The plan log's result line for a plan move or a drill, with what it cost (2026-12-10):
 // "- 11:46 EVENT_HUNT done: <summary> (7 searches, 141k tokens, $0.0049)".
 async function logPlanResult(task) {
-    if (!['EVENT_HUNT', 'MINE_REASON', 'DRILL_DOWN'].includes(task.type)) return;
+    if (!['EVENT_HUNT', 'MINE_REASON', 'DRILL_DOWN', 'LIST_RESEARCH'].includes(task.type)) return;
     try {
         const t = await prisma.task.findUnique({ where: { id: task.id }, select: { status: true, output: true, error: true } });
         let said = (t && t.error) || '';
         try { said = (JSON.parse((t && t.output) || '{}').summary) || said; } catch (_) {}
         const spend = require('./spend');
-        const cost = await spend.spendLine(task.type, task.id, ((require('./runtime').RUNTIME_CONFIG || {}).llmModels || {}).worker);
+        const cost = await spend.spendLine(task.type, task.id, workerModel(task.type));
         spend.forget(task.id);
         const { appendPlan, hhmm } = require('./planLog');
         appendPlan(`- ${hhmm()} ${task.type} ${(t && t.status) || '?'}: ${String(said || '(no summary)').slice(0, 300)} (${cost})`);
@@ -1013,8 +1044,14 @@ async function logPlanResult(task) {
     }
 }
 
-function workerModelEnv() {
-    const m = ((require('./runtime').RUNTIME_CONFIG || {}).llmModels || {}).worker;
+// A type may run on its own model (workerManifest model: <llm.models key>), else llm.models.worker.
+function workerModel(type) {
+    const models = ((require('./runtime').RUNTIME_CONFIG || {}).llmModels || {});
+    const key = (WORKER_MANIFEST[type] || {}).model;
+    return (key && models[key]) || models.worker;
+}
+function workerModelEnv(type) {
+    const m = workerModel(type);
     return m ? { GOOSE_MODEL: m } : {};
 }
 

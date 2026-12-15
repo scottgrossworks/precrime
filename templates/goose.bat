@@ -7,7 +7,7 @@ cd /d "%~dp0"
 ::   1. Validate precrime_config.json exists and parses.
 ::   2. Lift PRECRIME_* + API keys into env via bootstrap_config.js.
 ::   3. Parse args -> mode + DB name. Verify DB file exists.
-::   4. Verify the chosen LLM provider has its key. Verify Tavily key.
+::   4. Verify the chosen LLM provider has its key.
 ::   5. Run setup.bat (npm install + prisma generate). Idempotent.
 ::   6. (removed) Config is read in-memory at MCP startup from VALUE_PROP.md.
 ::   7. Render goose user config + patch GOOSE.md project root.
@@ -27,7 +27,7 @@ if not exist "%~dp0precrime_config.json" (
 :: --- 2. bootstrap env from precrime_config.json ---
 :: Emits: PRECRIME_DEPLOYMENT_NAME, PRECRIME_DATABASE_FILE, PRECRIME_DEFAULT_MODE,
 ::        PRECRIME_LLM_PROVIDER, PRECRIME_LLM_MODEL, PRECRIME_LLM_BASE_URL,
-::        OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, TAVILY_API_KEY
+::        OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY
 ::        (each only when non-empty in the config).
 for /f "usebackq delims=" %%v in (`node "%~dp0scripts\bootstrap_config.js"`) do %%v
 if errorlevel 1 (
@@ -173,7 +173,7 @@ if /i "%LLM_PROVIDER%"=="openai" (
   pause & exit /b 1
 )
 
-:: --- Preflight (2026-11-18). Tavily is gone: search + page fetch run through the user's
+:: --- Preflight (2026-11-18). Search + page fetch run through the user's own Chrome (:12306),
 :: own Chrome (:12306), outreach through Gmail (:7000). Check them NOW and stop loudly --
 :: not two hours into a run that quietly produces nothing.
 node "%~dp0scripts\preflight.js"
@@ -282,10 +282,10 @@ set "PRECRIME_WORKER_INST_FLAG=--instructions"
 :: tokens + cost per task type from goose's sessions.db. goose only; claude workers ignore it.
 set "PRECRIME_WORKER_NAME_FLAG=--name"
 :: TOKEN ECONOMY: scope each spawned goose worker via a per-task RECIPE (conductor.js
-:: buildWorkerRecipe). The recipe names extensions CORRECTLY (precrime / tavily / precrime-rss),
+:: buildWorkerRecipe). The recipe names extensions CORRECTLY (precrime / web / precrime-rss),
 :: lists ONLY the ones the task type needs, and points precrime at ...?scope=<type> so the server
 :: serves a PRUNED pipeline schema. This REPLACES the old --no-profile ad-hoc path, which let
-:: goose derive names from the URL/command (precrime -> "localhost_5179_mcp", tavily -> "python")
+:: goose derive names from the URL/command (precrime -> "localhost_5179_mcp", web -> "python")
 :: and orphaned every worker with "tool not found" -> 0 hot leedz. Empty/0/false = OFF (plain
 :: --instructions + full profile). goose only; claude workers ignore it.
 set "PRECRIME_GOOSE_EXT_SCOPE=1"

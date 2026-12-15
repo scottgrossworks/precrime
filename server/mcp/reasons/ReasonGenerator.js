@@ -60,24 +60,48 @@ const _day = (d) => new Date(d).toLocaleDateString('en-CA');   // local YYYY-MM-
 const REASON_PROMPT = require('./REASON_PROMPT.json');
 const { fillPrompt } = require('../promptLoader');
 
-// YOUR BOOK, SAME MONTHS LAST YEAR: the facts the planner reasons from about past clients.
-// Gigs booked between the TARGET DATES shifted back one year, with their titles.
+// YOUR FULL MULTI-YEAR BOOK FOR THESE MONTHS (2026-12-14): every past booked gig across
+// ALL years whose calendar month falls inside TARGET DATES, WITH client organization names.
+// Previously this only showed ~11 gigs from last year without org names, blinding the planner
+// to the proven seasonal buyers (senior centers, corporate holiday parties, schools, temples,
+// private parties) that actually pay Scott in these months.
 async function lastYearBook(vp) {
     if (!vp.earliestBookingDate || !vp.latestBookingDate) return 'unknown (no TARGET DATES)';
-    const back = (iso) => { const d = new Date(iso + 'T00:00:00Z'); d.setUTCFullYear(d.getUTCFullYear() - 1); return d; };
-    const rows = await prisma.booking.findMany({
-        where: { status: 'booked', startDate: { gte: back(vp.earliestBookingDate), lte: back(vp.latestBookingDate) } },
-        orderBy: { startDate: 'asc' },
-        select: { title: true, startDate: true, client: { select: { sentAt: true, draftStatus: true } } }
+    const months = new Set();
+    const cur = new Date(vp.earliestBookingDate + 'T00:00:00Z');
+    const end = new Date(vp.latestBookingDate + 'T00:00:00Z');
+    for (let guard = 0; guard < 14 && cur <= end; guard++) {
+        months.add(cur.getUTCMonth() + 1);
+        cur.setUTCMonth(cur.getUTCMonth() + 1, 1);
+    }
+    const allBooked = await prisma.booking.findMany({
+        where: { status: 'booked', startDate: { not: null } },
+        orderBy: { startDate: 'desc' },
+        select: {
+            title: true, startDate: true, totalAmount: true,
+            client: { select: { name: true, company: true, sentAt: true, draftStatus: true } }
+        }
     });
-    if (!rows.length) return 'no booked gigs in these months last year';
-    // IN PLAY (2026-12-10): a client already emailed this cycle was already emailed: one email per cycle.
+    const rows = allBooked.filter(r => r.startDate && months.has(new Date(r.startDate).getUTCMonth() + 1));
+    if (!rows.length) return 'no booked gigs in these calendar months across past years';
     const { contactedRecently } = require('../classification');
     const recon = require('../gmailState').followUpConfig().recontactAfterDays;
-    const tag = (r) => r.client && contactedRecently(r.client, Date.now(), recon)
-        ? ` [EMAILED ${r.client.sentAt ? new Date(r.client.sentAt).toISOString().slice(5, 10) : ''}: already emailed, NOT a move]` : '';
-    const titles = [...new Set(rows.map(r => `${String(r.title || '').trim()} (${new Date(r.startDate).toISOString().slice(0, 10)})${tag(r)}`))];
-    return `${rows.length} booked gigs in these months last year, e.g.: ${titles.slice(0, 25).join('; ')}`;
+    const seen = new Set();
+    const items = [];
+    for (const r of rows) {
+        const org = String((r.client && (r.client.company || r.client.name)) || '').trim();
+        const title = String(r.title || '').trim();
+        const yr = new Date(r.startDate).getUTCFullYear();
+        const mo = String(new Date(r.startDate).getUTCMonth() + 1).padStart(2, '0');
+        const amt = Number(r.totalAmount || 0) >= 26 ? ` $${Math.round(Number(r.totalAmount))}` : '';
+        const emailed = r.client && contactedRecently(r.client, Date.now(), recon) ? ' [already emailed this cycle]' : '';
+        const key = `${org.toLowerCase()}|${title.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push(`${org ? `${org} — ` : ''}${title} (${yr}-${mo}${amt})${emailed}`);
+        if (items.length >= 60) break;
+    }
+    return `${rows.length} paid gigs in these calendar months across all years (study WHO buys in this season — even if one specific client is marked already emailed, find MORE organizations of that same proven buyer type): ${items.join('; ')}`;
 }
 
 // WHAT PRECRIME HAS SEEN LATELY: the planner learns from its own recent hunts and drills
@@ -113,6 +137,7 @@ async function buildPrompt() {
         audienceSegments: vp.audienceSegments || [],
         relevanceSignals: vp.relevanceSignals || [],
         notBuyer: vp.notBuyer || [],
+        bannedTerms: vp.bannedTerms || [],
         adjacentVendors: vp.competitorTrades || [],
         geography: vp.geography || ''
     };

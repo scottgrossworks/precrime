@@ -17,7 +17,6 @@
 //   OPENAI_API_KEY          (only if non-empty in config)
 //   ANTHROPIC_API_KEY       (only if non-empty in config)
 //   OPENROUTER_API_KEY      (only if non-empty in config)
-//   TAVILY_API_KEY          (only if non-empty in config)
 //   SCRAPECREATORS_API_KEY  (only if non-empty; consumed by the last30days skill)
 //   XAI_API_KEY             (only if non-empty; X/Twitter via last30days)
 //
@@ -64,7 +63,6 @@ if (cfg.apiKeys) {
     emit('OPENAI_API_KEY',         cfg.apiKeys.openai);
     emit('ANTHROPIC_API_KEY',      cfg.apiKeys.anthropic);
     emit('OPENROUTER_API_KEY',     cfg.apiKeys.openrouter);
-    emit('TAVILY_API_KEY',         cfg.apiKeys.tavily);
     // last30days reads these from os.environ (its highest-priority source), so the
     // launcher env IS the config -- no last30days .env file needed.
     emit('SCRAPECREATORS_API_KEY', cfg.apiKeys.scrapecreators);

@@ -75,22 +75,10 @@ if exist "package.json" (
 
 cd "%~dp0"
 
-:: Install the Python dependency for the Tavily tool (web search / extract).
-:: tools\tavily_lean.py imports 'requests'. Without it, Goose logs
-:: "ModuleNotFoundError: No module named 'requests'" and the tavily extension
-:: stays disabled (no web search, no FIND_CLIENT_SOURCES enrichment). Non-fatal:
-:: warn and continue if python/pip is unavailable.
+:: Verify Python is available for tools\web_mcp.py (stdlib only, no pip packages required).
 where python >nul 2>&1
-if not errorlevel 1 (
-  echo [+] Installing Tavily tool dependency ^(python -m pip install requests^)...
-  python -m pip install --quiet requests
-  if errorlevel 1 (
-    echo     WARNING: pip install requests failed. Run manually: python -m pip install requests
-  ) else (
-    echo     Done.
-  )
-) else (
-  echo [i] python not on PATH -- skipping Tavily dependency ^(web search stays disabled until python + requests are available^).
+if errorlevel 1 (
+  echo [i] python not on PATH -- web_mcp.py requires Python 3 to run Chrome web search.
 )
 
 echo.

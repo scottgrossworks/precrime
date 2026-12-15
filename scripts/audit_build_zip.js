@@ -291,8 +291,8 @@ if (sampleRaw) {
 // ---- (8) Tools allowlist ----
 console.log('\n=== tools/ is allowlisted ===');
 const TOOLS_ALLOWED = new Set([
-    'tools/tavily_lean_mcp.py',
-    'tools/tavily_lean.py',
+    'tools/web_mcp.py',
+    'tools/web_trim.py',
     'tools/leedz_proxy_mcp.py'
 ]);
 const packagedTools = allFiles.filter(f => f.startsWith('tools/'));

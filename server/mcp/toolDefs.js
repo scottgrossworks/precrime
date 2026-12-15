@@ -13,7 +13,7 @@ const TOOL_DEFS = [
                     description: [
                         'Pre-Crime workflow operations. IMPORTANT: the names below are ACTIONS of THIS one `pipeline` tool, NOT standalone tools — to run any of them, call the `pipeline` tool with action:"<name>". There is no separate save / audit_session / complete_task / report_session / etc. tool; calling one of those names directly will fail with "Unknown tool". Actions: status, configure, next, save, delete, rescore, resolve_dates, browse, signal, pause, resume, plan_tasks, enqueue, report_session, audit_session, next_source, mark_source, add_sources, import_sources, work_status.',
                         '',
-                        'action="browse": Fetch a page THROUGH THE USER\'S OWN LOGGED-IN CHROME (mcp-chrome bridge, transient session). Pass url (http/https). Returns { url, text } — the rendered page text, lean-capped. This is THE way to reach Facebook, Instagram, or any signed-in site when the user asks you to look at one; use tavily for public web. Serialized with background chrome scrape workers; on "bridge busy" simply retry in a moment.',
+                        'action="browse": Fetch a page THROUGH THE USER\'S OWN LOGGED-IN CHROME (mcp-chrome bridge, transient session). Pass url (http/https). Returns { url, text } — the rendered page text, lean-capped. This is THE way to reach Facebook, Instagram, or any signed-in site when the user asks you to look at one; use web_search/read_page for public web. Serialized with background chrome scrape workers; on "bridge busy" simply retry in a moment.',
                         '',
                         'action="pause": USER BRAKE. Pass minutes (default 10). Trips the conductor\'s soft-rest: in-flight workers finish, NO new dispatch until expiry or action="resume". When the user says "pause", "stop for a while", "hold off" — call this, never claim you cannot pause the system. action="resume" (or the pause expiring) resumes with a fresh work window. action="shutdown": QUIT. Only when the user says quit / exit / shut down: stops the scheduler, kills every in-flight worker, and stops this server. Afterwards tell the user to type exit.',
                         '',
@@ -22,6 +22,10 @@ const TOOL_DEFS = [
                         'action="plan": SHOW THE PLAN. "show the plan", "the plan", "today\'s plan", "what are you doing today": call action="plan" (verbose:true for the full plan). It prints on the user\'s screen; add nothing. NEVER answer a plan request with plan_tasks or status.',
                         '',
                         'action="plan_tasks" focus: optional user steering directive. focus:"factlets" = drain the unprocessed-factlet backlog and create NO other task types (only APPLY_FACTLET / JUDGE_AFFECTED / BOUNCE_SWEEP / SHOW_HOT_LEEDZ) until the backlog reaches the discovery-pause threshold, then focus auto-clears. focus:"none" clears immediately. In-flight tasks are never cancelled — focus only stops NEW work. When the user says "process the factlets, nothing else" call plan_tasks({ mode:"workflow", focus:"factlets" }). targetHot: the run goal — N>0 = auto-stop after N NEW hot leedz (launcher default 1); an explicit 0 = continuous ("don\'t bother me"). Update mid-session with one plan_tasks call.',
+                        '',
+                        'action="research_list": BUILD A LIST FOR THE USER. When the user asks for a list or for research ("find the senior centers and care facilities in my area with their activities director", "build a list of ... in TMP.md", "keep going on the list", "make it comprehensive"): make ONE call with request (the user\'s own words, complete) and file (the .md file they named). The server splits the service area into areas and queues one worker per area; the workers search the web, write each find into the file and save it as a client, one area after another until every area is done. NEVER search the web yourself for a list: this one call is the whole job. Show the server\'s answer as is.',
+                        '',
+                        'action="list_row": LIST WORKERS ONLY. Add ONE place you found to the user\'s list: pass row { organization (with its city), name, email, phone, website, pastClient, note }. The server writes the row, skips duplicates, fills in a missing email on a row already there, and saves the client. Call it the moment you find a place, before you search for the next one.',
                         '',
                         'action="enqueue": USER-ORDERED TASK for ONE named client — the front-of-queue lever. When the user names a specific client/company and asks to drill, dig into, research, or enrich it ("DRILL_DOWN Rock Dimension", "dig into Acme Corp", "find their upcoming events"), THIS is the ONE correct call — NEVER plan_tasks (system-wide, cannot target a client) and NEVER an explanation of why you cannot. Pass client:"<name substring>" (or clientId), optional type ("DRILL_DOWN" default | "ENRICH_CLIENT" | "FIND_CLIENT_SOURCES"), optional missing[] gap codes (server derives sensible defaults from the client record). The task bypasses planner budgets, is timestamped to the FRONT of the queue (drills dispatch before all other work), and the conductor is auto-armed if dormant. Returns ENQUEUED/BUMPED_TO_FRONT with taskId, ALREADY_RUNNING if a worker holds it, or AMBIGUOUS with candidates[] (re-call with clientId). Quote the literal status to the user, then continue what you were doing.',
                         '',
@@ -66,7 +70,7 @@ const TOOL_DEFS = [
                         properties: {
                             action: {
                                 type: 'string',
-                                enum: ['status', 'configure', 'get_config', 'get_task', 'next', 'save', 'delete', 'rescore', 'resolve_dates', 'share_booking', 'dismiss_booking', 'ignore', 'report_session', 'audit_session', 'next_source', 'mark_source', 'add_sources', 'import_sources', 'work_status', 'plan', 'judge_affected', 'plan_tasks', 'enqueue', 'claim_task', 'complete_task', 'tasks', 'recycler', 'bounce_sweep', 'browse', 'web_search', 'signal', 'pause', 'resume', 'shutdown', 'mark_sent', 'mark_bounced'],
+                                enum: ['status', 'configure', 'get_config', 'get_task', 'next', 'save', 'delete', 'rescore', 'resolve_dates', 'share_booking', 'dismiss_booking', 'ignore', 'report_session', 'audit_session', 'next_source', 'mark_source', 'add_sources', 'import_sources', 'work_status', 'plan', 'judge_affected', 'plan_tasks', 'enqueue', 'research_list', 'list_row', 'claim_task', 'complete_task', 'tasks', 'recycler', 'bounce_sweep', 'browse', 'web_search', 'signal', 'pause', 'resume', 'shutdown', 'mark_sent', 'mark_bounced'],
                                 description: 'Which pipeline operation to run.'
                             },
                             term: {
@@ -229,7 +233,9 @@ const TOOL_DEFS = [
                             // Arguments the handlers read that were never declared (audited 2026-11-18
                             // by diffing every args.<x> in the server against this schema). Groq
                             // validates tool calls strictly and refuses any undeclared property.
-                            email:      { type: 'string', description: 'For action=mark_sent / mark_bounced: the recipient email address.' },
+                            email:      { type: 'string', description: 'For action=mark_sent / mark_bounced / enqueue DRAFT_OUTREACH: a recipient email address.' },
+                            emails:     { type: 'array', items: { type: 'string' }, description: 'For action=enqueue type=DRAFT_OUTREACH: email addresses to draft outreach to directly (no bookingId required).' },
+                            force:      { type: 'boolean', description: 'For action=enqueue type=DRAFT_OUTREACH: true overrides the 300-day recontact check when the user explicitly orders a re-draft.' },
                             factletId:  { type: 'string', description: 'For action=save: the Factlet.id the structured values were drawn from (server verifies them against its text).' },
                             judge:      { type: 'boolean', description: 'For action=save: false skips the reactive judge pass (batch saves).' },
                             minutes:    { type: 'number', description: 'For action=pause: minutes to pause the conductor (default 10).' },
@@ -240,6 +246,21 @@ const TOOL_DEFS = [
                             targetId:   { type: 'string', description: 'For action=tasks: filter by target id.' },
                             limit:      { type: 'number', description: 'For action=tasks: max rows (default 20, cap 500).' },
                             name:       { type: 'string', description: 'For action=ignore: the company or person to blacklist (alias of term).' },
+                            request:    { type: 'string', description: 'For action=research_list: the user\'s own words, complete: what kinds of places to list, who to find at each, what details.' },
+                            file:       { type: 'string', description: 'For action=research_list: the .md file the user named for the list (for example TMP.md). For action=enqueue type=DRAFT_OUTREACH: draft outreach to every row with a valid email in that .md list file (no bookingId required; preview:true samples the first row).' },
+                            row: {
+                                type: 'object',
+                                description: 'For action=list_row: ONE place you found, written to the user\'s list.',
+                                properties: {
+                                    organization: { type: 'string', description: 'The place, with its city: "Villa Scalabrini (Sun Valley)". Required.' },
+                                    name:         { type: 'string', description: 'The contact person and role: "Marilyn Hernandez, Activities Director". Empty if no person is named.' },
+                                    email:        { type: 'string', description: 'Only an address written out on a page or result you read. Empty if none. Never a guess.' },
+                                    phone:        { type: 'string', description: 'The place\'s phone, if found.' },
+                                    website:      { type: 'string', description: 'The page where you found the contact.' },
+                                    pastClient:   { type: 'string', description: 'If the database shows the vendor worked for them: "YES (2019 Caricatures at Belmont Village)". Else empty.' },
+                                    note:         { type: 'string', description: 'One line: events they host or anything that shows they hire entertainment.' }
+                                }
+                            },
                             note: {
                                 type: 'string',
                                 description: 'For action=signal: the VERBATIM demand text seen on the page (who is asking, for what, any date/venue mentioned).'
@@ -418,7 +439,7 @@ const TOOL_DEFS = [
                             },
                             type: {
                                 type: 'string',
-                                description: 'For action=enqueue: task type to create -- DRILL_DOWN (default; find missing contact/upcoming events), ENRICH_CLIENT, FIND_CLIENT_SOURCES (all take client/clientId), or DRAFT_OUTREACH (takes bookingId; the draft worker rewrites the VALUE_PROP Sample Email from the dossier and puts the draft in the Gmail Drafts folder -- NEVER compose outreach yourself). For action=tasks: optional filter, any task type.'
+                                description: 'For action=enqueue: task type to create -- DRILL_DOWN (default; find missing contact/upcoming events), ENRICH_CLIENT, FIND_CLIENT_SOURCES (all take client/clientId), or DRAFT_OUTREACH (takes bookingIds, clientIds, emails, file:"TMP.md", or rebookings:true; runs the draft worker and puts drafts into Gmail Drafts). For action=tasks: optional filter, any task type.'
                             },
                             missing: {
                                 type: 'array',

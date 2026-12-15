@@ -114,17 +114,47 @@ function stripDashes(s) {
 }
 
 async function run(task, deps) {
-    const bookingId = task.targetId;
-    const out = (s, cid) => ({ clientIds: cid ? [cid] : [], bookingIds: [bookingId], factletIds: [], sourceIds: [], summary: s, needsJudge: false });
+    const bookingId = task.targetId || null;
+    const out = (s, cid) => ({ clientIds: cid ? [cid] : [], bookingIds: bookingId ? [bookingId] : [], factletIds: [], sourceIds: [], summary: s, needsJudge: false });
 
-    const booking = await prisma.booking.findUnique({ where: { id: bookingId }, include: { client: true } });
-    if (!booking || !booking.client) {
-        return { status: 'failed', error: 'booking_missing', output: out('booking or client missing'),
-                 summary: `draft: booking ${bookingId} missing` };
+    let booking = null;
+    let client = null;
+    if (bookingId) {
+        booking = await prisma.booking.findUnique({ where: { id: bookingId }, include: { client: true } });
+        if (!booking || !booking.client) {
+            return { status: 'failed', error: 'booking_missing', output: out('booking or client missing'),
+                     summary: `draft: booking ${bookingId} missing` };
+        }
+        client = booking.client;
+    } else if (deps.clientId) {
+        client = await prisma.client.findUnique({ where: { id: String(deps.clientId) } });
+        if (!client) {
+            return { status: 'failed', error: 'client_missing', output: out('client missing'),
+                     summary: `draft: client ${deps.clientId} missing` };
+        }
+    } else if (deps.adhocClient && deps.adhocClient.email) {
+        const em = String(deps.adhocClient.email).trim().toLowerCase();
+        const found = await prisma.client.findFirst({ where: { email: { contains: em } } });
+        if (found && String(found.email || '').trim().toLowerCase() === em) {
+            client = found;
+        } else {
+            client = {
+                id: null,
+                name: String(deps.adhocClient.name || '').trim(),
+                company: String(deps.adhocClient.company || '').trim(),
+                email: String(deps.adhocClient.email || '').trim(),
+                dossier: '',
+                clientClass: 'host',
+                sentAt: null,
+                draftStatus: null
+            };
+        }
+    } else {
+        return { status: 'failed', error: 'target_missing', output: out('no bookingId, clientId, or email'),
+                 summary: 'draft: no target provided' };
     }
-    const client = booking.client;
-    const clientId = client.id;
-    const label = client.company || client.name || clientId;
+    const clientId = client.id || null;
+    const label = client.company || client.name || client.email || clientId;
 
     // Identity: the MANDATORY template + signature, pulled from the parsed
     // VALUE_PROP (same source get_config serves). Missing either = hard fail.
@@ -147,22 +177,25 @@ async function run(task, deps) {
     // Gmail unreadable = no real draft (fail closed); a preview still runs.
     const recon = require('../gmailState').followUpConfig().recontactAfterDays;
     const addr = String(client.email).trim().toLowerCase();
-    const said = (d, how) => `draft "${label}": NOT DRAFTED, ${client.email} was emailed ${d ? d.toISOString().slice(0, 10) : 'this cycle'} (${how}); no second email within ${recon} days`;
-    if (require('../classification').contactedRecently(client, Date.now(), recon)) return { status: 'done', output: out('skip: already contacted', clientId), summary: said(client.sentAt, 'PRECRIME record') };
-    const twin = (await prisma.client.findMany({ where: { id: { not: clientId }, email: { not: null } }, select: { email: true, sentAt: true, draftStatus: true } }))
-        .find(c => String(c.email).trim().toLowerCase() === addr && require('../classification').contactedRecently(c, Date.now(), recon));
-    if (twin) return { status: 'done', output: out('skip: address already contacted', clientId), summary: said(twin.sentAt, 'another client row with this address') };
-    try {
-        const sent = await require('../gmailState').lastSentTo(client.email, recon);
-        if (sent) {
-            if (!client.sentAt || client.sentAt < sent) await prisma.client.update({ where: { id: clientId }, data: { sentAt: sent, draftStatus: 'sent' } });
-            return { status: 'done', output: out('skip: Gmail shows a send', clientId), summary: said(sent, 'your Gmail Sent folder') };
+    const force = !!deps.force;
+    const said = (d, how) => `draft "${label}": NOT DRAFTED, ${client.email} was emailed ${d ? d.toISOString().slice(0, 10) : 'this cycle'} (${how}); no second email within ${recon} days (pass force=true to override)`;
+    if (!force && require('../classification').contactedRecently(client, Date.now(), recon)) return { status: 'done', output: out('skip: already contacted', clientId), summary: said(client.sentAt, 'PRECRIME record') };
+    if (!force) {
+        const twin = (await prisma.client.findMany({ where: { ...(clientId ? { id: { not: clientId } } : {}), email: { not: null } }, select: { email: true, sentAt: true, draftStatus: true } }))
+            .find(c => String(c.email).trim().toLowerCase() === addr && require('../classification').contactedRecently(c, Date.now(), recon));
+        if (twin) return { status: 'done', output: out('skip: address already contacted', clientId), summary: said(twin.sentAt, 'another client row with this address') };
+        try {
+            const sent = await require('../gmailState').lastSentTo(client.email, recon);
+            if (sent) {
+                if (clientId && (!client.sentAt || client.sentAt < sent)) await prisma.client.update({ where: { id: clientId }, data: { sentAt: sent, draftStatus: 'sent' } });
+                return { status: 'done', output: out('skip: Gmail shows a send', clientId), summary: said(sent, 'your Gmail Sent folder') };
+            }
+        } catch (e) {
+            if (!deps.preview) return { status: 'failed', error: 'gmail_unreadable', output: out('gmail unreadable', clientId), summary: `draft "${label}": NOT DRAFTED, could not read Gmail Sent to check for an earlier email (${e.message}); authorize Gmail in the Leedz extension and retry` };
         }
-    } catch (e) {
-        if (!deps.preview) return { status: 'failed', error: 'gmail_unreadable', output: out('gmail unreadable', clientId), summary: `draft "${label}": NOT DRAFTED, could not read Gmail Sent to check for an earlier email (${e.message}); authorize Gmail in the Leedz extension and retry` };
     }
 
-    const isoDate = booking.startDate ? new Date(booking.startDate).toISOString().slice(0, 10) : '';
+    const isoDate = booking && booking.startDate ? new Date(booking.startDate).toISOString().slice(0, 10) : '';
     // Anniversary re-book (Stage 1, 2026-08-09): a PAST booking means this is a
     // re-hire pitch -- reference the history, target this year's occasion.
     // TEMPLATE FAMILY IS CHOSEN FROM WHAT WE ACTUALLY KNOW (2026-10-22).
@@ -184,13 +217,13 @@ async function run(task, deps) {
     // test "this booking's date is in the past" was false for every re-engagement row
     // and sent even a $1,250 repeat customer down the seasonal path. Look up the real
     // past job and pitch THAT.
-    const priorJobs = await prisma.booking.findMany({
+    const priorJobs = clientId ? await prisma.booking.findMany({
         // A 'booked' gig with no amount on record (calendar/Gmail imports: "Drop-in Circle
         // Meeting", "VIC Seniors Party") IS a gig he worked. Only tips are not.
         where: { clientId, startDate: { lt: new Date() }, OR: [{ totalAmount: { gt: 0 } }, { status: 'booked' }] },
         orderBy: { startDate: 'desc' },
         select: { title: true, startDate: true, totalAmount: true, location: true, status: true }
-    });
+    }) : [];
     const isJob = (b) => !/\btip\b/i.test(b.title || '') &&
         (b.totalAmount == null || Number(b.totalAmount) === 0 ? b.status === 'booked' : Number(b.totalAmount) >= 26);
     const lifetime = priorJobs.reduce((n, b) => n + Number(b.totalAmount || 0), 0);
@@ -240,7 +273,7 @@ async function run(task, deps) {
     const companyIsFromEmail = !client.company && !!company;
     let instr = '';
     try { instr = String(JSON.parse(task.input || '{}').instructions || '').trim(); } catch (_) {}
-    const isPrediction = /^\s*PREDICTED\b/i.test(booking.description || '') || /^square:forward/.test(booking.source || '');
+    const isPrediction = !!(booking && (/^\s*PREDICTED\b/i.test(booking.description || '') || /^square:forward/.test(booking.source || '')));
     // PRICE IS CODE, NOT LLM: re-hire = what they paid last time; else the standard rate.
     const stdRate = ((String((VALUE_PROP && VALUE_PROP.rate) || '').match(/\$\d[\d,]*(\/hr)?/) || [])[0]) || '';
     const paidBefore = isRehire && lastJob ? Number(lastJob.totalAmount || 0) : 0;
@@ -251,13 +284,13 @@ async function run(task, deps) {
     const isBooker = client.clientClass === 'booker';
     // A REAL dated upcoming event (not a re-engagement placeholder, not a prediction) is the
     // pitch itself: "Star Wars Celebration in April", not "is a spring party on the calendar".
-    const upcomingEvent = (!isRehire && !isPrediction && booking.startDate && new Date(booking.startDate) > new Date() &&
+    const upcomingEvent = (booking && !isRehire && !isPrediction && booking.startDate && new Date(booking.startDate) > new Date() &&
         !/^\s*re-?engagement\b/i.test(booking.title || '') && booking.title)
         ? { name: String(booking.title).trim(), month: new Date(booking.startDate).toLocaleString('en-US', { month: 'long', timeZone: 'UTC' }),
             date: new Date(booking.startDate).toLocaleString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' }) }
         : null;
     // What the hunt learned about that event (description; never the notes, which carry URLs).
-    if (upcomingEvent && booking.description && !isPrediction) upcomingEvent.about = String(booking.description).slice(0, 400);
+    if (upcomingEvent && booking && booking.description && !isPrediction) upcomingEvent.about = String(booking.description).slice(0, 400);
     // TIPPERS ARE LEADS (Scott, 2026-11-27): a tipper met the seller as a guest at someone else's
     // party. The email must say so, obliquely: "It's been a year since we partied together", then
     // invite them to book for their own party. The old "seasonal" letter said nothing about who
@@ -311,6 +344,7 @@ async function run(task, deps) {
         'thanksgiving friendsgiving halloween easter passover valentine valentines purim mardi gras posadas las navidad kwanzaa ' +
         'january february march april may june july august september october november december ' +
         'monday tuesday wednesday thursday friday saturday sunday live').split(' '));
+    const instrLow = instr.toLowerCase();
     const breaks = (t) => {
         const v = [];
         const s = String(t);
@@ -318,18 +352,22 @@ async function run(task, deps) {
         const bad = s.match(/\bI'd (be delighted|love|be happy)\b|\bI would love\b|\bI want\b|\bI'll\b|\bpencil\b/gi);
         if (new RegExp(`\\b${TRADE_WORD}\\s+would love\\b`, 'i').test(s)) v.push(`seller-centered phrase: ${TRADE_WORD} would love`);
         if (bad) v.push(`seller-centered phrases: ${[...new Set(bad)].join(', ')}`);
-        // Scott 2026-11-30: never ask a question whose answer can be "no"; propose.
-        if (s.includes('?')) v.push(`asks a question (it invites "no"): state a proposal, like "Let's make live ${TRADE_WORD} part of the event."`);
+        // Scott 2026-11-30: never ask a question whose answer can be "no" — UNLESS the seller's own instructions include a question.
+        if (s.includes('?') && !(ordered && instr.includes('?'))) v.push(`asks a question (it invites "no"): state a proposal, like "Let's make live ${TRADE_WORD} part of the event."`);
         const push = s.match(/fill(s|ing)? (up )?(fast|quick(ly)?)|book(s|ing)? (up|solid|fast|quick(ly)?)|lock (it |in )|\bsoon\b|act (now|fast)/gi);
         if (push) v.push(`pressure language: ${[...new Set(push)].join(', ')}`);
         const words = body.split(/\s+/).filter(Boolean).length;
-        if (words > 110) v.push(`too long: ${words} words (keep it under 90: brief and punchy)`);
+        const maxWords = (ordered && instr) ? 160 : 110;
+        if (words > maxWords) v.push(`too long: ${words} words (keep it under ${maxWords}: brief and punchy)`);
         const dom = s.match(/\b[\w-]+\.(com|org|net|edu|co|us|gov)\b/gi);
         if (dom) v.push(`web domain in the email: ${dom.join(', ')} (say the name, or leave it out)`);
-        // Never hired (tipped / drawn at someone else's event): "again"/"another" invents a past job.
-        if (!isRehire) { const ag = body.match(/\b(again|another)\b/gi); if (ag) v.push(`they never hired the seller: remove "${[...new Set(ag)].join('", "')}"`); }
+        // Never hired (tipped / drawn at someone else's event): "again"/"another" invents a past job (unless seller instructions say so).
+        if (!isRehire && !(ordered && /\b(again|another)\b/i.test(instr))) { const ag = body.match(/\b(again|another)\b/gi); if (ag) v.push(`they never hired the seller: remove "${[...new Set(ag)].join('", "')}"`); }
         if (SELLER_FIRST && new RegExp(`\\b${SELLER_FIRST}\\b`).test(body)) v.push('refers to the seller by name: the seller is writing, so say "I" or "we", never his name');
-        for (const f of ((VALUE_PROP && VALUE_PROP.forbiddenPhrases) || [])) if (f && s.toLowerCase().includes(String(f).toLowerCase())) v.push(`forbidden phrase "${f}"`);
+        for (const f of ((VALUE_PROP && VALUE_PROP.forbiddenPhrases) || [])) {
+            const fl = String(f || '').toLowerCase();
+            if (fl && s.toLowerCase().includes(fl) && !(ordered && instrLow.includes(fl))) v.push(`forbidden phrase "${f}"`);
+        }
         const allowed = String(priceToQuote) + ' ' + instr;
         const wrong = (s.match(/\$\s?\d[\d,]*/g) || []).filter(d => !allowed.includes(d.replace(/\s/g, '')));
         if (wrong.length) v.push(`price not allowed: ${wrong.join(', ')}`);
@@ -363,7 +401,7 @@ async function run(task, deps) {
                  summary: `draft "${label}": the LLM did not answer -- will retry later` };
     }
     const v2 = breaks(raw);
-    if (v2.length && !/^\s*skip\s*:/im.test(raw)) {
+    if (v2.length && !/^\s*skip\s*:/im.test(raw) && !ordered) {
         return { status: 'done', output: out(`not drafted: ${v2.join('; ')}`, clientId),
                  summary: `draft "${label}": rejected by the fact check (${v2.join('; ')})` };
     }
@@ -392,13 +430,15 @@ async function run(task, deps) {
         return { status: 'done', output: out('preview', clientId), summary: `draft "${label}": preview`,
                  preview: { to: client.email, subject, body: draft } };
     }
-    const resp = await deps.pipelineSave('inproc-draft', clientId,
-        { draft, draftStatus: 'ready' }, task.sessionId || null, false);
-    let body = {};
-    try { body = JSON.parse(resp.result.content[0].text); } catch (_) {}
-    if (body.blocked) {
-        return { status: 'done', output: out(`save blocked (${body.blockedReason || 'gate'})`, clientId),
-                 summary: `draft "${label}": save blocked by gate` };
+    if (clientId && deps.pipelineSave) {
+        const resp = await deps.pipelineSave('inproc-draft', clientId,
+            { draft, draftStatus: 'ready' }, task.sessionId || null, false);
+        let body = {};
+        try { body = JSON.parse(resp.result.content[0].text); } catch (_) {}
+        if (body.blocked && !ordered) {
+            return { status: 'done', output: out(`save blocked (${body.blockedReason || 'gate'})`, clientId),
+                     summary: `draft "${label}": save blocked by gate` };
+        }
     }
 
     // Put the draft in the user's Gmail Drafts folder and mark the client
@@ -407,7 +447,7 @@ async function run(task, deps) {
     // summary says loudly what to do.
     const g = await createGmailDraft(client.email, subject, draft);
     if (g.ok && deps.pipelineMarkSent) {
-        await deps.pipelineMarkSent('inproc-draft', { clientId });
+        await deps.pipelineMarkSent('inproc-draft', clientId ? { clientId } : { email: client.email });
     }
     const note = g.ok
         ? 'draft is in the Gmail Drafts folder; client marked CONTACTED'

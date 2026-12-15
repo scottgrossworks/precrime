@@ -441,8 +441,8 @@ if (!noInstall) {
 // (.mcp.json + templates/goose_config.template.yaml). Standalone harvesters
 // (ig_harvest.py, reddit_harvest.py) and *.legacy.* files are excluded.
 const ACTIVE_TOOLS = [
-  'tavily_lean_mcp.py',   // Tavily MCP server (registered as `tavily`)
-  'tavily_lean.py',       // imported by tavily_lean_mcp.py at runtime
+  'web_mcp.py',           // Chrome-only web search & page read MCP server (registered as `web`)
+  'web_trim.py',          // imported by web_mcp.py at runtime
   'leedz_proxy_mcp.py'    // Leedz proxy MCP server (registered as `leedz`)
 ];
 const toolsSrc = path.join(PRECRIME, 'tools');

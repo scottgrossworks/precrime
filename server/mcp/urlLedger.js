@@ -1,7 +1,7 @@
 // ============================================================================
 // urlLedger.js -- token ROI guard on every page PRECRIME opens (2026-11-27).
 //
-// All browsing (pipeline `browse`, `web_search`, and the tavily_lean worker tools
+// All browsing (pipeline `browse`, `web_search`, and the web_mcp worker tools
 // that route through them) passes here first:
 //   1. FILTER: a URL or search hit whose url/title/snippet names a banned term, a
 //      competitor trade, a seller-list page shape, or an out-of-area state is never
@@ -27,7 +27,7 @@ const TTL_MS = LEDGER_DAYS * 86400000;
 // host names the trade because the poster WANTS it: that is demand, never a competitor page.
 // Vendor sites say "looking for a <trade>?" too, so the override is limited to those hosts.
 const ASK_RE = /\b(looking for|in search of|iso|recommend(ation)?s?|need(ed|s)? (a|an|some)|hiring|want(ed)? to hire|seeking|anyone (know|have|use))\b/i;
-const ASK_HOST_RE = /^https?:\/\/([a-z0-9-]+\.)*(facebook|instagram|reddit|nextdoor|x|twitter|threads|tiktok|craigslist|quora)\.(com|net|org)\//i;
+const ASK_HOST_RE = /^https?:\/\/([a-z0-9-]+\.)*(facebook|instagram|linkedin|reddit|nextdoor|x|twitter|threads|tiktok|craigslist|quora)\.(com|net|org)\//i;
 function blockReason(admissionHit, url, text) {
     // URL slugs hide trade words behind separators ("caricature-artist"): add a spaced copy.
     const slug = String(url || '').replace(/^https?:\/\//i, '').replace(/[-_/.+?=&%]+/g, ' ');

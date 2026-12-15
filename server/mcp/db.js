@@ -89,26 +89,38 @@ const HORIZONTAL_TYPES = ['SCRAPE_SOURCE', 'DISCOVER_SOURCES', 'ENRICH_CLIENT', 
 async function drillOpen() {
     return (await prisma.task.count({ where: { type: 'DRILL_DOWN', status: { in: ['ready', 'claimed'] } } })) > 0;
 }
-async function conductorGetReadyTasks(limit) {
+async function conductorGetReadyTasks(limit, opts) {
     const cap = limit || 10;
-    const drills = await coreTasks.getReadyTasksByTypes(['DRILL_DOWN'], cap);
-    const rest = cap - drills.length;
+    const listOnly = !!(opts && opts.listOnly);
+    // LIST_RESEARCH runs strictly 1 at a time (conductor.js). Fetching LIST_RESEARCH when one is
+    // already claimed (or fetching >1) filled `cap` and starved Slot 2 from ever running hunts/drills!
+    const listRunning = (await prisma.task.count({ where: { type: 'LIST_RESEARCH', status: 'claimed' } })) > 0;
+    const lists = listRunning ? [] : await coreTasks.getReadyTasksByTypes(['LIST_RESEARCH'], Math.min(1, cap));
+    if (listOnly) {
+        await coreTasks.attachTaskLabels(lists);
+        return lists.map(r => ({ ...r, skillFile: WORKER_SKILL_MAP[r.type], browserChannel: null }));
+    }
+    // TODAY'S PLAN FIRST (2026-12-14): MINE_REASON (own book, zero Chrome) and EVENT_HUNT
+    // (fresh on-brand leads) run AHEAD of DRILL_DOWN so old public-calendar leftovers never
+    // starve today's high-value hunts.
+    const HUNTS = ['MINE_REASON', 'EVENT_HUNT'];
+    let rem = cap - lists.length;
+    const hunts = rem > 0 ? await coreTasks.getReadyTasksByTypes(HUNTS, rem) : [];
+    rem -= hunts.length;
+    const drills = rem > 0 ? await coreTasks.getReadyTasksByTypes(['DRILL_DOWN'], rem) : [];
+    rem -= drills.length;
     let others = [];
-    // EVENT_HUNT (2026-12-09) rides with mining, ahead of it: hunting the real dated events
-    // of the TARGET DATES is the session's plan of attack, not background work.
-    const HUNTS = ['EVENT_HUNT', 'MINE_REASON'];
-    if (rest > 0) {
-        if (drills.length || await drillOpen()) {
-            others = await coreTasks.getReadyTasksByTypes(HUNTS, rest);
-        } else {
-            const mines = await coreTasks.getReadyTasksByTypes(HUNTS, rest);
-            const miningActive = mines.length > 0
-                || (await prisma.task.count({ where: { type: { in: HUNTS }, status: 'claimed' } })) > 0;
-            others = miningActive ? mines
-                : await coreTasks.getReadyTasksByTypes(WORKER_TYPES.filter(t => t !== 'DRILL_DOWN'), rest);
+    if (rem > 0 && !hunts.length && !drills.length) {
+        const anyVerticalActive = (await drillOpen())
+            || (await prisma.task.count({ where: { type: { in: HUNTS }, status: 'claimed' } })) > 0;
+        if (!anyVerticalActive) {
+            others = await coreTasks.getReadyTasksByTypes(
+                WORKER_TYPES.filter(t => t !== 'DRILL_DOWN' && t !== 'LIST_RESEARCH' && !HUNTS.includes(t)),
+                rem
+            );
         }
     }
-    const rows = [...drills, ...others];
+    const rows = [...lists, ...hunts, ...drills, ...others];
     await coreTasks.attachTaskLabels(rows);
     return rows.map(r => {
         const ch = taskChannel(r);

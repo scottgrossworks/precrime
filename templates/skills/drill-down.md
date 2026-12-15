@@ -1,5 +1,5 @@
 ---
-name: {{DEPLOYMENT_NAME}}-drill-down
+name: MyProject-drill-down
 description: One-Task DRILL_DOWN worker. For ONE near-hot booking, find the SPECIFIC fields it is missing to become hot (a real decision-maker email, an event date/time, a venue zip, a person's name) using research tools only, save them, complete, stop. RESEARCH ONLY — never contacts anyone.
 triggers:
   - drill down booking
@@ -112,7 +112,7 @@ rendered post exactly as from any page: verbatim only, never invent. Spend a
 
 Use 1–4 bounded searches total. Search unavailable → complete `cancelled` `search_unavailable`, stop.
 (Extract results may carry `via:"chrome_browse"` — the wrapper served the page through the
-user's own Chrome at zero Tavily cost. Identical content contract; treat it the same.)
+user's own Chrome at zero credit cost. Identical content contract; treat it the same.)
 
 ## Step 3 — Save what you found AND complete, in ONE call (judge:false)
 ONE save. Client-level fields (email/phone/name/website) on the patch; booking-level fields

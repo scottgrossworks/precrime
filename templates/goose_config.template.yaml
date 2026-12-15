@@ -100,14 +100,16 @@ extensions:
     display_name: Summarize
     bundled: true
     available_tools: []
+  # web OFF for the chat (2026-12-13): the chat never searches. A list or research request goes
+  # to the workers (pipeline research_list); each worker's recipe brings its own web extension.
   web:
-    enabled: true
+    enabled: false
     type: stdio
     name: web
     description: Web search and page reading through the user's own Chrome. Tools web_search and read_page.
     cmd: python
     args:
-    - __PROJECT_ROOT__\tools\tavily_lean_mcp.py
+    - __PROJECT_ROOT__\tools\web_mcp.py
     envs: {}
     env_keys: []
     timeout: 60
@@ -115,7 +117,7 @@ extensions:
     available_tools: []
   # NO chrome extension here (2026-07-19): the :12306 bridge is single-client and
   # the PIPELINE owns it -- background fb/ig SCRAPE workers, conductor-serialized.
-  # The chat uses web_search / read_page (Chrome, through the pipeline server) for lookups.
+  # The chat has no web tools: workers search (Chrome, through the pipeline server).
   precrime:
     enabled: true
     type: streamable_http

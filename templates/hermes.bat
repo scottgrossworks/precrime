@@ -89,7 +89,6 @@ if "%OPENROUTER_API_KEY%"=="" if "%OPENAI_API_KEY%"=="" if "%ANTHROPIC_API_KEY%"
   echo  No LLM API key in precrime_config.json apiKeys block.
   pause & exit /b 1
 )
-if "%TAVILY_API_KEY%"==""     ( echo  TAVILY_API_KEY missing in precrime_config.json apiKeys.tavily & pause & exit /b 1 )
 
 echo.
 echo  Pre-Crime (Hermes)
@@ -116,7 +115,6 @@ echo  Mode: %PRECRIME_MODE%   Objective: %PRECRIME_OBJECTIVE%
 docker run -it --rm ^
   -e OPENAI_API_KEY=%OPENAI_API_KEY% ^
   -e ANTHROPIC_API_KEY=%ANTHROPIC_API_KEY% ^
-  -e TAVILY_API_KEY=%TAVILY_API_KEY% ^
   -e DATABASE_URL=%DATABASE_URL% ^
   -e PRECRIME_RUN_MODE=%PRECRIME_MODE% ^
   -e PRECRIME_OBJECTIVE=%PRECRIME_OBJECTIVE% ^

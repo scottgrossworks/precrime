@@ -156,12 +156,12 @@ if not exist "%~dp0server\node_modules\@prisma\client\index.js" (
 )
 
 :: --- 6. Orchestrator MCP servers: the SAME set the goose profile loads (precrime,
-:: precrime-rss, gmail, tavily). --strict-mcp-config ignores .mcp.json and the user's own
+:: precrime-rss, gmail, web). --strict-mcp-config ignores .mcp.json and the user's own
 :: Claude MCP servers, so the chat sees exactly what goose's chat sees.
 set "PROJECT_ROOT=%~dp0"
 if "%PROJECT_ROOT:~-1%"=="\" set "PROJECT_ROOT=%PROJECT_ROOT:~0,-1%"
 set "PRECRIME_MCP_CFG=%TEMP%\precrime_orchestrator.mcp.json"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$r = $env:PROJECT_ROOT; $c = @{ mcpServers = [ordered]@{ precrime = @{ type='http'; url='http://127.0.0.1:5179/mcp' }; 'precrime-rss' = @{ command='node'; args=@(Join-Path $r 'rss\rss-scorer-mcp\index.js') }; gmail = @{ command='node'; args=@(Join-Path $r 'server\mcp\mcp_gmail.js') }; tavily = @{ command='python'; args=@(Join-Path $r 'tools\tavily_lean_mcp.py') } } }; [System.IO.File]::WriteAllText($env:PRECRIME_MCP_CFG, ($c | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$r = $env:PROJECT_ROOT; $c = @{ mcpServers = [ordered]@{ precrime = @{ type='http'; url='http://127.0.0.1:5179/mcp' }; 'precrime-rss' = @{ command='node'; args=@(Join-Path $r 'rss\rss-scorer-mcp\index.js') }; gmail = @{ command='node'; args=@(Join-Path $r 'server\mcp\mcp_gmail.js') }; web = @{ command='python'; args=@(Join-Path $r 'tools\web_mcp.py') } } }; [System.IO.File]::WriteAllText($env:PRECRIME_MCP_CFG, ($c | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))"
 if errorlevel 1 (
   echo  Failed to write the MCP config: %PRECRIME_MCP_CFG%
   pause & exit /b 1

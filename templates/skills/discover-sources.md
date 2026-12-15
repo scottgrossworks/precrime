@@ -1,6 +1,6 @@
 ---
-name: {{DEPLOYMENT_NAME}}-discover-sources
-description: One-Task DISCOVER_SOURCES worker. Read VALUE_PROP, run a few bounded Tavily searches for NEW scrape sources that match the trade/buyers/geography across ALL channels (incl. RSS feeds + social + directories — the channels recursion never grows), register them via add_sources, complete, stop. This is the cold-start engine: with an empty source list and a clear VALUE_PROP it goes out and finds the first sources.
+name: MyProject-discover-sources
+description: One-Task DISCOVER_SOURCES worker. Read VALUE_PROP, run a few bounded web_search queries for NEW scrape sources that match the trade/buyers/geography across ALL channels (incl. RSS feeds + social + directories — the channels recursion never grows), register them via add_sources, complete, stop. This is the cold-start engine: with an empty source list and a clear VALUE_PROP it goes out and finds the first sources.
 triggers:
   - discover sources
   - run discover sources task

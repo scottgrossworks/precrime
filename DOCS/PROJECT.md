@@ -300,15 +300,36 @@ report said nothing for an hour.
 call returns "skipped" and the worker moves on; there is no paid fallback. Old names
 tavily_search / tavily_extract still work.
 
-**The chat does research itself (2026-12-13).** goose.bat loads the chat instructions from
-goose_chat_prompt.md (a cmd `set` line broke on a quoted word and the chat silently ran on the
-headless prompt). Rule R: a request to find or list organizations or contacts is done in the chat:
-every past client read by meaning (find bookings status:booked limit:1000 compact:true, one
-line per client with the email), then client searches,
-then web_search / read_page, save each client, write the list file the user names, keep going
-until the area is covered. Each row goes into the list file as soon as it is found. The Goose
-"Context: N%" line is not a reason to stop (GOOSE_AUTO_COMPACT_THRESHOLD 0.8 compacts the chat).
-Chat model: llm.model = anthropic/claude-haiku-5.5.
+**Lists go to workers, never the chat (2026-12-13, replaces "the chat does research itself").**
+goose.bat loads the chat instructions from goose_chat_prompt.md. Rule R: any request to find or
+list organizations or contacts is ONE call, pipeline research_list request=<the user's words>
+file=<the .md file they named>. The chat has no web tools (goose_config.template.yaml: web
+enabled:false) and never searches. The server:
+- asks the reason model once to split VALUE_PROP's service area into areas (cities and
+  neighborhoods, every region it names), and queues one LIST_RESEARCH task per area, plus one
+  "PAST CLIENTS" task first (the vendor's own booked clients read by meaning, no web);
+- starts the conductor if it is dormant, in LIST-ONLY mode: it runs the list areas and nothing
+  else (no background work, no replan), and goes dormant when the last area is done
+  ("your list is finished"). Already running: the list goes ahead of everything else
+  (db.js conductorGetReadyTasks fetches LIST_RESEARCH first);
+- each worker (skills/list-research.md, model llm.models.research, else worker; 15 searches,
+  20 page reads, 60 turns) writes each find through pipeline list_row the moment it finds it.
+  The SERVER writes the row (Name | Organization | Email | Past client), skips duplicates,
+  fills in an email on a row that said "not found", refuses an email the task never saw, marks
+  past clients from the DB, and saves the client through the normal save path, unless the
+  client is already in the DB (same email, or a stored company that starts with the same name
+  followed by "(", "," or nothing): then it is never saved twice.
+- ONE list worker at a time (conductor.js): every web search goes through one Chrome queue paced
+  about 30s per search; a second worker only collected "browser queue busy" refusals. About 3 to
+  4 minutes per area, so a full list runs for hours, in the background, to the end.
+The status report's second line: "LIST into TMP.md: N of M areas done, ...". Unfinished areas
+survive a restart (startup cleanup leaves LIST_RESEARCH queued). research_list on the same file
+resumes and queues nothing twice; a list into a different file cancels the unstarted areas of
+the previous one and says so. Why: the chat model ends its reply when it
+decides it has done enough (about 10 searches, every time, whatever the prompt says); a queue
+cannot quit early.
+Workers reach the server's own port (env PRECRIME_PORT > config workers.port > 5179), so a
+test server beside the live one gets its own workers.
 
 **No email that was never seen (2026-12-11).** A goose worker's save may set a client email only
 if that address was written out in something the task was shown: a search result, a page, a record,
