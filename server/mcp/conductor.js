@@ -17,7 +17,51 @@ const { WORKER_MANIFEST } = require('./workerManifest');
 
 const PRECRIME_ROOT = path.resolve(__dirname, '..', '..');
 
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+let _wakeResolve = null;
+function wakeConductor() {
+    if (_wakeResolve) { const fn = _wakeResolve; _wakeResolve = null; fn(); }
+}
+function sleep(ms) {
+    return new Promise(r => {
+        const t = setTimeout(() => { if (_wakeResolve === done) _wakeResolve = null; r(); }, ms);
+        const done = () => { clearTimeout(t); r(); };
+        _wakeResolve = done;
+    });
+}
+
+const _taskWaiters = new Map(); // taskId -> Set<resolve>
+function notifyTaskSettled(taskId) {
+    const set = _taskWaiters.get(taskId);
+    if (!set) return;
+    _taskWaiters.delete(taskId);
+    for (const fn of set) { try { fn(); } catch (_) {} }
+}
+async function awaitTask(taskId, timeoutMs = 120000) {
+    wakeConductor();
+    const check = async () => {
+        const row = await prisma.task.findUnique({ where: { id: taskId } });
+        if (!row || ['done', 'failed', 'cancelled'].includes(row.status)) return row;
+        return null;
+    };
+    const nowDone = await check();
+    if (nowDone) return nowDone;
+    await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const s = _taskWaiters.get(taskId);
+            if (s) { s.delete(finish); if (!s.size) _taskWaiters.delete(taskId); }
+            resolve();
+        };
+        const timer = setTimeout(finish, timeoutMs);
+        let set = _taskWaiters.get(taskId);
+        if (!set) { set = new Set(); _taskWaiters.set(taskId, set); }
+        set.add(finish);
+    });
+    return await prisma.task.findUnique({ where: { id: taskId } });
+}
 
 // Per-worker MCP extension scoping (GOOSE ONLY, opt-in via PRECRIME_GOOSE_EXT_SCOPE).
 // Every loaded extension re-sends its FULL tool schema on EVERY model turn -- a flat
@@ -40,8 +84,8 @@ const EXT_SCOPE = _extScopeRaw !== '' && _extScopeRaw !== '0' && _extScopeRaw !=
 // tracked background jobs instead (counted against maxWorkers via `active`). Cheap
 // in-process types (JUDGE_AFFECTED, SHOW_HOT_LEEDZ) still run inline because JUDGE
 // gates the planner and both finish in well under a second.
-const INPROC_BACKGROUND = new Set(['LAST_30_DAYS', 'BOUNCE_SWEEP', 'APPLY_FACTLET',
-    // Converted from spawned sessions 2026-08-06: each does network I/O (Tavily
+const INPROC_BACKGROUND = new Set(['REBOOK', 'LAST_30_DAYS', 'BOUNCE_SWEEP', 'APPLY_FACTLET',
+    // Converted from spawned sessions 2026-08-06: each does network I/O (Chrome
     // and/or one LLM call), so they run as tracked background jobs -- never
     // awaited inline in the dispatch loop.
     'FIND_CLIENT_SOURCES', 'ENRICH_CLIENT', 'DRAFT_OUTREACH']);
@@ -222,6 +266,9 @@ function taskDesc(task) {
             return `container "${t || tail}" -> organizer+vendors`;
         }
         case 'LAST_30_DAYS': return 'last30days demand scan (VALUE_PROP topics)';
+        case 'REBOOK': return `rebook applet (${inp.action || 'scan'})`;
+        case 'EVENT_HUNT': return `event hunt "${inp.occasion || tail || ''}"`.trim();
+        case 'MINE_REASON': return `mine client book "${inp.occasion || tail || ''}"`.trim();
         case 'BOUNCE_SWEEP': return 'gmail bounce poll';
         case 'SCRAPE_SOURCE': return `source ${inp.url || inp.channel || tail || ''}`.trim();
         case 'ENRICH_CLIENT':
@@ -476,14 +523,95 @@ async function conductorLoop(cfg, hooks) {
     console.error('[conductor] DORMANT — waiting for RUN_WORKFLOW (plan_tasks) before claiming/dispatching');
 
     while (true) {
-        // Dormant until armed. No claim, no spawn, no self-feed before the user
-        // (or a headless launch) actually starts the workflow. See armConductor().
-        // Dormant time is not work time: reset the window so a re-arm hours later
-        // does not trip the run-time ceiling on its first spawn.
-        if (!armed) { firstSpawnAt = 0; workersSpawned = 0; await sleep(pollMs); continue; }
+        // Max-priority LIFO Applets (e.g. user-ordered REBOOK, DRAFT_OUTREACH, BOUNCE_SWEEP)
+        // execute IMMEDIATELY even while the background workflow is dormant, resting, or listOnly.
+        const drainInproc = async (lifoOnly) => {
+            if (!runInProcess) return false;
+            let inproc = [];
+            try {
+                inproc = await conductorGetReadyInProcessTasks(maxWorkers);
+                if (lifoOnly) inproc = inproc.filter(t => String(t.input || '').includes('"_priority":"lifo"'));
+            } catch (e) {
+                console.error('[conductor] in-process poll error:', e.message);
+            }
+            let changed = false;
+            for (const t of inproc) {
+                if (t.type === 'SHOW_HOT_LEEDZ'
+                    && (Date.now() - new Date(t.createdAt).getTime()) < SHOW_HOT_GRACE_MS) continue;
+                if (INPROC_BACKGROUND.has(t.type)) {
+                    let activeOfType = 0;
+                    for (const v of active.values()) if (v.inproc && v.type === t.type) activeOfType++;
+                    if (activeOfType >= 1) continue;
+                }
+                const workerId = `conductor-inproc-${process.pid}-${t.id.slice(-6)}`;
+                if (!(await conductorClaimTask(t.id, workerId))) continue;
 
-        // Circuit breaker tripped: freeze ALL new work (in-process LLM, worker spawn, replan).
-        // Let any in-flight workers finish, then idle. Restart the process to resume.
+                if (INPROC_BACKGROUND.has(t.type)) {
+                    let settled = false;
+                    const bgKill = setTimeout(async () => {
+                        if (settled) return;
+                        settled = true;
+                        console.error(`[conductor] hung in-process applet killed — ${t.type}: ${taskDesc(t)} (>${Math.round(hungWorkerKillMs / 1000)}s)`);
+                        try { await conductorFailTask(t.id, 'hung_inproc_timeout'); } catch (_) {}
+                        active.delete(t.id);
+                        notifyTaskSettled(t.id);
+                    }, hungWorkerKillMs);
+                    active.set(t.id, { proc: null, killTimer: bgKill, type: t.type, desc: taskDesc(t), startedAt: Date.now(), inproc: true });
+                    console.error(`[conductor] applet started — ${t.type}: ${taskDesc(t)}`);
+                    Promise.resolve()
+                        .then(() => runInProcess(t))
+                        .then((r) => {
+                            if (!settled) console.error(`[conductor] applet done — ${t.type}: ${(r && r.summary) || taskDesc(t)}`);
+                        })
+                        .catch(async (e) => {
+                            if (settled) return;
+                            console.error(`[conductor] applet error — task=${t.id} type=${t.type}: ${e.message}`);
+                            try { await conductorFailTask(t.id, `inproc_error: ${e.message}`); } catch (_) {}
+                        })
+                        .finally(() => {
+                            clearTimeout(bgKill);
+                            if (!settled) { settled = true; active.delete(t.id); }
+                            notifyTaskSettled(t.id);
+                        });
+                    continue;
+                }
+
+                try {
+                    const r = (await runInProcess(t)) || {};
+                    if (t.type === 'JUDGE_AFFECTED') {
+                        changed = true;
+                        if (Number.isFinite(r.hotProduced) && r.hotProduced > 0) hotProduced += r.hotProduced;
+                        if (hotTarget > 0 && hotProduced >= hotTarget) {
+                            console.error(`[conductor] GOAL REACHED — produced ${hotProduced} new hot leed(s) (goal ${hotTarget}); going dormant. RUN_WORKFLOW again to continue.`);
+                            stoppedAt = Date.now();
+                            stopReason = `goal of ${hotTarget} new hot leed${hotTarget > 1 ? 'z' : ''} reached`;
+                            armed = false;
+                            hotTarget = 0;
+                            hotProduced = 0;
+                        }
+                    }
+                    const detail = r.summary
+                        || `${r.changed != null ? `changed=${r.changed}` : ''}${r.hotCount != null ? ` hot=${r.hotCount}` : ''}`.trim()
+                        || taskDesc(t);
+                    const quiet = t.type === 'JUDGE_AFFECTED' && r.changed === 0;
+                    if (!quiet) console.error(`[conductor] applet done — ${t.type}: ${detail}${hotTarget ? ` [hot ${hotProduced}/${hotTarget}]` : ''}`);
+                } catch (e) {
+                    console.error(`[conductor] applet error — task=${t.id} type=${t.type}: ${e.message}`);
+                    await conductorFailTask(t.id, `inproc_error: ${e.message}`);
+                } finally {
+                    notifyTaskSettled(t.id);
+                }
+            }
+            return changed;
+        };
+
+        if (!armed) {
+            firstSpawnAt = 0; workersSpawned = 0;
+            await drainInproc(true);
+            await sleep(pollMs);
+            continue;
+        }
+
         if (haltReason) {
             if (!haltLogged) {
                 console.error(`[conductor] HALTED — ${haltReason}. No new workers/judges/replans; ${active.size} in-flight will finish. Restart to resume.`);
@@ -493,146 +621,24 @@ async function conductorLoop(cfg, hooks) {
             continue;
         }
 
-        // Soft pacing rest: a work ceiling was hit. Wait out the breather (in-flight workers
-        // finish and self-complete over HTTP — their cleanup is event-driven, not loop-driven),
-        // then reset the per-window counters and resume. No restart, no babysitting.
         if (restReason) {
             if (Date.now() < restUntil) {
                 if (!restLogged) {
                     console.error(`[conductor] RESTING ${Math.round((restUntil - Date.now()) / 60000)}min — ${restReason}. ${active.size} in-flight will finish; loop resumes automatically.`);
                     restLogged = true;
                 }
+                await drainInproc(true);
                 await sleep(pollMs);
                 continue;
             }
             console.error(`[conductor] resuming after rest — ${restReason} cleared; fresh work window.`);
             restReason = null; restUntil = 0; restLogged = false;
             workersSpawned = 0; firstSpawnAt = 0;
-            lastReplanAt = 0;   // let the next pass replan immediately to refill the queue
+            lastReplanAt = 0;
         }
 
-        // Execute in-process tasks FIRST (JUDGE_AFFECTED → promotes bookings to hot;
-        // SHOW_HOT_LEEDZ → marks them ready). These GATE the planner: a pending judge
-        // or hot action suppresses APPLY_FACTLET / enrichment / discovery, so they
-        // must reach terminal before the next replan or the pipeline deadlocks. Runs
-        // synchronously in-process (no worker spawn), using the server's LLM.
-        let stateChanged = false;   // did an in-process task actually change GATING state?
-        if (runInProcess && !listOnly) {
-            let inproc = [];
-            try {
-                inproc = await conductorGetReadyInProcessTasks(maxWorkers);
-            } catch (e) {
-                console.error('[conductor] in-process poll error:', e.message);
-            }
-            for (const t of inproc) {
-                // Presenter grace window: never race the interactive orchestrator for a
-                // fresh SHOW_HOT_LEEDZ (see SHOW_HOT_GRACE_MS above).
-                if (t.type === 'SHOW_HOT_LEEDZ'
-                    && (Date.now() - new Date(t.createdAt).getTime()) < SHOW_HOT_GRACE_MS) continue;
-                // Serialize heavy background in-process types: LAST_30_DAYS workers collide on a
-                // shared file if run concurrently ("being used by another process" -> exit 1).
-                // The old inline-await path serialized them for free; the background path does
-                // not, so enforce one-at-a-time here. Leave extras READY (do NOT claim) for a
-                // later poll once the running one settles.
-                if (INPROC_BACKGROUND.has(t.type)) {
-                    let activeOfType = 0;
-                    for (const v of active.values()) if (v.inproc && v.type === t.type) activeOfType++;
-                    if (activeOfType >= 1) continue;
-                }
-                const workerId = `conductor-inproc-${process.pid}-${t.id.slice(-6)}`;
-                if (!(await conductorClaimTask(t.id, workerId))) continue;
-
-                // HEAVY in-process job (e.g. LAST_30_DAYS' multi-minute Python CLI): run it
-                // as a tracked BACKGROUND job so the dispatch loop keeps spawning the ready
-                // worker queue instead of suspending here for the whole run. It occupies a
-                // slot (active) so we don't oversubscribe maxWorkers, and self-completes on
-                // resolution. A safety timer (below) frees the slot if the Python child hangs,
-                // since there is no process handle to SIGTERM. LAST_30_DAYS does not change
-                // planner gating state, so it needs none of the JUDGE stateChanged handling.
-                if (INPROC_BACKGROUND.has(t.type)) {
-                    // Safety kill: a background in-process job (last30days spawns a Python CLI that
-                    // can hang on Reddit 403 / --deep — observed stuck 7.5+ min) has no process
-                    // handle here, so without a timer it would hold its worker slot forever. At
-                    // hungWorkerKillMs, fail it and free the slot; the `settled` guard makes the
-                    // timer and the promise mutually exclusive so neither double-frees.
-                    let settled = false;
-                    const bgKill = setTimeout(async () => {
-                        if (settled) return;
-                        settled = true;
-                        console.error(`[conductor] hung in-process job killed — ${t.type}: ${taskDesc(t)} (>${Math.round(hungWorkerKillMs / 1000)}s)`);
-                        try { await conductorFailTask(t.id, 'hung_inproc_timeout'); } catch (_) {}
-                        active.delete(t.id);
-                    }, hungWorkerKillMs);
-                    active.set(t.id, { proc: null, killTimer: bgKill, type: t.type, desc: taskDesc(t), startedAt: Date.now(), inproc: true });
-                    console.error(`[conductor] in-process started (background) — ${t.type}: ${taskDesc(t)}`);
-                    Promise.resolve()
-                        .then(() => runInProcess(t))
-                        .then((r) => {
-                            // Log the ACTUAL result summary (e.g. "scanned 3, 1 bounced address(es),
-                            // dead-flagged 1") when the handler returns one, not the generic
-                            // taskDesc() placeholder -- taskDesc has no case for background types
-                            // like BOUNCE_SWEEP (targetType:"none") and was silently printing "none".
-                            if (!settled) console.error(`[conductor] in-process done — ${t.type}: ${(r && r.summary) || taskDesc(t)}`);
-                        })
-                        .catch(async (e) => {
-                            if (settled) return;
-                            console.error(`[conductor] in-process error — task=${t.id} type=${t.type}: ${e.message}`);
-                            try { await conductorFailTask(t.id, `inproc_error: ${e.message}`); } catch (_) {}
-                        })
-                        .finally(() => { clearTimeout(bgKill); if (!settled) { settled = true; active.delete(t.id); } });
-                    continue;
-                }
-
-                try {
-                    const r = (await runInProcess(t)) || {};
-                    // JUDGE_AFFECTED can promote/demote bookings (changes the gating state the
-                    // planner reads). SHOW_HOT_LEEDZ is a read-only presenter -- it changes
-                    // NOTHING, so it must NOT trigger an immediate replan. Treating it as a
-                    // state change caused a tight spin: replan -> SHOW_HOT_LEEDZ -> budget
-                    // exhausted -> session closed -> replan ... with no cooldown breather,
-                    // whenever any hot booking sat unacted (see the container backlog).
-                    if (t.type === 'JUDGE_AFFECTED') {
-                        stateChanged = true;
-                        // Target-hot supervisor: JUDGE_AFFECTED is the ONLY thing that promotes a
-                        // booking to 'hot', so its ->hot transitions are exactly "new hot leedz".
-                        // Count them; when the goal is met, halt self-feed (in-flight finish).
-                        if (Number.isFinite(r.hotProduced) && r.hotProduced > 0) hotProduced += r.hotProduced;
-                        if (hotTarget > 0 && hotProduced >= hotTarget) {
-                            // GOAL reached = SUCCESS, not a fault. Go DORMANT (disarm) rather than
-                            // set haltReason (which is reserved for real credit exhaustion and needs
-                            // a process restart). A fresh RUN_WORKFLOW re-arms cleanly; in-flight
-                            // workers finish. Fixes the permanent-freeze bug: hitting the goal used
-                            // to freeze the conductor for the life of the process.
-                            console.error(`[conductor] GOAL REACHED — produced ${hotProduced} new hot leed(s) (goal ${hotTarget}); going dormant. RUN_WORKFLOW again to continue.`);
-                            stoppedAt = Date.now();
-                            stopReason = `goal of ${hotTarget} new hot leed${hotTarget > 1 ? 'z' : ''} reached`;
-                            armed = false;
-                            hotTarget = 0;
-                            hotProduced = 0;
-                        }
-                    }
-                    // Prefer the handler's human-readable summary; fall back to the raw
-                    // counters only if a handler doesn't supply one.
-                    const detail = r.summary
-                        || `${r.changed != null ? `changed=${r.changed}` : ''}${r.hotCount != null ? ` hot=${r.hotCount}` : ''}`.trim()
-                        || taskDesc(t);
-                    // SIGNAL over noise: a judge pass that moved NOTHING is not an event a
-                    // human needs to read -- dozens of "unchanged" lines per cycle buried
-                    // the real transitions. Log judge completions ONLY when a bucket moved;
-                    // everything else (transitions, other in-process types, errors) prints.
-                    const quiet = t.type === 'JUDGE_AFFECTED' && r.changed === 0;
-                    if (!quiet) console.error(`[conductor] in-process done — ${t.type}: ${detail}${hotTarget ? ` [hot ${hotProduced}/${hotTarget}]` : ''}`);
-                } catch (e) {
-                    console.error(`[conductor] in-process error — task=${t.id} type=${t.type}: ${e.message}`);
-                    await conductorFailTask(t.id, `inproc_error: ${e.message}`);
-                }
-            }
-            // Only when a JUDGE_AFFECTED actually changed gating state do we let the next
-            // replan fire immediately (skip the cooldown) -- there may be fresh hot work to
-            // act on. A bare SHOW_HOT_LEEDZ pass changes nothing, so it falls through to the
-            // normal idle cooldown instead of spinning.
-            if (stateChanged) lastReplanAt = 0;
-        }
+        const stateChanged = await drainInproc(listOnly);
+        if (stateChanged) lastReplanAt = 0;
 
         const slots = maxWorkers - active.size;
         let readyCount = 0;
@@ -925,6 +931,7 @@ async function conductorLoop(cfg, hooks) {
                         }
                     }
                     active.delete(task.id);
+                    notifyTaskSettled(task.id);
                     await logPlanResult(task);
                 });
 
@@ -933,6 +940,7 @@ async function conductorLoop(cfg, hooks) {
                     console.error(`[conductor] spawn error — task=${task.id}: ${e.message}`);
                     await conductorFailTask(task.id, `spawn_error: ${e.message}`);
                     active.delete(task.id);
+                    notifyTaskSettled(task.id);
                 });
 
                 active.set(task.id, { proc, killTimer, type: task.type, desc: taskDesc(task), startedAt: Date.now(), browserChannel: task.browserChannel || null });
@@ -1055,4 +1063,4 @@ function workerModelEnv(type) {
     return m ? { GOOSE_MODEL: m } : {};
 }
 
-module.exports = { startConductor, armConductor, isArmed, buildWorkerRecipe, recipeExtLines, conductorStatus, conductorPause, conductorStop };
+module.exports = { startConductor, armConductor, isArmed, buildWorkerRecipe, recipeExtLines, conductorStatus, conductorPause, conductorStop, wakeConductor, awaitTask, notifyTaskSettled };

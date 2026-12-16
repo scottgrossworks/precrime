@@ -28,7 +28,12 @@ const TTL_MS = LEDGER_DAYS * 86400000;
 // Vendor sites say "looking for a <trade>?" too, so the override is limited to those hosts.
 const ASK_RE = /\b(looking for|in search of|iso|recommend(ation)?s?|need(ed|s)? (a|an|some)|hiring|want(ed)? to hire|seeking|anyone (know|have|use))\b/i;
 const ASK_HOST_RE = /^https?:\/\/([a-z0-9-]+\.)*(facebook|instagram|linkedin|reddit|nextdoor|x|twitter|threads|tiktok|craigslist|quora)\.(com|net|org)\//i;
+// Dead / zero-buyer hosts observed burning worker cycles (2026-12-15):
+// - specialevents.lacity.gov: raw municipal street-closure permit stubs (Council District offices, not buyers)
+// - tiktok.com/@.../video/...: video player pages that yield no organizer contact email in web-fetcher
+const DEAD_HOST_RE = /^https?:\/\/([a-z0-9-]+\.)*(specialevents\.lacity\.gov|tiktok\.com)\b/i;
 function blockReason(admissionHit, url, text) {
+    if (DEAD_HOST_RE.test(String(url || ''))) return 'dead_host';
     // URL slugs hide trade words behind separators ("caricature-artist"): add a spaced copy.
     const slug = String(url || '').replace(/^https?:\/\//i, '').replace(/[-_/.+?=&%]+/g, ' ');
     const why = admissionHit({ label: `${text || ''} ${slug}` }, url || '', null);

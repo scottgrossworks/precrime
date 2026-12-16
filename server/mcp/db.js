@@ -74,8 +74,95 @@ function taskChannel(row) {
 // with at most ONE LLM call each (FIND is zero-LLM: two bounded Tavily searches).
 // ~100 spawned sessions per planning cycle became bounded direct calls, and the
 // worker_exited_without_complete_task orphan mode is gone for these types.
-const IN_PROCESS_TYPES = ['JUDGE_AFFECTED', 'SHOW_HOT_LEEDZ', 'LAST_30_DAYS', 'BOUNCE_SWEEP', 'APPLY_FACTLET',
+const IN_PROCESS_TYPES = ['REBOOK', 'JUDGE_AFFECTED', 'SHOW_HOT_LEEDZ', 'LAST_30_DAYS', 'BOUNCE_SWEEP', 'APPLY_FACTLET',
     'FIND_CLIENT_SOURCES', 'ENRICH_CLIENT', 'DRAFT_OUTREACH'];
+
+function _serializeTaskInput(input, priority) {
+    let obj = input;
+    if (typeof obj === 'string') {
+        try { obj = JSON.parse(obj); } catch (_) { return obj; }
+    }
+    if (priority === 'lifo') {
+        obj = (obj && typeof obj === 'object' && !Array.isArray(obj)) ? { ...obj, _priority: 'lifo' } : { value: obj, _priority: 'lifo' };
+    }
+    if (obj == null) return null;
+    return typeof obj === 'string' ? obj : JSON.stringify(obj);
+}
+
+// FIFO queue primitive: append a ready Task at the tail of the queue (preserves insertion order).
+async function enqueueFIFO(type, fields) {
+    const f = fields || {};
+    const newest = await prisma.task.findFirst({
+        where: { status: 'ready' },
+        orderBy: { createdAt: 'desc' },
+        select: { createdAt: true }
+    });
+    const tailMs = newest && newest.createdAt
+        ? Math.max(Date.now(), new Date(newest.createdAt).getTime() + 1)
+        : Date.now();
+    return prisma.task.create({
+        data: {
+            type,
+            status:     'ready',
+            sessionId:  f.sessionId || null,
+            targetType: f.targetType || 'none',
+            targetId:   f.targetId   || null,
+            input:      _serializeTaskInput(f.input, 'fifo'),
+            createdAt:  new Date(tailMs)
+        }
+    });
+}
+
+// LIFO queue primitive: push a max-priority ready Task to the head of the queue so it runs immediately next.
+// When f.dedupTarget=true and a ready task matches (type, targetType, targetId), bumps it to head instead of duplicating.
+async function enqueueLIFO(type, fields) {
+    const f = fields || {};
+    const oldest = await prisma.task.findFirst({
+        where: { status: 'ready' },
+        orderBy: { createdAt: 'asc' },
+        select: { id: true, createdAt: true }
+    });
+    const headMs = oldest && oldest.createdAt
+        ? Math.min(Date.now(), new Date(oldest.createdAt).getTime() - 1000)
+        : Date.now();
+    const serialized = _serializeTaskInput(f.input, 'lifo');
+    if (f.dedupTarget && f.targetType && f.targetId) {
+        const existing = await prisma.task.findFirst({
+            where: { type, targetType: f.targetType, targetId: f.targetId, status: 'ready' }
+        });
+        if (existing) {
+            return prisma.task.update({
+                where: { id: existing.id },
+                data: { createdAt: new Date(headMs), ...(f.input !== undefined ? { input: serialized } : {}) }
+            });
+        }
+    }
+    return prisma.task.create({
+        data: {
+            type,
+            status:     'ready',
+            sessionId:  f.sessionId || null,
+            targetType: f.targetType || 'none',
+            targetId:   f.targetId   || null,
+            input:      serialized,
+            createdAt:  new Date(headMs)
+        }
+    });
+}
+
+function _attachPlanMoveLabels(rows) {
+    for (const r of rows) {
+        if (!r.label && r.targetType === 'PlanMove' && r.input) {
+            try {
+                const inp = typeof r.input === 'string' ? JSON.parse(r.input) : r.input;
+                r.label = inp.occasion
+                    ? `${inp.occasion}${inp.date ? ' (' + inp.date + ')' : ''}`
+                    : (inp.action || inp.planDate || 'daily plan');
+            } catch (_) {}
+        }
+    }
+    return rows;
+}
 
 // Poll for ready Tasks that have a worker skill. Returns rows with an extra
 // `skillFile` field + a human `label`.
@@ -92,58 +179,97 @@ async function drillOpen() {
 async function conductorGetReadyTasks(limit, opts) {
     const cap = limit || 10;
     const listOnly = !!(opts && opts.listOnly);
+    // Max-priority LIFO tasks jump straight to the front of the worker queue.
+    const lifoRows = listOnly ? [] : await prisma.task.findMany({
+        where: { status: 'ready', type: { in: WORKER_TYPES }, input: { contains: '"_priority":"lifo"' } },
+        orderBy: { createdAt: 'asc' },
+        take: cap
+    });
+    const lifoIds = new Set(lifoRows.map(r => r.id));
     // LIST_RESEARCH runs strictly 1 at a time (conductor.js). Fetching LIST_RESEARCH when one is
     // already claimed (or fetching >1) filled `cap` and starved Slot 2 from ever running hunts/drills!
     const listRunning = (await prisma.task.count({ where: { type: 'LIST_RESEARCH', status: 'claimed' } })) > 0;
-    const lists = listRunning ? [] : await coreTasks.getReadyTasksByTypes(['LIST_RESEARCH'], Math.min(1, cap));
+    const remAfterLifo = Math.max(0, cap - lifoRows.length);
+    const lists = (listRunning || remAfterLifo === 0)
+        ? []
+        : (await coreTasks.getReadyTasksByTypes(['LIST_RESEARCH'], Math.min(1, remAfterLifo))).filter(r => !lifoIds.has(r.id));
     if (listOnly) {
         await coreTasks.attachTaskLabels(lists);
+        _attachPlanMoveLabels(lists);
         return lists.map(r => ({ ...r, skillFile: WORKER_SKILL_MAP[r.type], browserChannel: null }));
     }
+    // VERTICAL-OVER-HORIZONTAL FREEZE (2026-12-15): whenever a max-priority LIFO DRILL_DOWN
+    // is ready or in flight, STOP dispatching new horizontal searches or fresh EVENT_HUNTs.
+    // Finish drilling the promising lead vertically to fill its missing schema first; other
+    // LIFO pushes may still stack on top and run in parallel slots.
+    const lifoDrillActive = !listOnly && (
+        lifoRows.some(r => r.type === 'DRILL_DOWN')
+        || (await prisma.task.count({
+            where: { type: 'DRILL_DOWN', status: { in: ['ready', 'claimed'] }, input: { contains: '"_priority":"lifo"' } }
+        })) > 0
+    );
+    if (lifoDrillActive) {
+        await coreTasks.attachTaskLabels(lifoRows);
+        _attachPlanMoveLabels(lifoRows);
+        return lifoRows.map(r => {
+            const ch = taskChannel(r);
+            return {
+                ...r,
+                skillFile: (r.type === 'SCRAPE_SOURCE' && ch && CHANNEL_SKILL_OVERRIDES[ch])
+                    || WORKER_SKILL_MAP[r.type],
+                browserChannel: (ch && CHANNEL_SKILL_OVERRIDES[ch]) ? ch : null
+            };
+        });
+    }
     // TODAY'S PLAN FIRST (2026-12-14): MINE_REASON (own book, zero Chrome) and EVENT_HUNT
-    // (fresh on-brand leads) run AHEAD of DRILL_DOWN so old public-calendar leftovers never
+    // (fresh on-brand leads) run AHEAD of non-LIFO backlog drills so old leftovers never
     // starve today's high-value hunts.
     const HUNTS = ['MINE_REASON', 'EVENT_HUNT'];
-    let rem = cap - lists.length;
-    const hunts = rem > 0 ? await coreTasks.getReadyTasksByTypes(HUNTS, rem) : [];
+    let rem = cap - lifoRows.length - lists.length;
+    const hunts = rem > 0 ? (await coreTasks.getReadyTasksByTypes(HUNTS, rem)).filter(r => !lifoIds.has(r.id)) : [];
     rem -= hunts.length;
-    const drills = rem > 0 ? await coreTasks.getReadyTasksByTypes(['DRILL_DOWN'], rem) : [];
+    const drills = rem > 0 ? (await coreTasks.getReadyTasksByTypes(['DRILL_DOWN'], rem)).filter(r => !lifoIds.has(r.id)) : [];
     rem -= drills.length;
     let others = [];
     if (rem > 0 && !hunts.length && !drills.length) {
         const anyVerticalActive = (await drillOpen())
             || (await prisma.task.count({ where: { type: { in: HUNTS }, status: 'claimed' } })) > 0;
         if (!anyVerticalActive) {
-            others = await coreTasks.getReadyTasksByTypes(
+            others = (await coreTasks.getReadyTasksByTypes(
                 WORKER_TYPES.filter(t => t !== 'DRILL_DOWN' && t !== 'LIST_RESEARCH' && !HUNTS.includes(t)),
                 rem
-            );
+            )).filter(r => !lifoIds.has(r.id));
         }
     }
-    const rows = [...lists, ...hunts, ...drills, ...others];
+    const rows = [...lifoRows, ...lists, ...hunts, ...drills, ...others];
     await coreTasks.attachTaskLabels(rows);
+    _attachPlanMoveLabels(rows);
     return rows.map(r => {
         const ch = taskChannel(r);
         return {
             ...r,
-            // fb/ig SCRAPE_SOURCE swaps in the harvester skill; a DRILL_DOWN Signal
-            // keeps drill-down.md (it drills through the pipeline `browse` action).
             skillFile: (r.type === 'SCRAPE_SOURCE' && ch && CHANNEL_SKILL_OVERRIDES[ch])
                 || WORKER_SKILL_MAP[r.type],
-            // Set for any fb/ig-channel task: the conductor uses it to gate on
-            // chromeScrape and serialize bridge users to one worker at a time.
             browserChannel: (ch && CHANNEL_SKILL_OVERRIDES[ch]) ? ch : null
         };
     });
 }
 
-// Poll for ready in-process Tasks (JUDGE_AFFECTED, SHOW_HOT_LEEDZ). Oldest first.
-// Labels attached (2026-08-05): APPLY_FACTLET rides this path, and without labels
-// its log lines printed raw id tails ('factlet "ou71di"') instead of the factlet gist.
+// Poll for ready in-process Applet Tasks. LIFO tasks always run first regardless of drill focus.
 async function conductorGetReadyInProcessTasks(limit) {
+    const cap = limit || 25;
+    const lifo = await prisma.task.findMany({
+        where: { status: 'ready', type: { in: IN_PROCESS_TYPES }, input: { contains: '"_priority":"lifo"' } },
+        orderBy: { createdAt: 'asc' },
+        take: cap
+    });
+    const lifoIds = new Set(lifo.map(r => r.id));
+    const rem = Math.max(0, cap - lifo.length);
     const types = (await drillOpen()) ? IN_PROCESS_TYPES.filter(t => !HORIZONTAL_TYPES.includes(t)) : IN_PROCESS_TYPES;
-    const rows = await coreTasks.getReadyTasksByTypes(types, limit);
+    const fifo = rem > 0 ? (await coreTasks.getReadyTasksByTypes(types, rem)).filter(r => !lifoIds.has(r.id)) : [];
+    const rows = [...lifo, ...fifo];
     await coreTasks.attachTaskLabels(rows);
+    _attachPlanMoveLabels(rows);
     return rows;
 }
 
@@ -153,7 +279,9 @@ module.exports = {
     WORKER_SKILL_MAP,
     CHANNEL_SKILL_OVERRIDES,
     IN_PROCESS_TYPES,
-    createTaskRow:                  coreTasks.createTaskRow,
+    createTaskRow:                  enqueueFIFO,
+    enqueueFIFO,
+    enqueueLIFO,
     conductorGetReadyTasks,
     conductorGetReadyInProcessTasks,
     conductorClaimTask:             coreTasks.claimTask,

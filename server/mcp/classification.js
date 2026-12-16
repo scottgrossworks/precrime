@@ -176,6 +176,37 @@ function cold(reason) {
  *                            defaultTrade is the VALUE_PROP trade used to INFER a missing
  *                            booking trade in outreach mode (see the trade gate below).
  */
+const DEPT_EMAIL_RE = /^(info|contact|hello|hi|events?|activities|programs?|bookings?|recreation|community|hospitality|volunteer(?:ing|s)?|calendar|entertainment|festivals?|parade|tetparade|vendors?|senior(?:s|center)?|marketing|pr|social|concierge|catering|banquets?|director|sales|admin|office|support|team|staff|press|media|news|mail|help|billing|noreply|no-reply|general|enquiries|inquiries|registration|tickets|boxoffice|sponsors?|partnerships?)$/i;
+const VALID_NAME_ONSET_RE = /^(?:[aeiouy]|[bcdfghjklmnpqrstvwxz][aeiouy]|(?:bl|br|ch|cl|cr|dr|fl|fr|gh|gl|gr|kh|kl|kr|ph|pl|pr|sc|sh|sk|sl|sm|sn|sp|st|sw|th|tr|tw|wh|wr))/i;
+
+// Single source of truth for inferring a real first name from an email address
+// (e.g. Beatriz.Barnett@ -> Beatriz, ingrid@ -> Ingrid, Ali@ -> Ali, michelle@ -> Michelle).
+// Returns '' for department/role inboxes (events@, tet.vendors@, director@) and opaque initial+surname
+// handles (nnguyen@, rshumard@, mcapps@) so DRILL_DOWN only hunts when the name is truly unknown.
+function firstNameFromEmail(em) {
+    const local = String(em || '').trim().split('@')[0] || '';
+    if (!local || /\d/.test(local)) return '';
+    const parts = local.split(/[._-]+/).filter(Boolean);
+    if (parts.length >= 2) {
+        const p0 = parts[0];
+        if (!parts.some(p => DEPT_EMAIL_RE.test(p)) && /^[a-z]{3,15}$/i.test(p0) && VALID_NAME_ONSET_RE.test(p0)) {
+            return p0.charAt(0).toUpperCase() + p0.slice(1).toLowerCase();
+        }
+        return '';
+    }
+    if (/^[a-z]{3,12}$/i.test(local) && !DEPT_EMAIL_RE.test(local) && VALID_NAME_ONSET_RE.test(local)) {
+        return local.charAt(0).toUpperCase() + local.slice(1).toLowerCase();
+    }
+    return '';
+}
+
+function isDeptEmailAddress(em) {
+    const local = String(em || '').trim().split('@')[0] || '';
+    if (!local) return false;
+    const parts = local.split(/[._-]+/).filter(Boolean);
+    return parts.some(p => DEPT_EMAIL_RE.test(p));
+}
+
 function classify(client, booking, opts) {
     const o = opts || {};
     const now = typeof o.now === 'number' ? o.now : Date.now();
@@ -246,29 +277,39 @@ function classify(client, booking, opts) {
     // preferred but not required.
     const missing = [];
 
+    const email = client && client.email ? String(client.email).trim() : '';
+    const isDeptEmail = isDeptEmailAddress(email);
+    const hasEmailFirstName = !!firstNameFromEmail(email);
+
     const name = client && client.name ? String(client.name).trim() : '';
     if (!name) missing.push('client_name');
-    // A client saved under its organization's name (name == company: "Valencia Town Center")
-    // has no person on file either -- the org-word list cannot know every venue word.
-    // 2026-11-30: venue clients passed as "people", so drills never hunted the contact's name
-    // and every draft opened "Hello,".
-    else if (isOrgName(name, orgTokens) ||
-        (client.company && name.toLowerCase() === String(client.company).trim().toLowerCase())) missing.push('client_name_not_person');
+    // Require a real person name only when we CANNOT already address them by first name
+    // (neither client.name nor email local-part gives a first name, and it isn't a dept inbox).
+    else if ((mode === 'marketplace' || (!isDeptEmail && !hasEmailFirstName)) && (isOrgName(name, orgTokens) ||
+        (client.company && name.toLowerCase() === String(client.company).trim().toLowerCase()))) {
+        missing.push('client_name_not_person');
+    }
 
-    const email = client && client.email ? String(client.email).trim() : '';
     if (!email) missing.push('client_email');
     else if (isGenericEmail(email, prefixes)) missing.push('client_email_generic');
 
     if (!booking) {
         missing.push('booking');
     } else {
-        if (!nonEmpty(booking.location) || !bookingZip(booking)) missing.push('location_with_zip');
+        // Out-of-area zips and states are already rejected COLD above. For marketplace posting
+        // a 5-digit zip and exact startTime are mandatory; for direct outreach, a real location
+        // and future date inside target dates are sufficient to pitch.
+        if (mode === 'marketplace') {
+            if (!nonEmpty(booking.location) || !bookingZip(booking)) missing.push('location_with_zip');
+        } else {
+            if (!nonEmpty(booking.location) && !bookingZip(booking)) missing.push('location_with_zip');
+        }
 
         const st = booking.startDate ? new Date(booking.startDate).getTime() : null;
         if (!st) missing.push('start_date');
         else if (st < now + futureMinHours * 3600 * 1000) missing.push('start_date_not_future_enough');
 
-        if (!nonEmpty(booking.startTime) && !(mode === 'outreach' && isPredictedBooking(booking))) missing.push('start_time');
+        if (mode === 'marketplace' && !nonEmpty(booking.startTime)) missing.push('start_time');
         // Trade gate is OBJECTIVE-AWARE. MARKETPLACE posting needs an EXPLICIT,
         // confirmed trade -- you cannot list a leed in the wrong category. But for
         // OUTREACH the trade can be INFERRED from VALUE_PROP (it's what the seller
@@ -423,5 +464,34 @@ function banText(s) {
     return String(s || '').toLowerCase().replace(/[‐-―\-]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-module.exports = { contactedRecently, isPredictedBooking, banText, bookingZip, classify, isGenericEmail, isOrgName, classifyEventClass, eventClassRank,
+// Account-based (non-event / B2B / discovery-call) client classifier: no Booking required.
+// Evaluates contactability + dossier richness so PRECRIME can research clients, build dossiers,
+// and find verified emails for phone/video/intro outreach when precrime_config.json sets mode:"account_based".
+function classifyClientAccountBased(client, opts) {
+    const o = opts || {};
+    const now = typeof o.now === 'number' ? o.now : Date.now();
+    const prefixes = o.genericEmailPrefixes || [];
+    if (!client) return cold('no_client');
+    if (contactedRecently(client, now, o.recontactAfterDays)) return cold('acted_on_outreach');
+    if (Array.isArray(o.bannedTerms) && o.bannedTerms.length) {
+        const hay = banText(`${client.name || ''} ${client.company || ''} ${client.segment || ''}`);
+        for (const t of o.bannedTerms) {
+            const needle = banText(t);
+            if (needle && hay.includes(needle)) return cold('banned_term');
+        }
+    }
+    const missing = [];
+    const name = client.name ? String(client.name).trim() : '';
+    if (!name) missing.push('client_name');
+    const email = client.email ? String(client.email).trim() : '';
+    if (!email) missing.push('client_email');
+    else if (isGenericEmail(email, prefixes)) missing.push('client_email_generic');
+    const dossier = String(client.dossier || '').trim();
+    const isStubOnly = !dossier || (dossier.length < 180 && /Client created from initial discovery/i.test(dossier));
+    if (isStubOnly || dossier.length < 120) missing.push('dossier');
+    if (missing.length === 0) return { state: 'hot_eligible', missing: [] };
+    return { state: 'brewing', missing };
+}
+
+module.exports = { contactedRecently, isPredictedBooking, banText, bookingZip, classify, classifyClientAccountBased, isGenericEmail, isOrgName, firstNameFromEmail, isDeptEmailAddress, classifyEventClass, eventClassRank,
     statesForZipPrefixes, detectTextStates };   // reused by the source admission gate (sourceQueue.js)

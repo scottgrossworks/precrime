@@ -9,10 +9,14 @@
 const fs = require('fs');
 const path = require('path');
 
-const LOGS_DIR = path.resolve(__dirname, '..', '..', 'logs');
+function logsDir() {
+    return process.env.PRECRIME_LOG_DIR
+        ? path.resolve(process.env.PRECRIME_LOG_DIR)
+        : path.resolve(__dirname, '..', '..', 'logs');
+}
 
 function planFile(d = new Date()) {
-    return path.join(LOGS_DIR, `planner_${d.getMonth() + 1}-${d.getDate()}-${d.getFullYear()}.md`);
+    return path.join(logsDir(), `planner_${d.getMonth() + 1}-${d.getDate()}-${d.getFullYear()}.md`);
 }
 
 function hhmm(d = new Date()) {
@@ -23,7 +27,8 @@ function hhmm(d = new Date()) {
 // a log that cannot be written must not stop the run.
 function appendPlan(text) {
     try {
-        fs.mkdirSync(LOGS_DIR, { recursive: true });
+        const dir = logsDir();
+        fs.mkdirSync(dir, { recursive: true });
         const f = planFile();
         if (!fs.existsSync(f)) {
             const d = new Date();

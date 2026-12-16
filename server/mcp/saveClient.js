@@ -139,7 +139,7 @@ function outOfAreaZip(zip) {
 }
 
 function createSaveHandler(deps) {
-    const { isHttpUrl } = deps;
+    const { isHttpUrl, enqueueLIFO, wakeConductor, classifyBookingProcedural } = deps;
 
 // Seed a stub dossier at Client creation from whatever we already know, so a new
 // Client is never an empty shell that can't be matched (the factlet matcher reads the
@@ -160,7 +160,7 @@ function buildStubDossier(patch) {
         `\n[${today}] [background] Client created from initial discovery.${src}`;
 }
 
-async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
+async function pipelineSave(id, clientId, patch, sessionId, judge, factletId, callerScope = null) {
     // judge defaults to true for legacy callers. New Task-based workers MUST
     // pass judge:false and let the Planner schedule a JUDGE_AFFECTED Task.
     if (judge === undefined) judge = true;
@@ -244,6 +244,20 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
             // date away whenever nothing failed.
             patch = filtered;
         } catch (_) { /* factlet gone -- fall through with patch unchanged */ }
+    } else if (clientId && Array.isArray(patch.bookings) && patch.bookings.some(b => b && b.startDateParts)) {
+        // MINE_REASON predicted recurring booking (no fake reason:* factlet needed):
+        // verify predicted date/zip strictly against the client's own past booking history.
+        try {
+            predictedFrom = 'book_history';
+            const past = await prisma.booking.findMany({
+                where: { clientId, startDate: { lt: new Date() } },
+                select: { title: true, startDate: true, location: true, zip: true }
+            });
+            const text = past.map(b => `${b.title || ''} ${b.startDate ? new Date(b.startDate).toISOString().slice(0, 10) : ''} ${b.location || ''} ${b.zip || ''}`).join('\n');
+            const { patch: filtered, dropped } = verify.filterVerifiedPatch(patch, text, { allowDateOnly: true });
+            if (dropped.length) await logSessionEvent(sessionId, 'save_dropped_unverified', { clientId, dropped });
+            patch = filtered;
+        } catch (_) {}
     }
 
     // Also reject the "all blank values" case.
@@ -369,15 +383,33 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
             }
         }
 
-        // Server-side dedup: before creating, check for an exact company name match
-        // (case-insensitive, trimmed). This is the last line of defense against
-        // duplicates — the skill-level dedup check may miss when company names have
-        // slight variations (casing, punctuation). If a match is found, treat this
-        // as an update to the existing client rather than a new create.
-        if (patch.company) {
+        // Server-side dedup: check EMAIL FIRST (case-insensitive, trimmed, preferring any row
+        // already contacted so sentAt history is never lost on a new company alias), then exact
+        // company name match. If a match is found, treat this as an update rather than creating
+        // a duplicate Client row.
+        if (patch.email && typeof patch.email === 'string' && patch.email.includes('@')) {
+            const emailRows = await prisma.$queryRaw`
+                SELECT id, name, company FROM "Client"
+                WHERE LOWER(TRIM(email)) = LOWER(TRIM(${patch.email}))
+                ORDER BY CASE WHEN sentAt IS NOT NULL THEN 0 ELSE 1 END, sentAt DESC
+                LIMIT 1
+            `;
+            if (emailRows.length > 0) {
+                const dup = emailRows[0];
+                clientId = dup.id;
+                existing = await prisma.client.findUnique({ where: { id: clientId } });
+                await logSessionEvent(sessionId, 'dedup_hit', {
+                    email: patch.email,
+                    existingId: clientId,
+                    existingName: dup.name
+                });
+            }
+        }
+        if (!clientId && patch.company) {
             const dupRows = await prisma.$queryRaw`
                 SELECT id, name, company FROM "Client"
                 WHERE LOWER(TRIM(company)) = LOWER(TRIM(${patch.company}))
+                ORDER BY CASE WHEN sentAt IS NOT NULL THEN 0 ELSE 1 END, sentAt DESC
                 LIMIT 1
             `;
             if (dupRows.length > 0) {
@@ -729,34 +761,47 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
                     // flood of near-identical rows through (KCON/ADLM x N in the hot queue).
                     // Distinct companies are distinct clients, so this never blocks new exhibitors.
                     let dup = null;
-                    if (bookingData.title) {
+                    if (bookingData.title || bookingData.startDate) {
                         // Strip ALL non-alphanumerics, not just collapse spaces: "TheFitExpo
-                        // Anaheim 2026" and "The FitExpo Anaheim 2026" are the same event but
-                        // survived the old space-collapsing norm as distinct keys -> duplicate
-                        // rows that each got judged separately (seen live).
+                        // Anaheim 2026" and "The FitExpo Anaheim 2026" are the same event.
+                        // Also consolidate same-client + same-calendar-day bookings (2026-12-16):
+                        // "New Year's Eve Celebration" and "New Year's Eve Party at Zachari Dunes"
+                        // on the same client on 2026-12-31 are one event — merge richer fields
+                        // instead of minting duplicate rows.
                         const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+                        const dayOf = d => d ? new Date(d).toISOString().slice(0, 10) : null;
                         const wantT = norm(bookingData.title);
                         const wantD = bookingData.startDate ? +new Date(bookingData.startDate) : null;
+                        const wantDay = dayOf(bookingData.startDate);
                         const siblings = await tx.booking.findMany({ where: { clientId } });
-                        // SAME DAY, not same instant (2026-11-28): a date-only save lands at 12:00Z;
-                        // the drill then found the real start (10:00) and the exact-ms compare made
-                        // a second "Mini Maker Faire" row instead of matching the first.
-                        dup = siblings.find(s => norm(s.title) === wantT
-                            && (wantD === null || !s.startDate || Math.abs(+new Date(s.startDate) - wantD) < 86400000)) || null;
+                        dup = siblings.find(s => {
+                            if (wantT && norm(s.title) === wantT
+                                && (wantD === null || !s.startDate || Math.abs(+new Date(s.startDate) - wantD) < 86400000)) {
+                                return true;
+                            }
+                            if (wantDay && s.startDate && dayOf(s.startDate) === wantDay
+                                && !/\(seed\)/i.test(String(s.title || ''))) {
+                                return true;
+                            }
+                            return false;
+                        }) || null;
                     }
                     if (dup) {
                         // Merge what the duplicate knew that the row lacks (zip, location, a real
-                        // start time over the 12:00Z date-only placeholder), instead of dropping it.
+                        // start time over the 12:00Z date-only placeholder, or a fuller title).
                         const fill = {};
                         for (const [k, v] of Object.entries(bookingData)) {
                             if (v == null || v === '' || k === 'id' || k === 'clientId' || k === 'title' || k === 'status') continue;
                             if (dup[k] == null || dup[k] === '') fill[k] = v;
                         }
+                        if (bookingData.title && (!dup.title || String(bookingData.title).length > String(dup.title).length + 6)) {
+                            fill.title = bookingData.title;
+                        }
                         if (bookingData.startDate && dup.startDate
                             && new Date(dup.startDate).toISOString().endsWith('T12:00:00.000Z')
                             && +new Date(bookingData.startDate) !== +new Date(dup.startDate)) fill.startDate = bookingData.startDate;
                         if (Object.keys(fill).length) await tx.booking.update({ where: { id: dup.id }, data: fill });
-                        console.error(`[save] booking dedup — "${(existing && (existing.company || existing.name)) || clientId}" already has "${bookingData.title}" on that date; duplicate create skipped${Object.keys(fill).length ? `, merged ${Object.keys(fill).join(', ')}` : ''}.`);
+                        console.error(`[save] booking dedup — "${(existing && (existing.company || existing.name)) || clientId}" already has "${dup.title || bookingData.title}" on that date; consolidated${Object.keys(fill).length ? ` (merged ${Object.keys(fill).join(', ')})` : ''}.`);
                     } else {
                         if (predictedFrom && !bookingData.source) bookingData.source = `predicted:${predictedFrom}`;
                         await tx.booking.create({ data: bookingData });
@@ -822,6 +867,59 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
         judged: !!judge
     });
 
+    // VERTICAL LIFO REFLEX (2026-12-15): when a non-drill worker saves a real dated future
+    // booking (sourceUrl present, passes VALUE_PROP dates/geo/banned-term gates) that is
+    // missing schema fields (e.g. client_email, client_name_not_person, zip, start_time),
+    // immediately push a DRILL_DOWN onto the LIFO stack so the conductor freezes horizontal
+    // work and goes vertical to complete the lead right away.
+    const verticalDrillsQueued = [];
+    if (Array.isArray(patch.bookings) && patch.bookings.length > 0 && callerScope !== 'DRILL_DOWN'
+        && enqueueLIFO && classifyBookingProcedural) {
+        try {
+            const freshClient = await prisma.client.findUnique({ where: { id: clientId } });
+            const liveWithProof = await prisma.booking.findMany({
+                where: {
+                    clientId,
+                    shared: false,
+                    status: { in: ['cold', 'brewing'] },
+                    startDate: { gt: new Date() },
+                    sourceUrl: { not: null }
+                }
+            });
+            for (const b of liveWithProof) {
+                if (/^(seed:|predicted:|square:forward:)/.test(String(b.source || ''))) continue;
+                const proc = classifyBookingProcedural(b, freshClient);
+                if (!proc || proc.state !== 'brewing' || !Array.isArray(proc.missing) || !proc.missing.length) continue;
+                const alreadyOpen = await prisma.task.findFirst({
+                    where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: b.id, status: { in: ['ready', 'claimed'] } },
+                    select: { id: true }
+                });
+                if (alreadyOpen) continue;
+                const priorDone = await prisma.task.count({
+                    where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: b.id, status: 'done' }
+                });
+                if (priorDone >= 3) continue;
+                const drillRow = await enqueueLIFO('DRILL_DOWN', {
+                    sessionId: sessionId || null,
+                    targetType: 'Booking',
+                    targetId: b.id,
+                    dedupTarget: true,
+                    input: {
+                        clientId,
+                        missing: proc.missing,
+                        startDate: b.startDate,
+                        attempt: priorDone + 1,
+                        reason: `auto_vertical_on_save:${callerScope || 'save'}`
+                    }
+                });
+                verticalDrillsQueued.push({ taskId: drillRow.id, bookingId: b.id, missing: proc.missing });
+            }
+            if (verticalDrillsQueued.length && wakeConductor) wakeConductor();
+        } catch (e) {
+            console.error(`[save] auto-LIFO vertical drill check failed: ${e.message}`);
+        }
+    }
+
     return createSuccessResponse(id, JSON.stringify({
         saved: true,
         clientId,
@@ -829,6 +927,7 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId) {
         judged: !!judge,
         affectedClientIds,
         affectedBookingIds,
+        ...(verticalDrillsQueued.length ? { verticalDrillsQueued } : {}),
         session_id: sessionId || null
     }, null, 2));
 }

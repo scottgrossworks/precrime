@@ -21,7 +21,9 @@ const PRECRIME_ROOT = path.resolve(__dirname, '..', '..');
 // Goose surfaces MCP failures as "-32603: Transport closed" with no detail.
 // Tee stderr to data/mcp.log and install global handlers so a thrown error
 // in any action doesn't kill the transport (and is recoverable post-mortem).
-const MCP_LOG_PATH = path.resolve(PRECRIME_ROOT, 'data', 'mcp.log');
+const MCP_LOG_PATH = process.env.PRECRIME_LOG_DIR
+    ? path.resolve(process.env.PRECRIME_LOG_DIR, 'mcp.log')
+    : path.resolve(PRECRIME_ROOT, 'data', 'mcp.log');
 function logToDisk(prefix, ...args) {
     try {
         const line = `[${new Date().toISOString()}] ${prefix} ` +
@@ -54,6 +56,9 @@ try {
  * Ensures logs are written to server root directory
  */
 function getLogFilePath() {
+    if (process.env.PRECRIME_LOG_DIR) {
+        return path.resolve(process.env.PRECRIME_LOG_DIR, 'mcp_server.log');
+    }
     const configuredPath = config.logging?.file || './mcp_server.log';
     return path.resolve(__dirname, configuredPath);
 }

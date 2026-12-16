@@ -158,6 +158,8 @@ function buildRuntimeConfig(vp, pcfg) {
         // override. Marketplace SHARING stays gated on a confirmed Booking.trade either
         // way (see share_booking 3c.5), so outreach mode never posts an unconfirmed trade.
         defaultBookingAction: (pcfg.bookingAction || 'outreach'),
+        // Pipeline mode: 'event_based' (default: dated events/bookings) | 'account_based' (B2B / non-event: enrich clients, build dossiers, get verified emails for intro/call outreach without bookings).
+        pipelineMode:         (pcfg.mode || 'event_based'),
         leadCaptureEnabled:   true,
         marketplaceEnabled:   true,
         activeEntities:       JSON.stringify(["client", "booking"]),

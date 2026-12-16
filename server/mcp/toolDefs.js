@@ -85,6 +85,10 @@ const TOOL_DEFS = [
                                 type: 'boolean',
                                 description: 'For action=enqueue type=DRAFT_OUTREACH: true drafts rebooking emails for the plan\'s REBOOK list (past clients whose occasion is back, not emailed this season), next 10, soonest first ("draft rebookings"). No bookingIds needed.'
                             },
+                            allReady: {
+                                type: 'boolean',
+                                description: 'For action=enqueue type=DRAFT_OUTREACH: true drafts ALL current OUTREACH-READY leads shown by status ("draft outreach for all ready leedz", "draft all ready"). No bookingIds needed; NEVER call find action=drafts for this.'
+                            },
                             replan: {
                                 type: 'boolean',
                                 description: 'For action=plan: true throws out today\'s plan and makes a new one now (one planning call; waiting hunts cancelled, running ones finish), then returns the new plan ("replan", "make a new plan").'
@@ -439,7 +443,11 @@ const TOOL_DEFS = [
                             },
                             type: {
                                 type: 'string',
-                                description: 'For action=enqueue: task type to create -- DRILL_DOWN (default; find missing contact/upcoming events), ENRICH_CLIENT, FIND_CLIENT_SOURCES (all take client/clientId), or DRAFT_OUTREACH (takes bookingIds, clientIds, emails, file:"TMP.md", or rebookings:true; runs the draft worker and puts drafts into Gmail Drafts). For action=tasks: optional filter, any task type.'
+                                description: 'For action=enqueue: task type to create -- REBOOK (runs the REBOOK applet at LIFO priority; rebookAction:"scan"|"draft"), DRILL_DOWN (default; find missing contact/upcoming events), ENRICH_CLIENT, FIND_CLIENT_SOURCES (all take client/clientId), or DRAFT_OUTREACH (takes bookingIds, clientIds, emails, file:"TMP.md", or rebookings:true; puts drafts into Gmail Drafts). For action=tasks: optional filter, any task type.'
+                            },
+                            rebookAction: {
+                                type: 'string',
+                                description: 'For action=enqueue type=REBOOK: "scan" (default; lists past paying clients due this season) or "draft" (drafts rebookings into Gmail Drafts).'
                             },
                             missing: {
                                 type: 'array',

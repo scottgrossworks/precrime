@@ -22,7 +22,7 @@ const WORKER_MANIFEST = {
     SCRAPE_SOURCE: {
         skill: 'url-loop.md',
         extensions: ['developer', 'web', 'rss'],
-        actions: ['save', 'complete_task', 'mark_source', 'add_sources', 'signal', 'browse'],
+        actions: ['save', 'complete_task', 'mark_source', 'add_sources', 'signal', 'browse', 'enqueue'],
         tools: ['pipeline'],
         // fb/ig sources swap in a harvester skill + the chrome bridge. `developer`
         // ships too (drift fix 2026-08-06): the harvester skills INSTRUCT reading
@@ -39,7 +39,7 @@ const WORKER_MANIFEST = {
             extensions: ['developer']
         }
     },
-    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 8 },
+    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse', 'enqueue'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 10, model: 'hunter' },
     DRILL_CONTAINER:     { skill: 'drill-container.md',     extensions: ['web'], actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'] },
     DISCOVER_SOURCES:    { skill: 'discover-sources.md',    extensions: ['web'], actions: ['get_config', 'complete_task', 'add_sources'], tools: ['pipeline', 'trades'] },
     // MINE_REASON (2026-08-08): the curiosity worker -- given one recontact
@@ -47,14 +47,12 @@ const WORKER_MANIFEST = {
     // affected clients are found. Deliberately a SPAWNED goose session (the
     // multi-turn query loop IS the work) and deliberately ships NO tavily
     // extension: it structurally cannot spend a web-search credit.
-    MINE_REASON:         { skill: 'mine-reason.md',         extensions: [],         actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'], maxTurns: 20 },
-    // EVENT_HUNT (2026-12-09): the OUTWARD twin of MINE_REASON. Given one event REASON
-    // reasoned from the calendar ("OC startup groups hold year-end founder awards in early
-    // December"), search the web for the REAL dated instances inside the TARGET DATES and
-    // save each organizer + event. DRILL_DOWN then finds the contact; the judge makes it hot.
-    // maxTurns: hard cap on the worker's LLM calls (goose/claude --max-turns): the cost governor.
-    // maxSearches: web searches + page reads; past it the server refuses and says save and complete.
-    EVENT_HUNT:          { skill: 'event-hunt.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse', 'signal'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 8 },
+    MINE_REASON:         { skill: 'mine-reason.md',         extensions: [],         actions: [...SAVE_COMPLETE, 'enqueue'],      tools: ['pipeline', 'find'], maxTurns: 20 },
+    // EVENT_HUNT (2026-12-09): the OUTWARD twin of MINE_REASON. Given one event move in
+    // task.input, search the web and logged-in Chrome for REAL dated events inside TARGET DATES
+    // and save each organizer + event. DRILL_DOWN then finds the contact; the judge makes it hot.
+    // maxSearches counts searches + page reads combined (16 = ~6-8 searches + 8-10 page reads).
+    EVENT_HUNT:          { skill: 'event-hunt.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse', 'signal', 'enqueue'], tools: ['pipeline', 'find'], maxTurns: 30, maxSearches: 16, model: 'hunter' },
     // LIST_RESEARCH (2026-12-13): a list the user asked for in the chat. pipeline research_list
     // queues one task per area of the service area; the conductor runs them one after another
     // until every area is done. Each worker writes its finds to the user's file through list_row
@@ -70,7 +68,8 @@ const WORKER_MANIFEST = {
     ENRICH_CLIENT:       { skill: null, extensions: [], actions: SAVE_COMPLETE,                         tools: ['pipeline', 'find'] },
     FIND_CLIENT_SOURCES: { skill: null, extensions: [], actions: SAVE_COMPLETE,                         tools: ['pipeline', 'find'] },
     DRAFT_OUTREACH:      { skill: null, extensions: [], actions: ['get_config', 'save', 'complete_task'], tools: ['pipeline', 'find'] },
-    APPLY_FACTLET:       { skill: null, extensions: [], actions: SAVE_COMPLETE,                         tools: ['pipeline', 'find'] }
+    APPLY_FACTLET:       { skill: null, extensions: [], actions: SAVE_COMPLETE,                         tools: ['pipeline', 'find'] },
+    REBOOK:              { skill: null, extensions: [], actions: SAVE_COMPLETE,                         tools: ['pipeline', 'find'] }
 };
 
 module.exports = { WORKER_MANIFEST };

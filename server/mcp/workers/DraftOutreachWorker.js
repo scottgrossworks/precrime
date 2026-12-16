@@ -232,12 +232,15 @@ async function run(task, deps) {
     const isRehire = hasRealPriorJob;
     // Salutation is CODE (2026-11-20): "Hi tduke," / "Dear A," came from junk names.
     const nm = String(client.name || '').trim();
-    // An org name is not a person: "Dear City," (City of Los Angeles), "Dear The," (The Los
-    // Angeles Mission), "Dear SoCal," (a Reddit post title), "Dear Topps," -> "Hello,". 2026-11-22.
+    // An org name is not a person: "Dear City," / "Dear UVSA," -> fall back to shared firstNameFromEmail, else "Hello,".
+    const { isOrgName: isOrgWord, firstNameFromEmail } = require('../classification');
+    const orgTokens = ((require('../runtime').SCORING || {}).classification || {}).orgNameTokens || [];
     const isOrgName = /[@\d?!:]/.test(nm) || /^the\s/i.test(nm) || nm.split(/\s+/).length > 3 ||
+        isOrgWord(nm, orgTokens) ||
         (client.company && nm.toLowerCase() === String(client.company).trim().toLowerCase());
-    const first = isOrgName ? '' : (nm.split(/\s+/)[0] || '');
-    const salutation = first.length >= 2 ? `Dear ${first.charAt(0).toUpperCase()}${first.slice(1)},` : 'Hello,';
+    const emailFirst = firstNameFromEmail(client.email);
+    const first = isOrgName ? emailFirst : (nm.split(/\s+/)[0] || emailFirst);
+    const salutation = first.length >= 2 ? `Dear ${first.charAt(0).toUpperCase()}${first.slice(1).toLowerCase()},` : 'Hello,';
     // THE WHOLE EMAIL IS WRITTEN FOR THIS PERSON (Scott, 2026-12-10). The 2026-11-20 fixed
     // template (model wrote paragraph 1, code pasted the Sample Email's other paragraphs) made
     // every email the same email. Now the model writes the whole body from THIS client's history
@@ -409,11 +412,11 @@ async function run(task, deps) {
     const subjRaw = stripDashes(subjM ? subjM[1].trim().replace(/^["']|["']$/g, '') : `${TRADE_WORD} for this year's party`);
     const subject = subjRaw.charAt(0).toUpperCase() + subjRaw.slice(1);
     let text = subjM ? raw.trim().slice(subjM[0].length).trim() : raw.trim();
-    if (/^skip\s*:/i.test(text) && ordered) {
-        return { status: 'done', output: out(text.slice(0, 160), clientId), summary: `draft "${label}": the model refused an ordered draft (${text.slice(0, 120)}); re-run it` };
-    }
-    if (/^skip\s*:/i.test(text)) {
-        return { status: 'done', output: out(text.slice(0, 160), clientId), summary: `draft "${label}": ${text.slice(0, 120)}` };
+    const REFUSAL_RE = /^(?:skip|blocked|refused|unable|cannot|error)\s*[:\-—]/i;
+    const rawFirstLine = raw.trim().replace(/^[\*#>\s]+/, '');
+    if (REFUSAL_RE.test(text) || REFUSAL_RE.test(rawFirstLine)) {
+        return { status: 'done', output: out(text.slice(0, 160), clientId),
+                 summary: `draft "${label}": NOT DRAFTED (${rawFirstLine.slice(0, 140)}) — nothing put in Gmail, client NOT marked contacted` };
     }
     // Paragraphs kept, lines inside a paragraph joined; greeting and sign-off dropped (code owns both).
     const bodyText = stripSignoff(stripDashes(text), sig)

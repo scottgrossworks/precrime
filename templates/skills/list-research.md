@@ -1,5 +1,5 @@
 ---
-name: MyProject-list-research
+name: {{DEPLOYMENT_NAME}}-list-research
 description: One-Task LIST_RESEARCH worker. Covers ONE area of a list the user asked for in the chat. Finds every place of the kinds requested in that area and the contact the request asks for, and writes each find to the user's list with list_row the moment it is found. RESEARCH ONLY -- never contacts anyone.
 triggers:
   - list research

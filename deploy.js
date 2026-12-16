@@ -257,7 +257,7 @@ if (fs.existsSync(mcpSrc)) {
 // require()d at runtime (saveClient -> textSanitize; mcp_server -> bounceSweep;
 // conductor/browse -> chromeBridge) but were absent from this list, so every deploy
 // shipped a tree that threw MODULE_NOT_FOUND on the first save / bounce poll / browse.
-for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js', 'verify.js', 'sourceStore.js', 'dates.js', 'responses.js', 'runtime.js', 'find.js', 'share.js', 'toolDefs.js', 'factlets.js', 'logging.js', 'sessionLog.js', 'recycler.js', 'judge.js', 'saveClient.js', 'factletMatch.js', 'sourceQueue.js', 'textSanitize.js', 'bounceSweep.js', 'chromeBridge.js', 'workerManifest.js', 'promptLoader.js', 'urlLedger.js', 'planLog.js', 'spend.js', 'gmailState.js', 'rebook.js']) {
+for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js', 'verify.js', 'sourceStore.js', 'dates.js', 'responses.js', 'runtime.js', 'find.js', 'share.js', 'toolDefs.js', 'factlets.js', 'logging.js', 'sessionLog.js', 'recycler.js', 'judge.js', 'saveClient.js', 'factletMatch.js', 'sourceQueue.js', 'textSanitize.js', 'bounceSweep.js', 'chromeBridge.js', 'workerManifest.js', 'promptLoader.js', 'urlLedger.js', 'planLog.js', 'spend.js', 'gmailState.js', 'rebook.js', 'DailyPlanner.js']) {
   const src = path.join(PRECRIME, 'server', 'mcp', mod);
   if (fs.existsSync(src)) {
     copyFile(src, path.join(outputDir, 'server', 'mcp', mod));
@@ -267,8 +267,7 @@ for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js'
   }
 }
 
-// 2.0b Copy server/mcp/reasons/ (the daily plan of attack: ReasonGenerator, ReasonPlanner,
-// REASON_PROMPT.json). mcp_server.js requires it at startup (2026-12-10: was never shipped).
+// 2.0b Copy server/mcp/reasons/ (REASON_PROMPT.json used by DailyPlanner.js).
 {
   const rs = path.join(PRECRIME, 'server', 'mcp', 'reasons');
   if (!fs.existsSync(rs)) { console.error('  ✗ FATAL: server/mcp/reasons/ missing'); process.exit(1); }
@@ -607,6 +606,7 @@ console.log('\nSkill playbooks:');
   ['skills/last-30-days.md',                  'skills/last-30-days.md'],
   ['skills/mine-reason.md',                   'skills/mine-reason.md'],
   ['skills/event-hunt.md',                    'skills/event-hunt.md'],
+  ['skills/list-research.md',                 'skills/list-research.md'],
   // Browser-channel SCRAPE_SOURCE workers (dispatched by channel):
   ['skills/fb-factlet-harvester/SKILL.md',    'skills/fb-factlet-harvester/SKILL.md'],
   ['skills/ig-factlet-harvester/SKILL.md',    'skills/ig-factlet-harvester/SKILL.md'],

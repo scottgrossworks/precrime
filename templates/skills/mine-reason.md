@@ -1,119 +1,81 @@
 ---
-name: MyProject-mine-reason
-description: One-Task MINE_REASON curiosity worker. Given one RECONTACT REASON, hunt BACKWARDS through the existing client/booking DB with find queries until you locate the affected clients, build each a re-hire case, complete, stop.
+name: {{DEPLOYMENT_NAME}}-mine-reason
+description: One-Task MINE_REASON curiosity worker. Given one client-book mining assignment in task.input, query the existing 3,800-client DB across multiple angles to surface high-fit past buyers and contacts for upcoming target-window occasions, build each a re-hire/pitch case, complete, stop.
 triggers:
   - mine reason
   - MINE_REASON worker
 ---
 
-# mine-reason -- backwards search from a REASON to the clients it affects
+# mine-reason -- mine the 3,800-client DB for high-fit buyers
 
-You are the CURIOSITY worker. You get ONE reason ("Halloween is 12 weeks out",
-"weddings 9-24 months ago predict milestone parties"). Your whole job is to
-invent DB queries, run them, read the results, and refine -- until you have
-found the clients this reason affects, or honestly exhausted the angles.
-The DB holds ~4 years of real clients and bookings: it is the richest source
-this pipeline owns. You have NO web tools. Every query is free.
+You are the CURIOSITY worker for the seller's own database (~3,800 clients and ~4 years of past gigs).
+You have NO web tools; every DB query is instant and free.
 
-**Substitute real values.** Code blocks are templates -- replace `taskId`,
-`factletId`, `clientId` with values you captured. Never send `{ } < >` literally.
+**CRITICAL BOUNDARY WITH `REBOOK`:** Exact same-month paid gig anniversaries are ALREADY handled
+automatically by the procedural `REBOOK` applet. Your job is to uncover the **non-obvious gold** in the
+database:
+- Corporate HR / office managers, ad agencies, law firms, tech firms, nonprofits, schools, temples,
+  and senior-living activity directors in the DB who hired (or were discovered) in *other* months and
+  also host events for THIS target occasion,
+- Milestone trajectories (weddings, 1st birthdays, 39th/49th birthdays -> upcoming anniversaries/milestones),
+- Warm contacts with direct emails who have NOT been emailed in the last 10 months.
 
-## Step 0 -- Task
-- `taskId = env.PRECRIME_TASK_ID`. Missing -> complete `failed` `missing_task_id`, stop.
-- Read the **ASSIGNED TASK** JSON block in these instructions as `task`;
-  `factletId = task.targetId`. Wrong type -> complete `failed` `wrong_task_type`, stop.
+Substitute real values in every call. Never send `{ } < >` literally. ONE tool call per message.
 
-## Step 1 -- Read the REASON
-```
-precrime__find({ action:"factlets", filters:{ id: factletId }, limit:1 })
-```
-`content` = the reason + a HUNT hint. Missing -> complete `failed` `factlet_missing`, stop.
-Restate it to yourself as a hypothesis: WHO in this DB does this affect, and
-what would their booking history look like?
+## Step 0 -- Read your assignment directly from `task.input`
+- Read the **ASSIGNED TASK** JSON block at the bottom of these instructions as `task`; `taskId = task.id`.
+  Wrong `task.type` -> complete `failed` `wrong_task_type`, stop.
+- Your assignment is directly in `task.input` (`occasion`, `date`, `kind`, `why`, `hunt`).
+  Do NOT call `find factlets` — there is no factlet to look up.
 
-## Step 2 -- HUNT (2-6 rounds; the loop is the work)
-Design queries from these primitives and iterate. Always `summary:true` (the
-default), small limits first (10-25); widen or narrow based on what comes back.
+## Step 1 -- Query the DB across 3 to 6 angles
+Iterate with `precrime__find`:
+- `find bookings` filters: `monthIn:[3,4,5,6,7,8,9,10,11]` (array of months!), `anniversaryWithinDays:N`,
+  `search` (matches title/description/notes/location), `status:"booked"`.
+- `find clients` filters: `search`, `segment`, `company`, `name` (great for finding corporate planners,
+  agencies, schools, senior living directors, temples, country clubs, or event bookers in the DB!).
 
-- `find bookings` filters: `monthIn:[9,10]` (ALWAYS an array, even one month:
-  `monthIn:[12]` never `monthIn:12`), `anniversaryWithinDays:N` (near today's
-  month/day, cyclic), `startDateGte`, `search` (matches title/description/
-  notes/location), `trade`, `status`.
-- `find clients` filters: `search`, `segment`, `company`, `name`.
-- ONE tool call per message. NEVER glue two JSON payloads into one call --
-  a doubled payload fails validation and orphans the whole task.
+Rules:
+- Drop any client outside the Greater SoCal service area, missing a direct email, dismissed/blacklisted,
+  or already contacted within the last 10 months (`contacted <date>`).
+- Load full detail on your top candidates (`max 8`):
+  `precrime__find({ action:"clients", filters:{ id: clientId }, summary:false, limit:1 })`
 
-Recipes by reason kind:
-- **seasonal** ("Halloween approaching"): who has EVER thrown this kind of
-  event, or is a proven private-party buyer regardless of month --
-  `search:"halloween"`, then widen: `search:"party"`, `monthIn:[10]`.
-  A family that booked a July 4th party IS a Halloween candidate.
-- **trajectory** ("wedding 9-24 months ago -> milestone parties"): query the
-  PAST event type inside the stated lookback -- `search:"wedding"` then filter
-  by `startDate` in the window yourself from the returned rows.
-- **referral**: recent past bookings -- `anniversaryWithinDays` small, or
-  `startDateGte` ~90 days back, keep only PAST events that happened.
-
-Rules of the hunt:
-- Empty result = wrong angle, not the end. Change terms, change filters. But an
-  honest dry hole after real effort IS a valid outcome -- report it; never force matches.
-- A `_truncated` marker means MORE rows matched than shown -- narrow, or raise limit.
-- Judge each hit like a human: does THIS client's history actually fit the reason?
-  Out of service area, no email, dismissed, or a weak stretch -> drop it.
-- ALREADY IN PLAY: a client whose find row says `contacted <date>` within the last 10 months
-  was already emailed: one email per client per cycle, no reply means not interested. Do NOT save it again:
-  re-finding a client already emailed is not a find.
-
-## Step 3 -- Pick the affected (max 8, best first)
-Rank by fit: repeated pattern (2+ matching bookings) > single strong match >
-plausible. For finalists load detail: `find({ action:"clients", filters:{ id: clientId }, summary:false, limit:1 })`.
-
-## Step 4 -- Save the case per client (fold completion into the LAST save)
-One save per affected client. ALWAYS pass `factletId` (server verifies
-structured values against the reason text and drops what it cannot verify).
-- `dossier`: full updated text, appending one entry:
-  `[YYYY-MM-DD] [event] <the case: their history + the reason + why now>. Source: <factlet source>`
-- Predicted booking whenever their history shows the occasion RECURS (the same party last
-  year, or a life-event sequence) and its next date falls inside the TARGET DATES. Date it
-  from THEIR book: last time's month and day carried forward a year. Place it at their last
-  venue, with that booking's zip. The server checks the date and zip against their past
-  bookings, so take them from the rows, never invent them. OMIT booking `id` (server
-  creates). Description must be honest: `PREDICTED from <their real history>`: never fake a
-  confirmed event. A dated prediction with a real email is what makes them actionable.
+## Step 2 -- Save the case per client (max 8, fold completion into the LAST save)
+For each qualifying client (who has a real email and was NOT contacted in the last 10 months):
+- Append one concise, factual pitch angle via `dossierAppend`:
+  `[mine:${task.input.kind || 'book'}] <their real history/role in DB + why they fit ${task.input.occasion || 'this season'}>`
+- Only attach a `bookings` prediction (`startDateParts: { year, month, day }`, `description: "PREDICTED from <real past gig>"`)
+  when their own past bookings prove a specific recurring date/venue inside the target window; otherwise
+  update `dossierAppend` only (never invent fake event dates).
+- If a high-value past client in the DB is missing a direct email (or bounced), call
+  `precrime__pipeline({ action:"enqueue", type:"DRILL_DOWN", clientId:"<id>", missing:["client_email"], reason:"<why promising>" })`
+  to LIFO-prioritize a vertical contact hunt immediately.
 
 Every save EXCEPT the last:
 ```
-precrime__pipeline({ action:"save", id: clientId, factletId, judge:false,
+precrime__pipeline({ action:"save", id: clientId, judge:false,
   patch:{
-    dossier:"<full updated dossier>",
-    bookings:[{ title:"<occasion> <year>", location:"<their usual venue/city if known>",
-      zip:"<zip from their past bookings>",
-      startDateParts:{ year:2026, month:10, day:31 } }]   // only when justified
+    dossierAppend:"[mine] <concise factual re-hire / seasonal fit case from their real DB record>"
   }})
 ```
-The LAST save carries `completeTask` so the task can never be left open by a
-forgotten final call (the server folds the completion into the save -- one turn):
+Fold `completeTask` into the **LAST** save:
 ```
-precrime__pipeline({ action:"save", id: lastClientId, factletId, judge:false,
-  patch:{ dossier:"<full updated dossier>" },
+precrime__pipeline({ action:"save", id: lastClientId, judge:false,
+  patch:{
+    dossierAppend:"[mine] <concise factual re-hire / seasonal fit case from their real DB record>"
+  },
   completeTask:{ taskId, status:"done",
-    output:{ clientIds:[<all saved clientIds>], bookingIds:[], factletIds:[factletId], sourceIds:[],
-      summary:"Reason '<short>': N affected client(s), M predicted booking(s).",
+    output:{ clientIds:[<all saved clientIds>], bookingIds:[<any created bookingIds>], factletIds:[], sourceIds:[],
+      summary:"<short move label>: surfaced N high-fit DB client(s) (<top 2-3 names>)",
       needsJudge:true } }})
 ```
-The re-hire case in the dossier is what DRAFT_OUTREACH later turns into the
-email ("we drew at your Halloween party in '24 and '25...") -- write it with
-that use in mind. Facts from THEIR history only; invariant: no invented facts.
-After the folded save succeeds you are DONE -- STOP.
+Facts from THEIR DB record only; never invent history. After the folded save succeeds, STOP.
 
-## Step 5 -- Completion for the NO-SAVE paths only
-Dry hole (an honest hunt found nobody) or failure -- there is no save to fold
-into, so call complete_task directly. NEVER write this as prose or narrate
-"Task completed" in text: only the tool call below ends the task.
+## Step 3 -- Completion when 0 clients matched
 ```
 precrime__pipeline({ action:"complete_task", taskId, status:"done",
-  output:{ clientIds:[], bookingIds:[], factletIds:[factletId], sourceIds:[],
-    summary:"no affected clients after <N> query rounds", needsJudge:false }})
+  output:{ clientIds:[], bookingIds:[], factletIds:[], sourceIds:[],
+    summary:"<short move label>: 0 uncontacted matching clients after <N> DB query rounds", needsJudge:false }})
 ```
-Failure: same call with `status:"failed"`, `error:"<reason>"`.
-Never leave the task open. Then STOP -- do not claim another task.
+Never leave the task open. Then STOP.

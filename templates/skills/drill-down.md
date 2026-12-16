@@ -1,5 +1,5 @@
 ---
-name: MyProject-drill-down
+name: {{DEPLOYMENT_NAME}}-drill-down
 description: One-Task DRILL_DOWN worker. For ONE near-hot booking, find the SPECIFIC fields it is missing to become hot (a real decision-maker email, an event date/time, a venue zip, a person's name) using research tools only, save them, complete, stop. RESEARCH ONLY — never contacts anyone.
 triggers:
   - drill down booking
@@ -24,7 +24,7 @@ extract you make serves finding that address:
 
 - A named person WITHOUT a direct address is NOT done. Keep hunting: the org's contact
   page, staff/team/about page, LinkedIn, event listings, press releases, linked PDFs.
-- `info@` / `events@` / a contact form is a FAILURE RESULT, not a finding. Never save one.
+- `info@` / `noreply@` / `support@` / a contact form is NOT enough when a better address exists. Prefer a direct personal email; if none is published, a verified event/activity department address (`events@`, `activities@`, `programs@`, `bookings@`) printed on the org's site IS valid — save it!
 - If the org site hides emails, pivot: search the person's name with "@" and the org's
   domain; check the event page that lists organizers; check social bios and directories.
 - For ONE stubborn hunt you may escalate a single search to advanced depth by passing
@@ -95,6 +95,7 @@ Work only the codes in `missing`. Per code:
   only — location, zip, contact, and dates are scraped or left blank, NEVER predicted.
 - **`location_with_zip`** (need venue + zip): find the venue on the event page or the venue's own site; capture the address incl. 5-digit zip (or the city to geocode).
 - **`title`**: capture the event/opportunity name from the page.
+- **`dossier`** (account-based / B2B research mode — NO `booking` required): research the organization and contact (official site, LinkedIn, press, leadership/about page, services/needs). Write a concise, factual summary of who they are, what they do, and why they fit `VALUE_PROP` into `patch.dossierAppend` (with source URLs). Do NOT invent or hunt for an event/booking unless `booking` is explicitly listed in `missing`.
 - **`booking`** (CLIENT target only — there is no event yet): research the org (its site, events/calendar page, or an event listing/registration page) for ONE UPCOMING public event it is hosting or attending that fits the trade. Capture the event's **verbatim** date/time text, venue + 5-digit zip, and title. Pair it with the contact from `client_email` above. No qualifying FUTURE event found → leave it (do NOT invent one); saving just the contact is still progress.
 
 **SITE-FIRST (free before billed):** if the org/event's official site is already known

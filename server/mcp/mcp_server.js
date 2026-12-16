@@ -62,11 +62,9 @@ if (!fs.existsSync(resolvedDbPath)) {
 // if absent so the server still boots during the transition.
 const { PRECRIME_CONFIG, RUNTIME_CONFIG, VALUE_PROP, SCORING, PROMPTS, CHROME_SCRAPE_ACTIVE, BLACKLIST_PATH } = require('./runtime');
 
-// Mine-first (2026-08-08): Stage 1 of plan_tasks lives in its own class --
-// recontact-reason generation + MINE_REASON scheduling + outbound-lane gating.
-const { planMineReasons } = require('./reasons/ReasonPlanner');
+// Unified Daily Strategist -> Task Queue (2026-12-15): replaces ReasonGenerator + ReasonPlanner.
+const { planDailyTasks, replan: replanDaily, todayPlanTargetId, getTodayPlanMoveTasks, hunterForKind } = require('./DailyPlanner');
 const { appendPlan, hhmm } = require('./planLog');
-const { REASON_SOURCE_PREFIX } = require('./reasons/ReasonGenerator');
 
 // DATABASE_URL is now guaranteed to be a `file:` URL pointing at an existing DB
 // (the safety block above falls back or exits). dbPath is reused in startup logs.
@@ -97,12 +95,12 @@ const dbPath = process.env.DATABASE_URL.replace(/^file:/, '');
 
 // Prisma singleton lives in db.js (one instance shared with conductor.js).
 // DATABASE_URL is already set above -- db.js picks it up at require() time.
-const { prisma, createTaskRow } = require('./db');
+const { prisma, createTaskRow, enqueueFIFO, enqueueLIFO } = require('./db');
 // Markdown is the single source of truth for scrape sources. The store owns the
 // per-channel files + an ephemeral in-memory index and is the sole writer.
 const { createSourceStore } = require('./sourceStore');
 const sourceStore = createSourceStore({ root: PRECRIME_ROOT });
-const { startConductor, armConductor, conductorStatus } = require('./conductor');
+const { startConductor, armConductor, conductorStatus, wakeConductor, awaitTask, notifyTaskSettled } = require('./conductor');
 const dates = require('./dates');
 const { resolveEventDates, normalizeBookingDatesForSave } = dates;
 const { createSuccessResponse, createUserVisibleResponse, createErrorResponse, safeJson } = require('./responses');
@@ -307,7 +305,7 @@ async function handlePipeline(id, params) {
         case 'get_task':       return await pipelineGetTask(id, args);
         case 'next':           return await pipelineNext(id, args.entity || 'client', args.criteria || {}, args.dossierLimit, args.factletLimit);
         case 'save': {
-            const saveRes = await pipelineSave(id, args.id, args.patch || {}, args.session_id || null, args.judge !== false, args.factletId || null);
+            const saveRes = await pipelineSave(id, args.id, args.patch || {}, args.session_id || null, args.judge !== false, args.factletId || null, params._worker || null);
             // Half B: fold the terminal complete_task INTO this save to delete a whole worker
             // turn (the trailing complete_task round-trip). On a SUCCESSFUL save, if the worker
             // passed `completeTask`, mark the task terminal now (reuse pipelineCompleteTask).
@@ -350,7 +348,7 @@ async function handlePipeline(id, params) {
                 return await handlePipeline(id, { ...params, arguments: { action: 'plan', verbose: args.verbose, replan: args.replan } });
             }
             return await pipelinePlanTasks(id, args);
-        case 'enqueue':        return await pipelineEnqueue(id, args);
+        case 'enqueue':        return await pipelineEnqueue(id, { ...args, _worker: params._worker || null });
         case 'research_list':  return await pipelineResearchList(id, args);
         case 'list_row':       return await pipelineListRow(id, args);
         case 'claim_task':     return await pipelineClaimTask(id, args);
@@ -411,7 +409,7 @@ async function handlePipeline(id, params) {
             // results, so it learns from them); waiting hunts of the old plan are cancelled,
             // running ones finish. Then the new scorecard.
             if (args && args.replan) {
-                require('./reasons/ReasonGenerator').replan();
+                replanDaily();
                 const r = JSON.parse((await pipelinePlanTasks('conductor-replan', { mode: 'workflow' })).result.content[0].text || '{}');
                 if (r.skipped === 'plan_in_flight') return onScreen('A planning pass is running; the new plan is made on the next pass. Ask for the plan in a minute.');
             }
@@ -501,11 +499,13 @@ async function handlePipeline(id, params) {
                 return createSuccessResponse(id, JSON.stringify({
                     created: false, taskId: dup.id, note: 'A drill task for this signal url is already queued.' }));
             }
-            const row = await require('./db').createTaskRow('DRILL_DOWN', {
+            const row = await enqueueLIFO('DRILL_DOWN', {
                 sessionId: args.session_id || null,
                 targetType: 'Signal', targetId: url,
-                input: { url, note, channel }
+                dedupTarget: true,
+                input: { url, note, channel, reason: 'demand_signal_lifo' }
             });
+            wakeConductor();
             const waiting = channel && !CHROME_SCRAPE_ACTIVE
                 ? ' (fb/ig signal: waits until chromeScrape is active)' : '';
             return createSuccessResponse(id, JSON.stringify({
@@ -865,130 +865,142 @@ async function pipelineStatus(id, args) {
         }
     });
 
-    // OUTREACH-READY (2026-08-10): the user's actionable list. A booking earns a row
-    // here when a DRAFT_OUTREACH could be enqueued for it RIGHT NOW -- same relaxed
-    // gate as Stage 3's outreach query (hot OR brewing, unshared, future date, client
-    // has an email; zip/time NOT required -- finding the venue is often the purpose
-    // of the email). Seed stubs are excluded: "(seed) awaiting real event" rows have
-    // no occasion to write about. Re-engagement rows STAY -- synthetic date, but a
-    // real reason (they paid us before). Drafting remains user-triggered (enqueue);
-    // this section exists so the user can SEE the candidates without hunting.
-    const outreachWhere = {
+    // UNIFIED HOT LEEDZ LIST (2026-12-16): one clean ontology, one deduplicated heat-ranked
+    // list in interactive mode. No separate OUTREACH-READY workaround table.
+    //   [HOT]   = Judge-verified hot lead (full schema: date, time, location, email, demand signal on top)
+    //   [READY] = Contactable lead (dated in-window event + valid email, ready to email & work now)
+    // Strictly one row per client/email (keeping their hottest, most complete, soonest booking).
+    // LAST_ROWS.ids maps 1:1 to this unified list so "draft rows 1-8" / allReady:true match screen exactly.
+    const actionableWhere = {
         status: { in: ['hot', 'brewing'] },
         shared: false,
         startDate: { gte: bookingWindowStart(), ...(bookingWindowEnd() ? { lte: bookingWindowEnd() } : {}) },
-        // Not already contacted: a client emailed in an earlier run is not re-listed.
-        // One email per cycle (2026-12-11): emailed within followUp.recontactAfterDays = never re-listed.
         client: { email: { not: null }, OR: [
             { sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }] },
             { sentAt: { lt: new Date(Date.now() - require('./gmailState').followUpConfig().recontactAfterDays * 86400000) } }
         ] },
         NOT: { title: { contains: '(seed)' } }
     };
-    // ONE ROW PER CLIENT (soonest booking): one email per person -- a client with two
-    // bookings used to take two rows. LAST_ROWS holds EVERY row so "draft rows 9-12"
-    // works past the 8 shown; outreachAll=true prints them all.
     const showAll = !!(args && (args.outreachAll === true || args.outreachAll === 'true'));
-    let outreachNeedName = 0;
-    const [outreachAllRows, brewingSeedStubs] = await Promise.all([
-        prisma.booking.findMany({
-            where: outreachWhere,
-            orderBy: { startDate: 'asc' },   // soonest event first = most urgent to write
-            select: { id: true, clientId: true, title: true, startDate: true, zip: true, location: true,
-                      client: { select: { name: true, company: true } } }
-        }).then(rows => {
-            // IN THE SERVICE AREA: a real event row needs a zip inside the VALUE_PROP
-            // prefixes (no zip = not yet known to be in area: "Mariposa, CA" was listed and
-            // drafted). Re-engagement rows are past clients, area-checked when they hired us.
-            const pfx = (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [];
-            const { bookingZip } = require('./classification');
-            const inArea = (r) => { const z = bookingZip(r); return /^Re-engagement:/.test(r.title || '')
-                || (z && (!pfx.length || pfx.some(p => z.startsWith(p)))); };
-            // Banned terms apply at once, not only after the next judge pass turns the row cold.
-            const { banText } = require('./classification');
-            const banned = ((VALUE_PROP && VALUE_PROP.bannedTerms) || []).map(banText).filter(Boolean);
-            const isBanned = (r) => { const t = banText(`${r.title || ''} ${(r.client && r.client.name) || ''} ${(r.client && r.client.company) || ''}`); return banned.some(b => t.includes(b)); };
-            // OUTREACH NEEDS A PERSON (2026-11-30): a client saved under its org name has no
-            // contact name yet, so its draft would open "Hello,". It waits off this list while
-            // DRILL_DOWN finds the person (classify flags client_name_not_person).
-            const noPerson = (r) => !!(r.client && r.client.company &&
-                String(r.client.name || '').trim().toLowerCase() === String(r.client.company).trim().toLowerCase());
-            const seen = new Set(), waiting = new Set();
-            const one = rows.filter(r => inArea(r) && !isBanned(r) && !seen.has(r.clientId) && seen.add(r.clientId)
-                && (!noPerson(r) || (waiting.add(r.clientId), false)));
-            outreachNeedName = waiting.size;
-            if (!args || !args._worker) LAST_ROWS.ids = one.map(r => r.id);
-            return one;
-        }),
-        // BREWING honesty: how much of the brewing pile is auto-minted seed stubs
-        // (placeholder booking created with every new client) vs real prospect work.
+    let needNameCount = 0;
+    const isAccountBased = RUNTIME_CONFIG.pipelineMode === 'account_based';
+    const [unifiedAllRows, brewingSeedStubs] = await Promise.all([
+        isAccountBased
+            ? Promise.all([
+                prisma.client.findMany({
+                    where: {
+                        email: { not: null },
+                        OR: [
+                            { sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }] },
+                            { sentAt: { lt: new Date(Date.now() - require('./gmailState').followUpConfig().recontactAfterDays * 86400000) } }
+                        ]
+                    },
+                    orderBy: { updatedAt: 'desc' },
+                    select: { id: true, name: true, company: true, email: true, phone: true, website: true, dossier: true, segment: true, updatedAt: true }
+                }),
+                buildActedVetoSets()
+            ]).then(([clients, actedSets]) => {
+                const opts = {
+                    genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
+                    bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],
+                    recontactAfterDays: require('./gmailState').followUpConfig().recontactAfterDays
+                };
+                const seenEmail = new Set();
+                const ready = clients.filter(c => {
+                    if (actedVetoHit(actedSets, c)) return false;
+                    const em = String(c.email || '').trim().toLowerCase();
+                    if (!em || seenEmail.has(em)) return false;
+                    const proc = classification.classifyClientAccountBased(c, opts);
+                    if (proc.state !== 'hot_eligible') return false;
+                    seenEmail.add(em);
+                    return true;
+                }).map(c => ({ id: c.id, clientId: c.id, status: 'hot', heatTag: 'HOT', title: c.company || c.segment || 'Account outreach', startDate: c.updatedAt, startTime: null, location: null, client: c }));
+                if (!args || !args._worker) LAST_ROWS.ids = ready.map(r => r.id);
+                return ready;
+            })
+            : Promise.all([
+                prisma.booking.findMany({
+                    where: actionableWhere,
+                    orderBy: { startDate: 'asc' },
+                    select: { id: true, clientId: true, status: true, title: true, startDate: true, startTime: true, zip: true, location: true,
+                              client: { select: { name: true, company: true, email: true, phone: true, website: true } } }
+                }),
+                buildActedVetoSets()
+            ]).then(([rows, actedSets]) => {
+                const pfx = (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [];
+                const { bookingZip, statesForZipPrefixes, detectTextStates, banText, isOrgName, firstNameFromEmail, isDeptEmailAddress } = require('./classification');
+                const allowedStates = statesForZipPrefixes(pfx);
+                const inArea = (r) => {
+                    if (/^Re-engagement:/.test(r.title || '')) return true;
+                    const z = bookingZip(r);
+                    if (z && pfx.length && !pfx.some(p => z.startsWith(p))) return false;
+                    if (!z && allowedStates.size) {
+                        const named = detectTextStates(`${r.title || ''} ${r.location || ''}`);
+                        if (named.length && !named.some(s => allowedStates.has(s))) return false;
+                    }
+                    return true;
+                };
+                const orgTokens = ((SCORING && SCORING.classification && SCORING.classification.orgNameTokens) || []);
+                const needsPersonName = (r) => {
+                    const c = r.client;
+                    if (!c || !c.email) return false;
+                    if (isDeptEmailAddress(c.email) || firstNameFromEmail(c.email)) return false;
+                    const nm = String(c.name || '').trim();
+                    return !nm || isOrgName(nm, orgTokens) || (c.company && nm.toLowerCase() === String(c.company).trim().toLowerCase());
+                };
+                const banned = ((VALUE_PROP && VALUE_PROP.bannedTerms) || []).map(banText).filter(Boolean);
+                const isBanned = (r) => { const t = banText(`${r.title || ''} ${(r.client && r.client.name) || ''} ${(r.client && r.client.company) || ''}`); return banned.some(b => t.includes(b)); };
+                // Heat rank (lower = hotter):
+                //   0 = [HOT] full schema (judge-hot + date + time + location + email)
+                //   1 = [HOT] judge-hot (missing time or location detail)
+                //   2 = [READY] contactable (dated in-window event + valid email, ready to email & massage)
+                const heatRank = (r) => {
+                    if (r.status === 'hot') {
+                        return (r.startDate && r.startTime && r.location) ? 0 : 1;
+                    }
+                    return 2;
+                };
+                const eligible = rows
+                    .filter(r => inArea(r) && !isBanned(r) && !actedVetoHit(actedSets, r.client))
+                    .map(r => ({ ...r, _heat: heatRank(r), heatTag: r.status === 'hot' ? 'HOT' : 'READY' }))
+                    .sort((a, b) =>
+                        (a._heat - b._heat)
+                        || (!!(b.client && b.client.phone) - !!(a.client && a.client.phone))
+                        || (+new Date(a.startDate || 0) - +new Date(b.startDate || 0))
+                    );
+                const seen = new Set(), seenEmail = new Set(), waiting = new Set();
+                const deduped = [];
+                for (const r of eligible) {
+                    const em = String((r.client && r.client.email) || '').trim().toLowerCase();
+                    if (seen.has(r.clientId) || (em && seenEmail.has(em))) continue;
+                    seen.add(r.clientId);
+                    if (em) seenEmail.add(em);
+                    if (needsPersonName(r)) { waiting.add(r.clientId); continue; }
+                    deduped.push(r);
+                }
+                needNameCount = waiting.size;
+                if (!args || !args._worker) LAST_ROWS.ids = deduped.map(r => r.id);
+                return deduped;
+            }),
         prisma.booking.count({ where: { status: 'brewing', title: { contains: '(seed)' } } })
     ]);
-    const outreachReadyCount = outreachAllRows.length;
-    const outreachReady = showAll ? outreachAllRows : outreachAllRows.slice(0, 8);
+    const unifiedCount = unifiedAllRows.length;
+    const hotTierCount = unifiedAllRows.filter(r => r.heatTag === 'HOT').length;
+    const displayedLeads = showAll ? unifiedAllRows : unifiedAllRows.slice(0, 15);
 
-    // Factlet processing visibility. The raw factlet.count() is a rolling
-    // ~staleDays window (evidence already folded into dossiers but not yet aged
-    // out), NOT a backlog. The meaningful number is `unprocessed` — live
-    // factlets with no terminal APPLY_FACTLET task; discovery pauses when it
-    // crosses the backlog threshold. Surface it so "72 total" stops reading as
-    // an alarm. Non-fatal if the intake computation fails.
     let factletState = null;
     try { factletState = await computeWorkflowIntakeState(); } catch (_) { /* non-fatal */ }
     const liveFactlets = factletState ? factletState.liveFactletCount : null;
     const unprocessedFactlets = factletState ? factletState.unprocessedFactletCount : null;
     const factletPause = factletState ? factletState.factletBacklogDiscoveryPause : null;
 
-    // Deterministic, pre-formatted report. The interactive model echoes this
-    // verbatim (see GOOSE.md status route) instead of free-forming prose from
-    // the JSON — that free-forming produced the wall-of-text status.
     const pad = (s, n) => String(s == null ? '' : s).padEnd(n);
     const clip = (s, n) => { const v = String(s == null ? '' : s); return v.length > n ? v.slice(0, n - 1) + '…' : v; };
-    const bookingRow = (b, i) => {
-        const who = (b.client && (b.client.name || b.client.company)) || b.title || 'Unknown';
-        const where = b.location || '—';
-        const when = b.startDate ? new Date(b.startDate).toISOString().slice(0, 10)
-                   : (b.createdAt ? new Date(b.createdAt).toISOString().slice(0, 10) : '—');
-        return `  ${i + 1}. ${pad(clip(who, 24), 24)}  ${pad(clip(where, 30), 30)}  ${when}`;
-    };
-    const bookingLines = latestBookings.length
-        ? latestBookings.map(bookingRow).join('\n')
-        : '  (none yet)';
-    // Outreach-ready rows carry the booking id -- it is the handle the user quotes
-    // back ("draft outreach for booking <id>") to trigger the DRAFT_OUTREACH enqueue.
-    const outreachRow = (b, i) => {
-        const who = (b.client && (b.client.name || b.client.company)) || 'Unknown';
-        const when = b.startDate ? new Date(b.startDate).toISOString().slice(0, 10) : '—';
-        return `  ${i + 1}. ${pad(clip(who, 22), 22)}  ${pad(clip(b.title || '—', 32), 32)}  ${when}  ${b.id}`;
-    };
-    const outreachLines = outreachReady.length
-        ? outreachReady.map(outreachRow).join('\n')
-          + (outreachReadyCount > outreachReady.length
-              ? `\n  … rows ${outreachReady.length + 1}-${outreachReadyCount} not shown (say "show all outreach rows")`
-              : '')
-        : '  (none -- no unshared future booking with a client email)';
     const factletLine = unprocessedFactlets == null
         ? `${totalFactlets} total`
         : `${totalFactlets} total  ·  ${unprocessedFactlets} unprocessed (of ${liveFactlets} live; discovery pauses at ${factletPause})`;
-    // THE REPORT SHOWS WHAT PRECRIME DID, NOT WHAT THE BUSINESS DID (2026-10-22).
-    // Removed the `BOOKED <- gigs WON (the goal)` headline and the LATEST WON GIGS
-    // section. PRECRIME has NO live path that learns a gig was won or paid -- every
-    // 'booked' row is imported Square/Gmail/Calendar history. Printing it as the goal
-    // claimed credit for the user's own past work and buried the only actionable list
-    // under three sections of archive. Actionable first, archive last, one line.
-    // HOT LEEDZ + UNFINISHED WORK (2026-11-27): the launcher prints this report at
-    // startup, so the user sees the leedz and the leftovers without asking for them.
-    // 7-DAY FUNNEL TELEMETRY (2026-12-14): one-line proof of whether PRECRIME actually
-    // produced real events, verified emails, hot leads, and drafts -- no silent failure.
     const weekAgo = new Date(Date.now() - 7 * 86400000);
-    const [hotRows, openTasks, recentRealEvents, recentEmails, recentDrafts] = await Promise.all([
-        prisma.booking.findMany({
-            where: { status: 'hot', shared: false, startDate: { gte: new Date() } },
-            orderBy: { startDate: 'asc' },
-            take: 20,
-            select: { id: true, title: true, startDate: true, startTime: true, location: true,
-                      client: { select: { name: true, company: true, email: true } } }
-        }),
+    const [openTasks, recentRealEvents, recentEmails, recentDrafts] = await Promise.all([
         prisma.task.groupBy({ by: ['type', 'status'], where: { status: { in: ['ready', 'claimed'] } }, _count: { _all: true } }),
         prisma.booking.count({
             where: {
@@ -1004,14 +1016,18 @@ async function pipelineStatus(id, args) {
             where: { type: 'DRAFT_OUTREACH', status: 'done', finishedAt: { gte: weekAgo } }
         })
     ]);
-    const funnelLine = `FUNNEL (7d): ${recentRealEvents} real event(s) · ${recentEmails} new email(s) · ${hotRows.length} hot now · ${recentDrafts} drafted`;
-    const hotLines = hotRows.length
-        ? hotRows.map((b, i) => {
+    const funnelLine = `FUNNEL (7d): ${recentRealEvents} real event(s) · ${recentEmails} new email(s) · ${unifiedCount} actionable (${hotTierCount} hot) · ${recentDrafts} drafted`;
+    const hotLines = displayedLeads.length
+        ? displayedLeads.map((b, i) => {
             const who = (b.client && (b.client.name || b.client.company)) || 'Unknown';
-            const when = new Date(b.startDate).toISOString().slice(0, 10) + (b.startTime ? ' ' + b.startTime : '');
-            return `  ${i + 1}. ${pad(clip(who, 22), 22)}  ${pad(clip(b.title || '—', 30), 30)}  ${when}\n` +
-                   `     ${clip(b.location || '—', 50)}  ·  ${(b.client && b.client.email) || '—'}  ·  ${b.id}`;
+            const when = b.startDate ? new Date(b.startDate).toISOString().slice(0, 10) + (b.startTime ? ' ' + b.startTime : '') : '—';
+            const tag = b.heatTag === 'HOT' ? '[HOT]  ' : '[READY]';
+            return `  ${i + 1}. ${tag} ${pad(clip(who, 22), 22)}  ${pad(clip(b.title || '—', 30), 30)}  ${when}\n` +
+                   `             ${clip(b.location || '—', 46)}  ·  ${(b.client && b.client.email) || '—'}  ·  ${b.id}`;
         }).join('\n')
+          + (unifiedCount > displayedLeads.length
+              ? `\n  … rows ${displayedLeads.length + 1}-${unifiedCount} not shown (say "show all hot leedz")`
+              : '')
         : '  (none yet)';
     const taskAgg = {};
     for (const r of openTasks) {
@@ -1027,19 +1043,13 @@ async function pipelineStatus(id, args) {
         funnelLine,
         '',
         ...(await listJobLines()),
-        `HOT LEEDZ  ${hotRows.length}   <- THE GOAL   (say "draft outreach for <bookingId>" or "share <bookingId>")`,
+        `HOT LEEDZ  ${unifiedCount}   <- ACT ON THESE   (say "draft outreach for rows 1-${Math.min(unifiedCount || 1, 15)}" or "draft outreach for all ready leedz")`,
         hotLines,
-        '',
-        // ACT-ON LISTS FIRST (2026-12-11): Goose folds the middle of a long tool result out of
-        // sight ("6 lines hidden"), and Chris Yates' outreach line vanished under the open-drill
-        // ids. What the user acts on comes first; the work queue goes last, as counts only.
-        `OUTREACH-READY  ${outreachReadyCount}   <- ACT ON THESE   (say "draft outreach for <bookingId>")`,
-        outreachLines,
-        ...(outreachNeedName ? [`  + ${outreachNeedName} more waiting for the contact's first name (DRILL_DOWN finds it when the workflow runs)`] : []),
+        ...(needNameCount ? [`  + ${needNameCount} more waiting for the contact's first name (DRILL_DOWN finds it when the workflow runs)`] : []),
         '',
         'LEEDZ PIPELINE',
         `  live / workable    ${bookingsBrewing - brewingSeedStubs}`,
-        `  at the rim (hot)   ${bookingsHot}   <- share-ready on Leedz`,
+        `  hot (judged)       ${hotTierCount}   (${bookingsHot} raw rows incl. any waiting/deduped)`,
         `  cold / acted-on    ${bookingsCold}`,
         `  placeholder stubs  ${brewingSeedStubs}   (client saved, no real event yet)`,
         '',
@@ -1097,7 +1107,8 @@ async function pipelineStatus(id, args) {
                 booked: bookingsBooked,      // gigs WON — the headline conversion metric
                 shared: bookingsShared,
                 brewingSeedStubs,            // of `brewing`: auto-minted "(seed)" placeholder rows
-                outreachReady: outreachReadyCount,   // draft-able now (relaxed gate, seeds excluded)
+                actionable: unifiedCount,    // unified deduplicated HOT + READY leads
+                outreachReady: unifiedCount, // alias for backwards compatibility
                 latest: latestBookings
             }
         },
@@ -1135,23 +1146,8 @@ async function todaysPlan() {
     const grab = (h) => { const m = sec.match(new RegExp('### ' + h + '[^\\n]*\\n([\\s\\S]*?)(?=\\n### |\\n## |\\n- \\d\\d:\\d\\d |$)')); return m ? m[1].trim() : ''; };
     const made = (text.slice(text.lastIndexOf('\n', at) + 1).match(/## (\d\d:\d\d)/) || [])[1] || '';
 
-    const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
-    const { sessionPlanAt } = require('./reasons/ReasonGenerator');
-    const since = sessionPlanAt() || midnight;
-    const reasons = await prisma.factlet.findMany({
-        where: { source: { startsWith: 'reason:' }, createdAt: { gte: since } },
-        orderBy: { createdAt: 'asc' }, select: { id: true, content: true, source: true }
-    });
-    const tasks = reasons.length ? await prisma.task.findMany({
-        where: { targetType: 'Factlet', targetId: { in: reasons.map(r => r.id) } },
-        orderBy: { createdAt: 'desc' }, select: { id: true, type: true, targetId: true, status: true, output: true, error: true }
-    }) : [];
-    const HUNTER = { fire: 'LAST_30_DAYS', web: 'EVENT_HUNT' };
+    const moves = await getTodayPlanMoveTasks();
     const clip = (x, n) => { const t = String(x).replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 3).replace(/\s+\S*$/, '') + '...' : t; };
-    // STATES (2026-12-10): "DONE" only meant "saved something", and the user read it as success
-    // with 0 hot leedz on the board. Now: HOT (a hot leed came of it), FOUND (new leads, with
-    // what still keeps them from hot), EMAILED (it only re-found clients already emailed this
-    // cycle: no second email, not a find), DRY (nothing).
     const tally = { HOT: 0, FOUND: 0, EMAILED: 0, DRY: 0, RUNNING: 0, WAITING: 0, FAILED: 0 };
     const { contactedRecently } = require('./classification');
     const recon = require('./gmailState').followUpConfig().recontactAfterDays;
@@ -1183,17 +1179,16 @@ async function todaysPlan() {
     }
     const lines = [];
     let n = 0;
-    for (const r of reasons) {
+    for (const t of moves) {
         n++;
-        const kind = String(r.source).slice('reason:'.length);
-        const m = String(r.content).match(/^(.*?) \((\d{4}-\d{2}-\d{2})\): /);
-        const occ = m ? `${m[1]} (${m[2].slice(5)})` : String(r.content).slice(0, 40);
-        const hunt = String(r.content).split(' HUNT: ').pop().trim();
-        const t = tasks.find(x => x.targetId === r.id);
-        const hunter = (t && t.type) || HUNTER[kind] || 'MINE_REASON';
+        let inp = {};
+        try { inp = JSON.parse(t.input || '{}'); } catch (_) {}
+        const occ = inp.occasion ? `${inp.occasion}${inp.date ? ' (' + inp.date.slice(5) + ')' : ''}` : t.type;
+        const hunt = inp.hunt || inp.topic || inp.why || '';
+        const hunter = t.type || hunterForKind(inp.kind);
         let state = 'WAITING', said = clip(hunt, 80);
-        if (t && t.status === 'claimed') { state = 'RUNNING'; }
-        else if (t && t.status === 'done') {
+        if (t.status === 'claimed') { state = 'RUNNING'; }
+        else if (t.status === 'done') {
             let out = {};
             try { out = JSON.parse(t.output || '{}'); } catch (_) {}
             const found = ['bookingIds', 'clientIds', 'signalIds'].some(k => Array.isArray(out[k]) && out[k].length);
@@ -1203,14 +1198,14 @@ async function todaysPlan() {
                 state = j.state;
                 said = clip(out.summary || '(no summary)', 70) + (j.note ? ' | ' + j.note : '');
             }
-        } else if (t && ['failed', 'cancelled'].includes(t.status)) { state = 'FAILED'; said = clip(t.error || t.status, 80); }
+        } else if (['failed', 'cancelled'].includes(t.status)) { state = 'FAILED'; said = clip(t.error || t.status, 80); }
         tally[state]++;
-        const cost = t && ['done', 'failed'].includes(t.status) ? await spend.taskCost(t.type, t.id, model) : null;
+        const cost = ['done', 'failed'].includes(t.status) ? await spend.taskCost(t.type, t.id, model) : null;
         lines.push(`${String(n).padStart(2)}. ${state.padEnd(8)} ${occ} ${hunter}: ${said}${cost != null ? ` ($${cost.toFixed(3)})` : ''}`);
     }
     const day = await spend.daySpend(model);
     const hot = await prisma.booking.count({ where: { status: 'hot', startDate: { gte: new Date() } } });
-    const head = `TODAY'S PLAN (made ${made}): ${reasons.length} moves -- ${tally.HOT} hot, ${tally.FOUND} found (not hot yet), ${tally.EMAILED} already emailed, ${tally.DRY} dry, ${tally.RUNNING} running, ${tally.WAITING} waiting${tally.FAILED ? `, ${tally.FAILED} failed` : ''}.` +
+    const head = `TODAY'S PLAN (made ${made}): ${moves.length} moves -- ${tally.HOT} hot, ${tally.FOUND} found (not hot yet), ${tally.EMAILED} already emailed, ${tally.DRY} dry, ${tally.RUNNING} running, ${tally.WAITING} waiting${tally.FAILED ? `, ${tally.FAILED} failed` : ''}.` +
         `\nSpend today (all workers): ${day && day.cost != null ? '$' + day.cost.toFixed(3) : 'n/a'}${day ? ` (${day.sessions} sessions, ${Math.round(day.tokens / 1000)}k tokens)` : ''}. Hot leedz open: ${hot}.`;
     const strategy = (grab('Strategy').match(/[^.!?]+[.!?]+/g) || [grab('Strategy')]).slice(0, 2).join('').trim();
     return [head, '', rebookBlock, '', 'Strategy: ' + strategy, '', ...lines, '', `Full plan (calendar, brainstorm, the why of each move): ${planFile()}`].join('\n');
@@ -1444,7 +1439,12 @@ async function pipelineNextBooking(id, criteria, dossierLimit, factletLimit) {
 // pipeline.save (gates, dedup, create/update txn, booking upsert, auto-mirror).
 // judgeAffected + logSessionEvent are now importable; only isHttpUrl is injected
 // (still mcp_server-local until sourceQueue.js). See saveClient.js.
-const { pipelineSave } = require('./saveClient').createSaveHandler({ isHttpUrl });
+const { pipelineSave } = require('./saveClient').createSaveHandler({
+    isHttpUrl,
+    enqueueLIFO,
+    wakeConductor,
+    classifyBookingProcedural: (b, c) => classifyBookingProcedural(b, c)
+});
 
 function bookingWindowStart() {
     const now = new Date();
@@ -1660,6 +1660,7 @@ const { pipelineShareBooking } = require('./share').createShareHandlers({
 // Per-Task-type planner limits. Hardcoded defaults preserved as fallback;
 // precrime_config.json taskLimits overrides on a per-key basis (Subproject 10).
 const _TASK_TYPE_LIMITS_DEFAULT = {
+    REBOOK:           1,   // in-process procedural/drafting applet for past paying anniversaries
     LIST_RESEARCH:    2,   // a list the user asked for (research_list); the conductor runs it first (2026-12-13)
     EVENT_HUNT:       2,   // concurrent web hunts for real dated events reasoned from the calendar (2026-12-09)
     MINE_REASON:      2,   // concurrent curiosity hunts over the OWN-BOOK lane (mine-first, 2026-08-08)
@@ -1686,18 +1687,14 @@ const TASK_TYPE_LIMITS = Object.assign({}, _TASK_TYPE_LIMITS_DEFAULT, _CFG_TASK_
 // Budget-exhausted inputs (Sources, Clients, Factlets, Bookings) stay in
 // SQLite for the next Session; nothing is deleted.
 const _TASK_SESSION_BUDGETS_DEFAULT = {
-    EVENT_HUNT:       Math.max(1, Number(((PRECRIME_CONFIG || {}).plan || {}).movesPerDay) || 5),   // = precrime_config.json plan.movesPerDay: the plan's moves, each turn- and search-capped
+    REBOOK:           50,
+    EVENT_HUNT:       100, // continuous waves until user pauses/shuts down
     LIST_RESEARCH:    500, // one task per area of a user's list; created by research_list, not the planner
-    MINE_REASON:      10,  // own-book curiosity hunts: DB queries only, zero Tavily
+    MINE_REASON:      100, // continuous own-book curiosity waves
     DISCOVER_SOURCES: 1,
     SCRAPE_SOURCE:    25,
     APPLY_FACTLET:    50,
-    // MOVE 2 re-weights (2026-08-08): Tavily burn audit showed DRILL_DOWN was the
-    // whale (open-ended searches x 30/session x every restart, ~1,400 searches in
-    // one debugging day). Mine-first: drills are RESERVED for closing near-hot
-    // leads missing contact info; containers stay starved; FIND stops blanket-
-    // enriching the client base (see Stage 5 missing-email gate).
-    DRILL_DOWN:       8,   // was 30 -- total near-hot drill-downs per session
+    DRILL_DOWN:       100, // continuous vertical LIFO drill-downs without artificial cap
     DRILL_CONTAINER:  2,   // was 5 -- containers de-emphasized: they sell YOU a booth
     LAST_30_DAYS:     12,   // total last30days seeds per session (no Tavily involved)
     FIND_CLIENT_SOURCES: 10, // was 25 -- 2 Tavily searches per run; missing-email clients only
@@ -1760,6 +1757,7 @@ const TASK_TERMINAL_STATUSES = ['done', 'failed', 'cancelled'];
 // Worker skills that pass `types:[...]` override this priority for THAT one
 // claim only (e.g. apply-factlet.md claims types:["APPLY_FACTLET"]).
 const TASK_CLAIM_PRIORITY = [
+    'REBOOK',
     'JUDGE_AFFECTED',
     'SHOW_HOT_LEEDZ',
     'SHARE_BOOKING',
@@ -1827,11 +1825,8 @@ async function computeWorkflowIntakeState() {
     const claimableSources = Object.values(sourceStore.counts().byChannel)
         .reduce((s, c) => s + (c.ready || 0), 0);
     const [liveFactlets, terminalAppliedFactletIds] = await Promise.all([
-        // Reason factlets are mined by MINE_REASON and never APPLY_FACTLET'd (the apply stage
-        // excludes them too), so counting them made the backlog grow forever and would flip
-        // the strategy to consume_factlets with nothing to consume (2026-11-28).
         prisma.factlet.findMany({
-            where: { createdAt: { gte: factletCutoff }, NOT: { source: { startsWith: REASON_SOURCE_PREFIX } } },
+            where: { createdAt: { gte: factletCutoff }, NOT: { source: { startsWith: 'reason:' } } },
             orderBy: { createdAt: 'desc' },
             select: { id: true }
         }),
@@ -2008,15 +2003,22 @@ async function cleanupOpenTasksOnStartup() {
             finishedAt: now
         }
     });
-    // A LIST the user asked for survives a restart (2026-12-13): its unfinished areas stay
-    // queued (an area cut off mid-run goes back to waiting) and run again when the user says
-    // "keep going" (research_list on the same file). Everything else open is cancelled.
+    // A LIST the user asked for AND today's PlanMove tasks survive a restart:
+    // interrupted claimed tasks reset to ready so the conductor resumes them seamlessly.
+    const todayPlan = todayPlanTargetId();
     await prisma.task.updateMany({
-        where: { type: 'LIST_RESEARCH', status: 'claimed' },
+        where: {
+            status: 'claimed',
+            OR: [{ type: 'LIST_RESEARCH' }, { targetType: 'PlanMove', targetId: todayPlan }]
+        },
         data: { status: 'ready', claimedAt: null, claimedBy: null }
     });
     const result = await prisma.task.updateMany({
-        where: { status: { in: ['ready', 'claimed'] }, type: { not: 'LIST_RESEARCH' } },
+        where: {
+            status: { in: ['ready', 'claimed'] },
+            type: { not: 'LIST_RESEARCH' },
+            NOT: { AND: [{ targetType: 'PlanMove' }, { targetId: todayPlan }] }
+        },
         data: {
             status: 'cancelled',
             claimedAt: null,
@@ -2109,9 +2111,17 @@ async function conductorReplan() {
 // show-hot-leedz menu option — so we just mark it done with a summary so it does
 // not keep re-gating the planner. Uses the server's configured LLM (e.g. openrouter
 // → gemini-flash), NOT a spawned worker.
-async function runInProcessTask(task) {
-    const input = task.input ? safeJsonParse(task.input) : {};
-    if (task.type === 'JUDGE_AFFECTED') {
+// Uniform In-Process Node Applet Registry executed by conductor.js.
+const APPLETS = {
+    REBOOK: async (task) => {
+        const { run } = require('./workers/RebookWorker');
+        const r = await run(task, { draftOneBooking });
+        await pipelineCompleteTask('inproc-rebook', {
+            taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error
+        });
+        return { type: task.type, summary: r.summary };
+    },
+    JUDGE_AFFECTED: async (task, input) => {
         const clientIds  = Array.isArray(input && input.clientIds)  ? input.clientIds  : [];
         const bookingIds = Array.isArray(input && input.bookingIds) ? input.bookingIds : [];
         let transitions = [];
@@ -2122,99 +2132,73 @@ async function runInProcessTask(task) {
             judgedLabels = (result && Array.isArray(result.labels)) ? result.labels : [];
         }
         const changed = transitions.length;
-        // Human-readable: NAME what was judged and what moved. "re-judged 1 leed(s):
-        // no status changes (still same buckets)" repeated forever was inscrutable --
-        // a user must be able to follow the run from the log alone.
         const nameList = (arr) => {
             const shown = arr.slice(0, 2).map(l => `"${l}"`).join(', ');
             return arr.length > 2 ? `${shown} +${arr.length - 2} more` : shown;
         };
         const summary = changed
             ? transitions.map(t => `"${t.label || t.bookingId}" ${t.from}->${t.to}`).join('; ')
-            : (judgedLabels.length
-                ? `${nameList(judgedLabels)}: unchanged`
-                : 'nothing live to judge (past-due or empty)');
+            : (judgedLabels.length ? `${nameList(judgedLabels)}: unchanged` : 'nothing live to judge (past-due or empty)');
         await pipelineCompleteTask('inproc-judge', {
             taskId: task.id, status: 'done',
             output: { clientIds, bookingIds, changed, transitions, summary }
         });
-        // hotProduced = count of bookings promoted TO hot this pass. The conductor's target-hot
-        // supervisor sums these to decide when "loop until N new hot leedz" is satisfied.
         const hotProduced = transitions.filter(tr => tr && tr.to === 'hot').length;
         return { type: task.type, changed, hotProduced, summary };
-    }
-    if (task.type === 'SHOW_HOT_LEEDZ') {
+    },
+    SHOW_HOT_LEEDZ: async (task) => {
         const hotCount = await prisma.booking.count({
             where: { status: 'hot', shared: false, startDate: { gte: new Date() } }
         });
         const summary = `${hotCount} hot booking(s) ready to present (query via status / show-hot-leedz)`;
-        await pipelineCompleteTask('inproc-showhot', {
-            taskId: task.id, status: 'done',
-            output: { hotCount, summary }
-        });
+        await pipelineCompleteTask('inproc-showhot', { taskId: task.id, status: 'done', output: { hotCount, summary } });
         return { type: task.type, hotCount, summary };
-    }
-    if (task.type === 'BOUNCE_SWEEP') {
+    },
+    BOUNCE_SWEEP: async (task) => {
         const result = await runBounceSweepOnce();
         await pipelineCompleteTask('inproc-bounce', { taskId: task.id, status: 'done', output: result });
         return { type: task.type, summary: result.summary };
-    }
-    if (task.type === 'APPLY_FACTLET') {
-        // In-process batch apply (2026-07-19): ONE bounded LLM call applies the factlet
-        // to every client in task.input.clientIds; results are written through
-        // pipelineSave (verify-at-enrichment + service-area + banned-term rules hold).
-        // Replaces one spawned goose agent PER (factlet, client) pair. The completed
-        // output carries the batch's clientIds/bookingIds, so the planner's judge stage
-        // enqueues ONE JUDGE_AFFECTED covering all affected clients of this factlet.
+    },
+    APPLY_FACTLET: async (task) => {
         const { run } = require('./workers/ApplyFactletWorker');
         const r = await run(task, { pipelineSave });
-        await pipelineCompleteTask('inproc-apply', {
-            taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error
-        });
+        await pipelineCompleteTask('inproc-apply', { taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error });
         return { type: task.type, summary: r.summary };
-    }
-    if (task.type === 'LAST_30_DAYS') {
-        // Procedural (zero-model) worker: runs the last30days CLI, parses/filters its JSON in
-        // Node, saves high-score survivors as Clients, and queues DRILL_DOWN. See
-        // server/mcp/workers/Last30DaysWorker.js. pipelineSave is injected (its home is
-        // saveClient.js with DI); createTaskRow/prisma the worker imports from ./db directly.
+    },
+    LAST_30_DAYS: async (task) => {
         const { run } = require('./workers/Last30DaysWorker');
         const r = await run(task, { pipelineSave });
-        await pipelineCompleteTask('inproc-l30d', {
-            taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error
-        });
+        await pipelineCompleteTask('inproc-l30d', { taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error });
         return { type: task.type, summary: r.summary };
-    }
-    // FIND / ENRICH / DRAFT (2026-08-06): converted from spawned goose sessions.
-    // Same task rows, same planner, same budgets -- execution is now a bounded
-    // direct call (FIND: zero-LLM Tavily; ENRICH/DRAFT: one completion each).
-    if (task.type === 'FIND_CLIENT_SOURCES') {
+    },
+    FIND_CLIENT_SOURCES: async (task) => {
         const { run } = require('./workers/FindClientSourcesWorker');
         const r = await run(task, { pipelineSave });
-        await pipelineCompleteTask('inproc-findsrc', {
-            taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error
-        });
+        await pipelineCompleteTask('inproc-findsrc', { taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error });
         return { type: task.type, summary: r.summary };
-    }
-    if (task.type === 'ENRICH_CLIENT') {
+    },
+    ENRICH_CLIENT: async (task) => {
         const { run } = require('./workers/EnrichClientWorker');
         const r = await run(task, { pipelineSave });
-        await pipelineCompleteTask('inproc-enrich', {
-            taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error
-        });
+        await pipelineCompleteTask('inproc-enrich', { taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error });
         return { type: task.type, summary: r.summary };
-    }
-    if (task.type === 'DRAFT_OUTREACH') {
+    },
+    DRAFT_OUTREACH: async (task) => {
         const { run } = require('./workers/DraftOutreachWorker');
         const r = await run(task, { pipelineSave, pipelineMarkSent });
-        await pipelineCompleteTask('inproc-draft', {
-            taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error
-        });
+        await pipelineCompleteTask('inproc-draft', { taskId: task.id, status: r.status || 'done', output: r.output || {}, error: r.error });
         return { type: task.type, summary: r.summary };
     }
-    // Unknown in-process type — fail it so it cannot loop forever.
-    await pipelineCompleteTask('inproc-unknown', { taskId: task.id, status: 'failed', error: `no in-process handler for ${task.type}` });
-    return { type: task.type, error: 'no_handler' };
+};
+
+async function runInProcessTask(task) {
+    const input = task.input ? safeJsonParse(task.input) : {};
+    const applet = APPLETS[task.type];
+    if (!applet) {
+        await pipelineCompleteTask('inproc-unknown', { taskId: task.id, status: 'failed', error: `no in-process applet for ${task.type}` });
+        return { type: task.type, error: 'no_handler' };
+    }
+    return await applet(task, input);
 }
 
 // SERIALIZE planner passes (2026-07-19). The conductor fires a replan on every
@@ -2259,8 +2243,13 @@ function listOutOfAreaReason(text) {
     if (!t) return null;
     const prefixes = (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [];
     if (prefixes.length) {
-        const zm = t.match(/\b(\d{3})\d{2}\b/);
-        if (zm && !prefixes.includes(zm[1])) return `zip outside VALUE_PROP prefixes (${zm[0]})`;
+        // Match real US ZIP codes ONLY (preceded by state code/name or "zip"), NEVER 5-digit
+        // street address house numbers like "14132 Hubbard St, Sylmar" or "10631 Rincon Ave".
+        const zipRe = /\b(?:CA|California|AZ|NV|OR|WA|TX|NY|FL|IL|CO|UT|GA|MA|PA|OH|MI|NC|VA|MD|NJ|zip(?:\s*code)?)[:#,\s]+(\d{3})\d{2}(?:-\d{4})?\b/gi;
+        let zm;
+        while ((zm = zipRe.exec(t)) !== null) {
+            if (!prefixes.includes(zm[1])) return `zip outside VALUE_PROP prefixes (${zm[0].trim()})`;
+        }
         const allowedStates = classification.statesForZipPrefixes(prefixes);
         if (allowedStates.size) {
             const namedStates = classification.detectTextStates(t);
@@ -2536,32 +2525,28 @@ async function listJobLines() {
 
 async function pipelineEnqueue(id, args) {
     const type = String(args.type || 'DRILL_DOWN').toUpperCase();
-    const ENQUEUE_TYPES = new Set(['DRILL_DOWN', 'ENRICH_CLIENT', 'FIND_CLIENT_SOURCES', 'DRAFT_OUTREACH']);
+    const ENQUEUE_TYPES = new Set(['REBOOK', 'DRILL_DOWN', 'ENRICH_CLIENT', 'FIND_CLIENT_SOURCES', 'DRAFT_OUTREACH']);
     if (!ENQUEUE_TYPES.has(type)) {
         return createErrorResponse(id, -32602, `enqueue type must be one of: ${[...ENQUEUE_TYPES].join(', ')}.`);
     }
-    // DRAFT_OUTREACH targets a BOOKING (the worker reads task.targetId as the
-    // bookingId). 2026-08-08: interactive outreach routes HERE instead of the
-    // chat model composing -- the in-process draft worker rewrites the Sample
-    // Email from the dossier on the config `draft` model and puts the result in
-    // the user's Gmail Drafts folder. The chat model composes NOTHING.
-    // BATCH (2026-11-21): "draft rows 36-40" = ONE call with bookingIds[]. The chat model made
-    // one call, then INVENTED an "ENQUEUED" table for 15 rows; zero drafts existed. One call,
-    // one server-written result per row -- nothing left for the model to make up.
-    // REBOOKINGS (2026-12-10): "draft rebookings" = the plan's REBOOK list, next 10, soonest first.
-    if (type === 'DRAFT_OUTREACH' && (args.rebookings === true || args.rebookings === 'true')) {
-        const { rebookList, rebookInstructions } = require('./rebook');
-        const due = await rebookList(prisma, VALUE_PROP.latestBookingDate);
-        if (!due.length) return createUserVisibleResponse(id, 'REBOOK list is empty: every past client with an occasion ahead has been emailed this season.');
-        const batch = due.slice(0, 10);
-        const parts = [];
-        for (const r of batch) {
-            try { parts.push(await draftOneBooking(r.bookingId, { ...args, instructions: rebookInstructions(r) })); }
-            catch (e) { parts.push(`NOT DRAFTED (${r.name}): ${e.message}`); }
-        }
-        const made = parts.filter(p => p.startsWith('DRAFTED') || p.startsWith('SAMPLE')).length;
-        const left = due.length - batch.length;
-        return createUserVisibleResponse(id, `${made} of ${batch.length} rebooking emails ${args.preview ? 'sampled (nothing saved, nothing in Gmail)' : 'in Gmail Drafts'}${left ? ` (${left} more: say "draft rebookings" again)` : ''}.\n\n` + parts.join('\n\n==========\n\n'));
+    // Research workers may only LIFO-enqueue DRILL_DOWN (vertical schema-fill), never outreach/rebook.
+    if (args._worker && type !== 'DRILL_DOWN') {
+        return createErrorResponse(id, -32602, `Worker ${args._worker} may only enqueue DRILL_DOWN (got ${type}).`);
+    }
+    // REBOOK Applet via enqueueLIFO (max-priority head of conductor queue):
+    // handles both explicit `type:"REBOOK"` (scan or draft) and `type:"DRAFT_OUTREACH", rebookings:true`.
+    if (type === 'REBOOK' || (type === 'DRAFT_OUTREACH' && (args.rebookings === true || args.rebookings === 'true'))) {
+        const action = type === 'DRAFT_OUTREACH' || args.rebookings ? 'draft' : (args.rebookAction || 'scan');
+        const taskRow = await enqueueLIFO('REBOOK', {
+            targetType: 'PlanMove',
+            targetId: todayPlanTargetId(),
+            input: { action, preview: !!(args.preview === true || args.preview === 'true'), limit: args.limit, force: args.force }
+        });
+        const settled = await awaitTask(taskRow.id, 180000);
+        let out = {};
+        try { out = JSON.parse((settled && settled.output) || '{}'); } catch (_) {}
+        if (out.reportText) return createUserVisibleResponse(id, out.reportText);
+        return createSuccessResponse(id, JSON.stringify({ status: settled ? settled.status : 'queued', taskId: taskRow.id, ...out }, null, 2));
     }
     if (type === 'DRAFT_OUTREACH') {
         const BATCH_MAX = 15;
@@ -2588,6 +2573,12 @@ async function pipelineEnqueue(id, args) {
         // (2) Direct clientIds or emails (no Booking required).
         const directClients = [...new Set([].concat(args.clientIds || [], args.clientId || [], args.emails || [], args.email || []).map(s => String(s).trim()).filter(Boolean))];
         let ids = [...new Set([].concat(args.bookingIds || [], args.bookingId || [], args.rows || []).map(s => String(s).trim()).filter(Boolean))];
+        // (2b) allReady:true ("draft outreach for all ready leedz"): pull live OUTREACH-READY ids directly.
+        if (!ids.length && !directClients.length && (args.allReady === true || args.allReady === 'true')) {
+            await pipelineStatus('internal-allready', { report: true, outreachAll: true });
+            ids = LAST_ROWS.ids.slice();
+            if (!ids.length) return createUserVisibleResponse(id, 'No OUTREACH-READY leads to draft right now.');
+        }
         if (!ids.length && directClients.length) {
             const parts = [];
             const rest = directClients.splice(BATCH_MAX);
@@ -2628,6 +2619,59 @@ async function pipelineEnqueue(id, args) {
 
 
 async function enqueueClientTask(id, args, type) {
+    // Booking-targeted vertical DRILL_DOWN (worker or user): if bookingId is passed, drill that exact
+    // booking on the LIFO stack so missing schema fields (email, person, zip, time) are filled first.
+    if (type === 'DRILL_DOWN' && args.bookingId) {
+        const booking = await prisma.booking.findUnique({
+            where: { id: String(args.bookingId) },
+            include: { client: true }
+        });
+        if (!booking || !booking.client) {
+            return createErrorResponse(id, -32602, `enqueue: no booking with id "${args.bookingId}".`);
+        }
+        const existingB = await prisma.task.findFirst({
+            where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: booking.id, status: { in: ['ready', 'claimed'] } }
+        });
+        if (existingB && existingB.status === 'claimed') {
+            return createSuccessResponse(id, JSON.stringify({
+                status: 'ALREADY_RUNNING', taskId: existingB.id, type, bookingId: booking.id, clientId: booking.clientId,
+                hint: 'A worker holds this vertical drill right now.'
+            }, null, 2));
+        }
+        const proc = classifyBookingProcedural(booking, booking.client);
+        const derived = (proc && Array.isArray(proc.missing) && proc.missing.length) ? proc.missing : ['client_email'];
+        const missing = (Array.isArray(args.missing) && args.missing.length)
+            ? [...new Set([...args.missing, ...derived])]
+            : derived;
+        const row = await enqueueLIFO('DRILL_DOWN', {
+            targetType: 'Booking',
+            targetId: booking.id,
+            dedupTarget: true,
+            input: {
+                clientId: booking.clientId,
+                missing,
+                startDate: booking.startDate,
+                reason: args.reason || (args._worker ? `worker_vertical:${args._worker}` : 'user_ordered'),
+                ...(args._worker ? {} : { userOrdered: true })
+            }
+        });
+        wakeConductor();
+        const cond = conductorStatus();
+        let conductorNote = 'conductor already running';
+        if (!(cond && cond.armed) && !args._worker) {
+            armConductor({ targetHot: 1 });
+            conductorNote = 'conductor was dormant -- armed (auto-stops after 1 new hot leed)';
+        }
+        const label = booking.title || booking.client.company || booking.client.name || booking.id;
+        logInfo(`enqueue: LIFO DRILL_DOWN for booking "${label}" (${booking.id}) -> ${existingB ? 'bumped to top' : 'pushed to top'} [${row.id}] missing=${missing.join(',')}.`);
+        return createSuccessResponse(id, JSON.stringify({
+            status: existingB ? 'BUMPED_TO_FRONT' : 'ENQUEUED',
+            taskId: row.id, type, targetType: 'Booking', bookingId: booking.id, clientId: booking.clientId, missing,
+            position: 'top of LIFO stack (pauses horizontal work until filled)',
+            conductor: conductorNote
+        }, null, 2));
+    }
+
     // Resolve the target client: exact id wins; else substring match on
     // name/company/email (SQLite LIKE -- case-insensitive for ASCII).
     let client = null;
@@ -2636,7 +2680,7 @@ async function enqueueClientTask(id, args, type) {
         if (!client) return createErrorResponse(id, -32602, `enqueue: no client with id "${args.clientId}".`);
     } else {
         const q = String(args.client || '').trim();
-        if (!q) return createErrorResponse(id, -32602, 'enqueue: pass client:"<name>" or clientId.');
+        if (!q) return createErrorResponse(id, -32602, 'enqueue: pass bookingId, clientId, or client:"<name>".');
         const matches = await prisma.client.findMany({
             where: { OR: [
                 { name:    { contains: q } },
@@ -2659,6 +2703,18 @@ async function enqueueClientTask(id, args, type) {
     }
     const label = client.company || client.name || client.email || client.id;
 
+    // If DRILL_DOWN was requested by clientId/client and the client already has a live future
+    // real booking missing schema fields, target that Booking directly on the LIFO stack.
+    if (type === 'DRILL_DOWN') {
+        const liveB = await prisma.booking.findFirst({
+            where: { clientId: client.id, shared: false, status: { in: ['cold', 'brewing'] }, startDate: { gt: new Date() }, sourceUrl: { not: null } },
+            orderBy: { startDate: 'asc' }
+        });
+        if (liveB && !/^(seed:|predicted:|square:forward:)/.test(String(liveB.source || ''))) {
+            return await enqueueClientTask(id, { ...args, bookingId: liveB.id }, type);
+        }
+    }
+
     // One open user-order per (type, client): a ready duplicate is BUMPED to the
     // front instead of duplicated; a claimed one is already being worked.
     const existing = await prisma.task.findFirst({
@@ -2671,53 +2727,34 @@ async function enqueueClientTask(id, args, type) {
         }, null, 2));
     }
 
-    // Front-of-stack timestamp: 1s older than the oldest ready task of this type.
-    const oldest = await prisma.task.findFirst({
-        where: { status: 'ready', type },
-        orderBy: { createdAt: 'asc' },
-        select: { id: true, createdAt: true }
+    const ROLE_EMAIL = /^(info|contact|hello|hi|events?|office|sales|admin|bookings?|team|support|enquiries|inquiries|mail|area)@/i;
+    const noPerson = client.company && String(client.name || '').trim().toLowerCase() === String(client.company).trim().toLowerCase();
+    const missing = (Array.isArray(args.missing) && args.missing.length) ? args.missing
+        : [...(noPerson ? ['client_name_not_person'] : []),
+           ...(!client.email ? ['client_email'] : ROLE_EMAIL.test(client.email) ? ['client_email_generic'] : []),
+           'booking'];
+    const row = await enqueueLIFO(type, {
+        targetType: 'Client',
+        targetId: client.id,
+        dedupTarget: true,
+        input: type === 'DRILL_DOWN'
+            ? { clientId: client.id, missing, reason: args.reason || (args._worker ? `worker_vertical:${args._worker}` : 'user_ordered'), ...(args._worker ? {} : { userOrdered: true }) }
+            : { clientId: client.id, userOrdered: true }
     });
-    const frontAt = (oldest && !(existing && oldest.id === existing.id))
-        ? new Date(oldest.createdAt.getTime() - 1000)
-        : new Date();
-
-    let row;
-    if (existing) {
-        row = await prisma.task.update({ where: { id: existing.id }, data: { createdAt: frontAt } });
-    } else {
-        // Gap codes for the drill worker: no address at all -> hunt email + event;
-        // a role address (info@/events@/...) -> hunt a DIRECT address + event;
-        // a personal address -> just find the upcoming event that makes it hot.
-        const ROLE_EMAIL = /^(info|contact|hello|hi|events?|office|sales|admin|bookings?|team|support|enquiries|inquiries|mail|area)@/i;
-        // No person on file (client saved under its org name): the drill finds the person too.
-        const noPerson = client.company && String(client.name || '').trim().toLowerCase() === String(client.company).trim().toLowerCase();
-        const missing = (Array.isArray(args.missing) && args.missing.length) ? args.missing
-            : [...(noPerson ? ['client_name_not_person'] : []),
-               ...(!client.email ? ['client_email'] : ROLE_EMAIL.test(client.email) ? ['client_email_generic'] : []),
-               'booking'];
-        row = await prisma.task.create({
-            data: {
-                type, status: 'ready', targetType: 'Client', targetId: client.id,
-                input: JSON.stringify(type === 'DRILL_DOWN'
-                    ? { clientId: client.id, missing, userOrdered: true }
-                    : { clientId: client.id, userOrdered: true }),
-                createdAt: frontAt
-            }
-        });
-    }
+    wakeConductor();
 
     // Make sure something will actually dispatch it.
     const cond = conductorStatus();
     let conductorNote = 'conductor already running';
-    if (!(cond && cond.armed)) {
+    if (!(cond && cond.armed) && !args._worker) {
         armConductor({ targetHot: 1 });
         conductorNote = 'conductor was dormant -- armed (auto-stops after 1 new hot leed)';
     }
-    logInfo(`enqueue: user-ordered ${type} for "${label}" (${client.id}) -> ${existing ? 'bumped to front' : 'created at front'} [${row.id}]; ${conductorNote}.`);
+    logInfo(`enqueue: LIFO ${type} for "${label}" (${client.id}) -> ${existing ? 'bumped to front' : 'pushed to front'} [${row.id}]; ${conductorNote}.`);
     return createSuccessResponse(id, JSON.stringify({
         status: existing ? 'BUMPED_TO_FRONT' : 'ENQUEUED',
         taskId: row.id, type, client: label, clientId: client.id,
-        position: 'front of queue (drills dispatch before all other work)',
+        position: 'top of LIFO stack (pauses horizontal work until filled)',
         conductor: conductorNote
     }, null, 2));
 }
@@ -2927,6 +2964,55 @@ async function pipelinePlanTasksInner(id, args) {
         }));
     }
 
+    // ACCOUNT-BASED MODE (precrime_config.json mode:"account_based"): non-event / B2B / discovery-call
+    // businesses with no Bookings. Any uncontacted Client missing a verified email or rich dossier gets
+    // a vertical DRILL_DOWN (targetType:"Client", missing:["client_email","dossier"], NO booking hunt).
+    if ((mode === 'workflow' || mode === 'headless') && RUNTIME_CONFIG.pipelineMode === 'account_based') {
+        const ckDrill = await createBudget('DRILL_DOWN');
+        if (ckDrill.eff > 0) {
+            const openC = new Set((await prisma.task.findMany({
+                where: { type: 'DRILL_DOWN', targetType: 'Client', status: { in: ['ready', 'claimed'] } },
+                select: { targetId: true }
+            })).map(t => t.targetId).filter(Boolean));
+            const doneCounts = new Map();
+            for (const g of await prisma.task.groupBy({
+                by: ['targetId'],
+                where: { type: 'DRILL_DOWN', targetType: 'Client', status: 'done' },
+                _count: { targetId: true }
+            })) if (g.targetId) doneCounts.set(g.targetId, g._count.targetId);
+            const actedSets = await buildActedVetoSets();
+            const candidates = await prisma.client.findMany({
+                where: { OR: [{ sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }] }, { sentAt: { lt: new Date(Date.now() - require('./gmailState').followUpConfig().recontactAfterDays * 86400000) } }] },
+                orderBy: [{ createdAt: 'desc' }],
+                take: 100
+            });
+            const opts = {
+                genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
+                bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],
+                recontactAfterDays: require('./gmailState').followUpConfig().recontactAfterDays
+            };
+            for (const c of candidates) {
+                if ((await createBudget('DRILL_DOWN')).eff <= 0) break;
+                if (openC.has(c.id) || (doneCounts.get(c.id) || 0) >= 2) continue;
+                if (actedVetoHit(actedSets, c)) continue;
+                const proc = classification.classifyClientAccountBased(c, opts);
+                if (proc.state !== 'brewing' || !proc.missing.length) continue;
+                const row = await createTask('DRILL_DOWN', {
+                    targetType: 'Client', targetId: c.id,
+                    input: { clientId: c.id, missing: proc.missing, accountBased: true, attempt: 1 + (doneCounts.get(c.id) || 0) }
+                });
+                if (!row) break;
+            }
+        }
+        const sum = computeBudgetSummary(sessionCreatedSoFar);
+        const closed = await maybeCloseSession();
+        return createSuccessResponse(id, JSON.stringify({
+            mode, objective, pipelineMode: 'account_based', session_id: sessionId, reclaimed, counts,
+            budgetExhausted: sum.budgetExhausted, sessionClosed: closed.sessionClosed, closeReason: closed.closeReason,
+            explanation: `Account-based mode: planned ${created.length} client DRILL_DOWN task(s).`
+        }));
+    }
+
     // Stage-gated workflow planning. See DOCS/WHAT_I_LEARNED.md for the
     // invariant: "consume evidence -> judge -> if hot interrupt and act ->
     // else enrich -> else scrape/discover". Each gate suppresses lower stages
@@ -2962,21 +3048,21 @@ async function pipelinePlanTasksInner(id, args) {
             logInfo(`Planner factlet prune skipped: ${e.message}`);
         }
 
-        // ---------- Stage 1: THE PLAN OF ATTACK -- reason from the calendar to hot leedz ----------
-        // (2026-12-09) Every session opens with a plan: fire (social asks) -> LAST_30_DAYS,
-        // event (dated events) -> EVENT_HUNT, client-book reasons -> MINE_REASON.
-        // Mine-first inversion (2026-08-08): generate recontact REASONS (seasonal /
-        // trajectory / referral), hunt backwards to affected clients, and suppress
-        // the outbound lanes while the mining lane is active. Discovery is the
-        // fallback when the book is dry, not the default motion. Extracted to
-        // reasons/ReasonPlanner.js (planner stages leave the monolith as touched).
+        // ---------- Stage 1: DAILY PLANNER -- 1 LLM plan -> REBOOK (LIFO) + moves (FIFO) ----------
         try {
-            await planMineReasons({
-                prisma, suppressed, countReady, createBudget, createTask, logInfo,
-                staleCutoff: new Date(Date.now() - getFactletStaleDays() * 86400000)
+            await planDailyTasks({
+                sessionId,
+                suppressed,
+                logInfo,
+                onTaskCreated: (type, row) => {
+                    created.push({ id: row.id, type, targetType: row.targetType, targetId: row.targetId });
+                    counts[type] = (counts[type] || 0) + 1;
+                    sessionCreatedSoFar[type] = (sessionCreatedSoFar[type] || 0) + 1;
+                }
             });
+            wakeConductor();
         } catch (e) {
-            logInfo(`ReasonPlanner skipped (non-fatal): ${e.message}`);
+            logInfo(`DailyPlanner skipped (non-fatal): ${e.message}`);
         }
 
         // ---------- Stage 2: JUDGE_AFFECTED for done worker output ----------
@@ -3308,11 +3394,8 @@ async function pipelinePlanTasksInner(id, args) {
                 // pairs that already have a task, so partially-applied factlets resume
                 // where they left off across plan passes rather than being skipped.
                 const staleCutoff = new Date(Date.now() - getFactletStaleDays() * 86400000);
-                // Reason factlets (source "reason:*") are EXCLUDED: they are hunted by
-                // MINE_REASON curiosity workers (Stage 1), never token-grepped here --
-                // a graduation reason and a 2024 Sweet-16 booking share zero tokens.
                 const allLiveFactletIds = (await prisma.factlet.findMany({
-                    where: { createdAt: { gte: staleCutoff }, NOT: { source: { startsWith: REASON_SOURCE_PREFIX } } },
+                    where: { createdAt: { gte: staleCutoff }, NOT: { source: { startsWith: 'reason:' } } },
                     orderBy: { createdAt: 'desc' },
                     select: { id: true }
                 })).map(f => f.id);
@@ -3547,43 +3630,12 @@ async function pipelinePlanTasksInner(id, args) {
                 }
             }
 
-            // Also drill BARE clients (e.g. discovery / social-discovery-refresh
-            // output): a client with NO contact AND no future booking cannot become a
-            // leed on its own. Try a research DRILL_DOWN to find a decision-maker
-            // contact + a bookable upcoming event. One attempt per client (skip any
-            // already drilled), newest first so fresh discoveries go first. Shares the
-            // DRILL_DOWN budget -- near-hot bookings above are served first.
-            if ((await createBudget('DRILL_DOWN')).eff > 0) {
-                const drilledClients = new Set((await prisma.task.findMany({
-                    where: { type: 'DRILL_DOWN', targetType: 'Client' },
-                    select: { targetId: true }
-                })).map(t => t.targetId).filter(Boolean));
-                const bareClients = await prisma.client.findMany({
-                    where: {
-                        contactGate: false,
-                        // NULL-SAFE (2026-08-17, found by the Ava Zanzie inbox test):
-                        // { not: 'sent' } compiles to SQL NOT(draftStatus='sent'),
-                        // which EXCLUDES NULL rows -- and every extension-saved
-                        // client (the whole inbox lane) has draftStatus NULL, so
-                        // none of them could ever earn a drill. NULL = never
-                        // drafted = eligible.
-                        OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }],
-                        bookings: { none: { startDate: { gt: new Date() } } }
-                    },
-                    orderBy: { createdAt: 'desc' },
-                    take: 50,
-                    select: { id: true }
-                });
-                for (const c of bareClients) {
-                    if ((await createBudget('DRILL_DOWN')).eff <= 0) break;
-                    if (drilledClients.has(c.id)) continue;
-                    const row = await createTask('DRILL_DOWN', {
-                        targetType: 'Client', targetId: c.id,
-                        input: { clientId: c.id, missing: ['client_email', 'booking'] }
-                    });
-                    if (!row) break;
-                }
-            }
+            // NOTE (2026-12-15): Do NOT auto-queue DRILL_DOWN on bare clients with zero
+            // future bookings (`bookings: none`). Previously this swept up hundreds of
+            // email-less `list research` facilities and passive venue-directory rows,
+            // burning 9-10 Chrome searches each hunting non-existent public events.
+            // DRILL_DOWN runs ONLY on: (a) near-hot real dated Bookings above, (b) demand
+            // Signals (`pipeline signal`), or (c) explicit user `enqueue` orders (`enqueueLIFO`).
         }
 
         // ---------- Stage 4.6: DRILL_CONTAINER -- DISABLED (2026-12-14 dead-weight cut) ----------
@@ -3631,23 +3683,14 @@ async function pipelinePlanTasksInner(id, args) {
             }
         }
 
-        // ---------- Stage 5: client enrichment (FIND_CLIENT_SOURCES -> ENRICH_CLIENT) ----------
-        // Enrichment mirrors discovery's two-stage shape:
-        //   FIND_CLIENT_SOURCES (producer): a stale Client with no pending source
-        //     summaries gets a Tavily search -> stores { url, summary, consumed:false }
-        //     entries on Client.targetUrls.
-        //   ENRICH_CLIENT (consumer): each unconsumed summary becomes one small
-        //     synthesis Task -> the worker folds that one summary into the dossier
-        //     and marks the entry consumed.
-        // Both are gated together (consume_factlets pauses enrichment) and both
-        // suppress lower scrape/discovery stages when scheduled. Client-level dedup
-        // + atomic per-client ENRICH creation (all of a client's unconsumed summaries
-        // enqueued in one pass) prevents partial coverage, same as APPLY_FACTLET.
-        // Foundational: ENRICH/FIND run every cycle (budget-capped), NOT gated
-        // on shouldPlanClientEnrichment (= strategy !== consume_factlets). The
-        // brewing backlog needs decision-maker contacts to promote regardless of
-        // the factlet backlog; MAX_FIND_PASSES caps un-promotable clients.
-        if (!suppressed.has('ENRICH_CLIENT')) {
+        // ---------- Stages 5–7 (Legacy horizontal fallback: FIND_CLIENT_SOURCES / ENRICH_CLIENT /
+        // SCRAPE_SOURCE / DISCOVER_SOURCES) -- DISABLED BY DEFAULT (2026-12-15 architecture cleanup).
+        // The daily workflow now runs strictly: REBOOK + DailyPlanner moves (MINE_REASON / EVENT_HUNT /
+        // LAST_30_DAYS) -> vertical LIFO DRILL_DOWN -> JUDGE_AFFECTED -> HOT LEEDZ, then stops cleanly
+        // instead of burning tokens grinding stale data/sources/ URLs. Set tasks.enableLegacyScrapeFallback=true
+        // in precrime_config.json only if you explicitly want the legacy passive scraper loop.
+        const enableLegacyScrapeFallback = !!(PRECRIME_CONFIG && PRECRIME_CONFIG.tasks && PRECRIME_CONFIG.tasks.enableLegacyScrapeFallback === true);
+        if (enableLegacyScrapeFallback && !suppressed.has('ENRICH_CLIENT')) {
             const enrichOpen = await countReady('ENRICH_CLIENT');
             const findOpen   = await countReady('FIND_CLIENT_SOURCES');
             // Clients already mid-enrichment (open or this-session FIND/ENRICH) are skipped.
@@ -3798,7 +3841,7 @@ async function pipelinePlanTasksInner(id, args) {
         // gated on shouldPlanDiscovery.
         // Scraping the existing queue is fuel, not open-ended discovery -- the
         // unbounded stage (DISCOVER_SOURCES below) stays funnel-gated.
-        if (!suppressed.has('SCRAPE_SOURCE')) {
+        if (enableLegacyScrapeFallback && !suppressed.has('SCRAPE_SOURCE')) {
             const ckScrape = await createBudget('SCRAPE_SOURCE');
             let scrapePlanned = 0;
             const scrapeOpen = await countReady('SCRAPE_SOURCE');
@@ -3897,7 +3940,7 @@ async function pipelinePlanTasksInner(id, args) {
                 }
                 sources.push(...sourceStore.readySources({
                     limit: Math.max(0, ckScrape.eff - sources.length),
-                    excludeChannels: ['fb', 'ig', ...accessBlocked],
+                    excludeChannels: ['fb', 'ig', 'x', ...accessBlocked],
                     excludeUrls: skipUrls
                 }));
                 for (const s of sources) {
@@ -3940,13 +3983,10 @@ async function pipelinePlanTasksInner(id, args) {
         //     suppression rules unchanged.
         // Both respect shouldPlanDiscovery (a user "factlets only" focus pauses
         // discovery entirely -- that is a directive, not funnel busyness).
-        if (shouldPlanDiscovery) {
+        if (enableLegacyScrapeFallback && shouldPlanDiscovery && !suppressed.has('DISCOVER_SOURCES')) {
             const AUDIT_MIN_READY = 3;      // fewer scrapeable sources than this = thin
             const AUDIT_WINDOW_DAYS = 14;   // no clients from the channel in this window = barren
             const health = sourceStore.channelHealth(AUDIT_WINDOW_DAYS);
-            // Open OR finished in the last 24h (2026-11-28): a barren channel was re-audited
-            // on every pass (rss, fb, ig, reddit: six discovery runs in 45 minutes, sources
-            // piling up while those channels kept yielding 0). One audit per channel per day.
             const openDisc = await prisma.task.findMany({
                 where: { type: 'DISCOVER_SOURCES', OR: [
                     { status: { in: ['ready', 'claimed'] } },
@@ -3959,7 +3999,7 @@ async function pipelinePlanTasksInner(id, args) {
             }).filter(Boolean));
             const gaps = [];
             for (const [ch, h] of Object.entries(health)) {
-                if (openChannels.has(ch)) continue;
+                if (ch === 'x' || openChannels.has(ch)) continue;
                 if (h.ready < AUDIT_MIN_READY) {
                     gaps.push({ ch, why: `only ${h.ready} source(s) ready to scrape `
                         + `(floor ${AUDIT_MIN_READY}; ${h.cooling} cooling, ${h.total} total)` });
@@ -3988,7 +4028,7 @@ async function pipelinePlanTasksInner(id, args) {
                 }
             }
         }
-        if (!suppressed.has('DISCOVER_SOURCES') && shouldPlanDiscovery) {
+        if (enableLegacyScrapeFallback && !suppressed.has('DISCOVER_SOURCES') && shouldPlanDiscovery) {
             const ckDisc = await createBudget('DISCOVER_SOURCES');
             if (ckDisc.eff > 0) {
                 await createTask('DISCOVER_SOURCES', { targetType: 'none' });
@@ -4004,7 +4044,7 @@ async function pipelinePlanTasksInner(id, args) {
         // but COOLDOWN-gated: the self-feed loop replans as often as every 30s, and Gmail
         // must not be polled that fast. Emit at most one BOUNCE_SWEEP per BOUNCE_POLL_COOLDOWN_MS
         // (default 5 min) by checking the newest BOUNCE_SWEEP task's age. In-process + cheap.
-        {
+        if (id !== 'conductor-replan' || created.length > 0) {
             const latest = await prisma.task.findFirst({
                 where: { type: 'BOUNCE_SWEEP' }, orderBy: { createdAt: 'desc' }, select: { createdAt: true }
             });
@@ -4356,8 +4396,11 @@ async function runBounceSweepOnce() {
 // tool-honesty violation). This action runs the real sweep NOW and returns the real,
 // quotable result -- no queue, no cooldown, no ambiguity about what happened.
 async function pipelineBounceSweep(id, args) {
-    const result = await runBounceSweepOnce();
-    return createSuccessResponse(id, JSON.stringify(result, null, 2));
+    const taskRow = await enqueueLIFO('BOUNCE_SWEEP', { targetType: 'none' });
+    const settled = await awaitTask(taskRow.id, 60000);
+    let out = null;
+    try { out = JSON.parse((settled && settled.output) || 'null'); } catch (_) {}
+    return createSuccessResponse(id, JSON.stringify(out || { status: settled ? settled.status : 'queued', taskId: taskRow.id }, null, 2));
 }
 
 async function pipelineCompleteTask(id, args) {
@@ -4383,6 +4426,7 @@ async function pipelineCompleteTask(id, args) {
             finishedAt: new Date()
         }
     });
+    notifyTaskSettled(updated.id);
     // Progress in the day's plan file (logs/planner_<date>.md): what each hunt and drill found.
     // (The plan-log line for EVENT_HUNT / MINE_REASON / DRILL_DOWN is written by the conductor
     // when the worker exits, with what the task cost: conductor.js logPlanResult.)

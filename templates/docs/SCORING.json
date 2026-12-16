@@ -30,11 +30,12 @@
       "help",
       "team",
       "webmaster",
-      "bookings",
-      "events",
       "enquiries",
       "inquiries",
       "noreply",
+      "no-reply",
+      "donotreply",
+      "billing",
       "sales",
       "marketing",
       "pr",
@@ -67,8 +68,7 @@
       "sponsors",
       "partnerships",
       "partner",
-      "concessions",
-      "hospitality"
+      "concessions"
     ]
   },
   "classification": {
