@@ -44,13 +44,13 @@ function extractHardBounces(text) {
     if (!text) return [];
     const emails = new Set();
     const failed = /\bStatus:\s*[45]\.\d+\.\d+/i.test(text) || /Action:\s*(failed|delayed)/i.test(text)
-        || /temporary problem delivering|wasn.t delivered|could(n.t| not) be delivered|delivery (has )?failed/i.test(text);
+        || /temporary problem delivering|wasn.t delivered|could(n.t| not) be delivered|delivery (has )?failed|has been blocked|message blocked/i.test(text);
     if (!failed) return [];
-    const add = (a) => { const addr = String(a).trim().toLowerCase().replace(/[.,;]+$/, ''); if (addr.includes('@')) emails.add(addr); };
+    const add = (a) => { const addr = String(a).trim().toLowerCase().replace(/[.,;>]+$/, ''); if (addr.includes('@')) emails.add(addr); };
     let m;
     const re = /Final-Recipient:\s*rfc822;\s*<?([^\s<>]+@[^\s<>]+?)>?\s/gi;
     while ((m = re.exec(text)) !== null) add(m[1]);
-    const said = /(?:delivering your message to|wasn.t delivered to|delivered to)\s+<?([^\s<>]+@[^\s<>]+)/gi;
+    const said = /(?:delivering your message to|wasn.t delivered to|delivered to|your message to)\s+<?([^\s<>]+@[^\s<>]+)/gi;
     while ((m = said.exec(text)) !== null) add(m[1]);
     return Array.from(emails);
 }

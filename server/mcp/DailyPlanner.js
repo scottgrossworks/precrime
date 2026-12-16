@@ -17,10 +17,11 @@
 // ============================================================================
 'use strict';
 
+const fs = require('fs');
 const { prisma, enqueueFIFO, enqueueLIFO } = require('./db');
 const { RUNTIME_CONFIG, VALUE_PROP, PRECRIME_CONFIG } = require('./runtime');
 const { llmComplete } = require('./factlets');
-const { appendPlan, hhmm } = require('./planLog');
+const { appendPlan, hhmm, planFile } = require('./planLog');
 const { fillPrompt } = require('./promptLoader');
 const REASON_PROMPT = require('./reasons/REASON_PROMPT.json');
 
@@ -217,6 +218,18 @@ async function getTodayPlanMoveTasks(planId = todayPlanTargetId()) {
     });
 }
 
+let _adoptedLogDate = null;
+function hasPlanWrittenToday() {
+    try {
+        const f = planFile();
+        if (!f || !fs.existsSync(f)) return false;
+        const txt = fs.readFileSync(f, 'utf8');
+        return /^## \d{2}:\d{2} -- today's plan/m.test(txt);
+    } catch (_) {
+        return false;
+    }
+}
+
 // Stage 1 entry point called by pipelinePlanTasks.
 async function planDailyTasks(ctx) {
     const { suppressed, logInfo, onTaskCreated } = ctx;
@@ -230,20 +243,19 @@ async function planDailyTasks(ctx) {
     const existingMoves = await getTodayPlanMoveTasks(planId);
     let planned = 0;
 
-    if (!forced && existingMoves.length > 0) {
-        // Current wave still has open moves -> let them finish before planning the next wave.
+    if (!forced && (existingMoves.length > 0 || hasPlanWrittenToday())) {
+        // Today's plan was already written (tasks in DB and/or logs/planner_<date>.md on disk).
+        // Adopt it without re-calling the planner LLM; say "replan" to generate a fresh plan.
         const openNow = existingMoves.filter(t => t.status === 'ready' || t.status === 'claimed').length;
         if (openNow > 0) {
             for (const t of OUTBOUND_LANES) suppressed.add(t);
             return { planned: 0, open: openNow };
         }
-        // If vertical DRILL_DOWN tasks from this wave are still open, finish them first before next wave.
-        const openDrills = await prisma.task.count({ where: { type: 'DRILL_DOWN', status: { in: ['ready', 'claimed'] } } });
-        if (openDrills > 0) {
-            return { planned: 0, open: 0 };
+        if (_adoptedLogDate !== today) {
+            _adoptedLogDate = today;
+            log(`PLAN: today's plan (${today}) already exists — adopting it (say "replan" to generate a new plan).`);
         }
-        // Current wave + vertical drills are all done -> fall through and plan the NEXT continuous wave!
-        log('PLAN: previous wave and vertical drills finished — planning next continuous wave.');
+        return { planned: 0, open: 0 };
     }
 
     if (!forced && Date.now() - _failAt < 10 * 60000) {

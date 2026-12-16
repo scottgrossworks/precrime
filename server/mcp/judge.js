@@ -43,8 +43,13 @@ function normDomain(url) {
         return GENERIC_HOSTS.has(h) ? '' : h;
     } catch (_) { return ''; }
 }
+function normTitle(s) {
+    const k = String(s || '').toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+    return k.length >= 6 ? k : '';
+}
 async function buildActedVetoSets() {
-    const emails = new Set(), orgs = new Set(), domains = new Set();
+    const emails = new Set(), orgs = new Set(), domains = new Set(), dismissedTitles = new Set();
     const addClient = (c) => {
         if (!c) return;
         if (c.email) emails.add(String(c.email).trim().toLowerCase());
@@ -66,16 +71,36 @@ async function buildActedVetoSets() {
         select: sel
     });
     for (const c of acted) addClient(c);
+    // Only actually shared/emailed bookings veto the client/org across the cycle.
+    // A single 'dismissed' booking (e.g. "LA Auto Show") vetoes duplicate copies of THAT
+    // dismissed event title, NOT the vendor/company for all future unrelated events (2026-12-16).
+    // Use action="ignore" (BLACKLIST.md) to permanently blacklist an entire org.
     const sharedRows = await prisma.booking.findMany({
         where: { shared: true },
-        select: { client: { select: sel } }
+        select: { title: true, sharedTo: true, client: { select: sel } }
     });
-    for (const r of sharedRows) addClient(r.client);
-    return { emails, orgs, domains };
+    for (const r of sharedRows) {
+        if (r.sharedTo === 'dismissed') {
+            const t = String(r.title || '');
+            if (t && !/\(seed\)/i.test(t) && !/^Re-engagement:/i.test(t)) {
+                const tk = normTitle(t);
+                if (tk) dismissedTitles.add(tk);
+            }
+        } else if (r.sharedTo !== 'bounced') {
+            addClient(r.client);
+        }
+    }
+    return { emails, orgs, domains, dismissedTitles };
 }
-// True when this client matches an acted-on org by email, company key, or website domain.
-function actedVetoHit(sets, client) {
-    if (!sets || !client) return false;
+// True when this lead matches a contacted/shared org (email, company key, or website domain)
+// OR its booking title matches a previously dismissed event (e.g. "LA Auto Show").
+function actedVetoHit(sets, client, booking) {
+    if (!sets) return false;
+    if (booking && booking.title && sets.dismissedTitles && sets.dismissedTitles.size) {
+        const tk = normTitle(booking.title);
+        if (tk && sets.dismissedTitles.has(tk)) return true;
+    }
+    if (!client) return false;
     const em = client.email ? String(client.email).trim().toLowerCase() : '';
     if (em && sets.emails.has(em)) return true;
     const key = normOrgKey(client.company || client.name);
@@ -142,8 +167,8 @@ async function judgeAffected({ clientIds, bookingIds, reason, writeStatus, intel
             const score = await computeBookingTargetScore(b.id);
             if (!score || !score.status) continue;
             let target = score.status;
-            if (target === 'hot' && actedVetoHit(actedSets, b.client)) {
-                target = 'cold';   // org already contacted/dismissed (email, name key, or domain)
+            if (target === 'hot' && actedVetoHit(actedSets, b.client, b)) {
+                target = 'cold';   // org already contacted/shared, or event title already dismissed
             }
             if (target !== b.status) {
                 if (writeStatus) {

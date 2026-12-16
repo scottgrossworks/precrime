@@ -36,18 +36,27 @@ literally. ONE tool call per message.
 - **Search smart:** Put specific Greater SoCal cities/counties (Los Angeles, Pasadena, Santa Monica,
   Burbank, Glendale, Long Beach, Thousand Oaks, Ventura, Anaheim, Irvine, Costa Mesa, Riverside, etc.)
   and the exact month + year (`"December 2026"`, `"January 2027"`, `"February 2027"`) in your queries.
-- **High-yield grounds:**
-  1. **Real event listings & calendars:** `site:eventbrite.com`, `site:patch.com`, chamber of commerce
-     calendars, school/ASB/PTA calendars, synagogue/church/nonprofit gala pages, mall/shopping-center
-     event pages, senior center monthly newsletters, corporate/industry association mixers.
+- **High-yield, CONTACTABLE grounds (prioritize pages where an organizer can actually be emailed):**
+  1. **Direct organizer websites & calendars (BEST):** hotel/resort holiday pages, chamber of commerce
+     calendars, school/ASB/PTA pages, synagogue/church/nonprofit event pages, shopping-center/mall
+     marketing pages, senior center monthly newsletters, corporate/association event pages. These
+     usually publish a real named coordinator, an `events@`/`activities@` email, or a direct org
+     domain whose `/contact` or `/about` page has one.
   2. **Logged-in social & professional pages (`browse` / `read_page`):** The seller's Chrome is logged
      into LinkedIn, Instagram, Facebook, and Nextdoor. Read promising event posts, organizer profiles,
      and company event announcements directly.
-  3. **Hosts hiring adjacent entertainment (`vp.adjacentVendors`):** Any organizer booking DJs, photo
+  3. **Ticket platforms (`eventbrite.com`, `allevents.in`, `tock`, `fever`) — ONLY when contactable:**
+     Skip anonymous nightlife promoters or consumer flyers that list no real organizing company
+     website, no named contact person, and no email (they waste 3 `DRILL_DOWN` hunts hitting dead ends).
+     Only keep a ticket-platform event if the listing names a real venue/org with its own website or
+     publishes an organizer contact/email.
+  4. **Hosts hiring adjacent entertainment (`vp.adjacentVendors`):** Any organizer booking DJs, photo
      booths, catering, or party rentals for a dated event in `vp.targetDates` is buying guest entertainment.
-- **Read promising hits:** Open pages whose snippet shows a real event or active organizer in Greater SoCal.
-  Extract: event title, exact date (and time if shown), venue/city/zip, organizer company, and any named
-  contact person or direct email printed on the page.
+- **Read promising hits + grab the email while you're there:** Open pages whose snippet shows a real event
+  or active organizer in Greater SoCal. Extract: event title, exact date (and time if shown), venue/city/zip,
+  organizer company, website, and any named contact person or direct email printed on the page. If the event
+  page sits on the organizer's own domain and doesn't print an email, spend 1 quick `web__read_page` on their
+  `/contact`, `/about`, or `/events` page before moving on.
 
 **An ask you cannot attribute yet** (e.g., a forum/group post asking for party entertainment with only a
 handle and no real person/org name yet): file it as a signal so `DRILL_DOWN` chases the poster:
@@ -63,7 +72,9 @@ Keep an event when ALL hold:
 - A guest-facing party, gala, mixer, fundraiser, school/PTA night, senior celebration, hotel/venue NYE party,
   or community/mall festival that fits `vp.audienceSegments` (not in `vp.notBuyer`, zero `vp.bannedTerms`) —
   **NEVER discard a real dated venue/org/ticketed event just because it isn't a private home party**,
-- Organized by a real named organization or person (never a ticket scalper or municipal street-permit stub).
+- Organized by a real named organization or person with a reachable path (direct email, named contact,
+  or real org website — skip anonymous consumer flyers, nightlife promoters with only a web form/IG handle,
+  ticket scalpers, and municipal street-permit stubs).
 
 ## Step 2 -- SAVE IMMEDIATELY AS YOU FIND EACH EVENT (max 6, NEVER hoard until the end)
 **SAVE-AS-YOU-GO RULE:** The moment you read a page confirming a real dated in-window SoCal event, call

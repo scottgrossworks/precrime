@@ -961,7 +961,7 @@ async function pipelineStatus(id, args) {
                     return 2;
                 };
                 const eligible = rows
-                    .filter(r => inArea(r) && !isBanned(r) && !actedVetoHit(actedSets, r.client))
+                    .filter(r => inArea(r) && !isBanned(r) && !actedVetoHit(actedSets, r.client, r))
                     .map(r => ({ ...r, _heat: heatRank(r), heatTag: r.status === 'hot' ? 'HOT' : 'READY' }))
                     .sort((a, b) =>
                         (a._heat - b._heat)

@@ -738,6 +738,10 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId, ca
                             ` (worker passed a stale/hallucinated id); rest of the patch still saved.`);
                     }
                 } else {
+                    if (!bookingData.title && !bookingData.startDate) {
+                        console.error(`[save] skipped blank new booking (no title or startDate) for client ${clientId}`);
+                        continue;
+                    }
                     // BANNED-TERM GATE (new bookings): an existing (allowed) client can
                     // still be handed a banned-category event by a scrape/drill worker.
                     // Skip creating it; the rest of the save persists.
