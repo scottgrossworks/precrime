@@ -252,30 +252,37 @@ async function gateSavedEmail(taskId, args) {
     return `EMAIL REFUSED: ${email} was not saved. It is not written in any search result, page or record this task read, so it is a guess. Save only an address you saw written out.`;
 }
 
-// RUN STATE, FIRST LINE OF THE STATUS REPORT (2026-12-11). The run stopped at its goal at 11:15
-// and the report kept listing queued tasks, so the user (and the chat model) believed it was
-// working for an hour. The first line now says, from the conductor itself, whether the run is
-// going, resting, paused or stopped, since when, and why.
-function runStateLine(c) {
+// RUN STATE, FIRST LINE OF THE STATUS REPORT.
+// Tells the user plainly what PRECRIME is doing right now (active workers, idle/done,
+// paused, or stopped) — never claims "RUNNING" when today's plan is finished and empty.
+function runStateLine(c, ctx) {
     const at = (ms) => hhmm(new Date(ms));
-    if (!c) return 'NOT RUNNING. Say "run the workflow" to start.';
+    const q = (ctx && ctx.realQueued) || 0;
+    const planDone = (ctx && ctx.planDone) || 0;
+    const planTotal = (ctx && ctx.planTotal) || 0;
+    if (!c) return 'NOT RUNNING — say "run the workflow" to start.';
     if (c.halted) return `STOPPED${c.haltedAt ? ' ' + at(c.haltedAt) : ''}: ${c.haltReason}. Fix that, then restart Goose.`;
     if (!c.armed) {
         if (c.stopReason) return `STOPPED ${at(c.stoppedAt)}: ${c.stopReason}. Say "run the workflow" to continue.`;
-        return 'NOT RUNNING: no workflow started since PRECRIME launched. Say "run the workflow" to start.';
+        return 'NOT RUNNING — say "run the workflow" to start.';
     }
-    const since = c.armedAt ? ` since ${at(c.armedAt)}` : '';
-    if (c.listOnly) return `RUNNING YOUR LIST${since}: ${c.running || 0} worker${c.running === 1 ? '' : 's'} at work; stops when the last area is done.`;
-    const goal = c.hotTarget > 0
-        ? `stops after ${c.hotTarget} new hot leed${c.hotTarget > 1 ? 'z' : ''} (${c.hotProduced || 0} so far)`
-        : 'runs until you say pause';
     if (c.resting && /^user pause/.test(c.restReason || '')) {
-        return `PAUSED until ${at(Date.now() + c.restRemainingSec * 1000)}. Say "resume" to go on now.`;
+        return `PAUSED until ${at(Date.now() + c.restRemainingSec * 1000)} — say "resume" to continue.`;
     }
     if (c.resting) {
-        return `RUNNING${since}, resting until ${at(Date.now() + c.restRemainingSec * 1000)} (${c.restReason}), then it goes on by itself; ${goal}.`;
+        return `RESTING until ${at(Date.now() + c.restRemainingSec * 1000)} (${c.restReason}) — resumes automatically.`;
     }
-    return `RUNNING${since}: ${c.running || 0} worker${c.running === 1 ? '' : 's'} at work; ${goal}.`;
+    const active = Array.isArray(c.workers) ? c.workers : [];
+    if (c.running > 0) {
+        const desc = active.map(w => `${w.type}${w.task ? ` (${String(w.task).slice(0, 38)})` : ''}${w.elapsedSec != null ? ` ${w.elapsedSec}s` : ''}`).join(' · ');
+        return `WORKING (${c.running} active): ${desc || 'running'}`;
+    }
+    if (c.listOnly) return `WORKING ON LIST: ${q} area(s) left.`;
+    if (q > 0) return `WORKING: ${q} task(s) queued, starting next worker...`;
+    if (planTotal > 0 && planDone >= planTotal) {
+        return `IDLE — today's plan finished (${planDone}/${planTotal} moves). Say "replan" for a new wave.`;
+    }
+    return 'IDLE — nothing queued. Say "replan" to run a new wave.';
 }
 
 async function handlePipeline(id, params) {
@@ -996,27 +1003,50 @@ async function pipelineStatus(id, args) {
 
     const pad = (s, n) => String(s == null ? '' : s).padEnd(n);
     const clip = (s, n) => { const v = String(s == null ? '' : s); return v.length > n ? v.slice(0, n - 1) + '…' : v; };
-    const factletLine = unprocessedFactlets == null
-        ? `${totalFactlets} total`
-        : `${totalFactlets} total  ·  ${unprocessedFactlets} unprocessed (of ${liveFactlets} live; discovery pauses at ${factletPause})`;
-    const weekAgo = new Date(Date.now() - 7 * 86400000);
-    const [openTasks, recentRealEvents, recentEmails, recentDrafts] = await Promise.all([
+    const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
+    const [openTasks, todayMoves, todayDrills, todayEvents, todayEmails, todaySpend] = await Promise.all([
         prisma.task.groupBy({ by: ['type', 'status'], where: { status: { in: ['ready', 'claimed'] } }, _count: { _all: true } }),
+        getTodayPlanMoveTasks().catch(() => []),
+        prisma.task.count({ where: { type: 'DRILL_DOWN', status: 'done', finishedAt: { gte: startOfToday } } }),
         prisma.booking.count({
             where: {
-                createdAt: { gte: weekAgo },
+                createdAt: { gte: startOfToday },
                 status: { not: 'booked' },
                 NOT: [{ title: { contains: '(seed)' } }, { title: { startsWith: 'Re-engagement:' } }]
             }
         }),
         prisma.client.count({
-            where: { createdAt: { gte: weekAgo }, email: { not: null }, NOT: { email: '' } }
+            where: { createdAt: { gte: startOfToday }, email: { not: null }, NOT: { email: '' } }
         }),
-        prisma.task.count({
-            where: { type: 'DRAFT_OUTREACH', status: 'done', finishedAt: { gte: weekAgo } }
-        })
+        require('./spend').daySpend(((RUNTIME_CONFIG || {}).llmModels || {}).hunter || ((RUNTIME_CONFIG || {}).llmModels || {}).worker).catch(() => null)
     ]);
-    const funnelLine = `FUNNEL (7d): ${recentRealEvents} real event(s) · ${recentEmails} new email(s) · ${unifiedCount} actionable (${hotTierCount} hot) · ${recentDrafts} drafted`;
+
+    const planTotal = todayMoves.length;
+    const planDone = todayMoves.filter(t => ['done', 'failed', 'cancelled'].includes(t.status)).length;
+    const planFailed = todayMoves.filter(t => ['failed', 'cancelled'].includes(t.status)).length;
+
+    // Exclude 0-token housekeeping ticks (SHOW_HOT_LEEDZ, BOUNCE_SWEEP) from "left to do" so idle looks idle.
+    const HOUSEKEEPING = new Set(['SHOW_HOT_LEEDZ', 'BOUNCE_SWEEP']);
+    const taskAgg = {};
+    let realQueued = 0;
+    for (const r of openTasks) {
+        if (HOUSEKEEPING.has(r.type)) continue;
+        const a = taskAgg[r.type] || (taskAgg[r.type] = { ready: 0, claimed: 0 });
+        a[r.status] += r._count._all;
+        realQueued += r._count._all;
+    }
+
+    const doneBits = [
+        planTotal ? `${planDone}/${planTotal} plan moves${planFailed ? ` (${planFailed} failed)` : ''}` : 'no plan yet',
+        `${todayDrills} drills`,
+        `${todayEvents} events`,
+        `${todayEmails} emails`,
+        ...(todaySpend && todaySpend.cost != null ? [`$${todaySpend.cost.toFixed(2)} spent`] : [])
+    ];
+    const leftText = Object.keys(taskAgg).length
+        ? Object.entries(taskAgg).map(([t, a]) => `${t} (${[a.claimed ? `${a.claimed} active` : '', a.ready ? `${a.ready} queued` : ''].filter(Boolean).join(', ')})`).join(' · ')
+        : '(none — say "replan" for a new wave)';
+
     const hotLines = displayedLeads.length
         ? displayedLeads.map((b, i) => {
             const who = (b.client && (b.client.name || b.client.company)) || 'Unknown';
@@ -1029,36 +1059,18 @@ async function pipelineStatus(id, args) {
               ? `\n  … rows ${displayedLeads.length + 1}-${unifiedCount} not shown (say "show all hot leedz")`
               : '')
         : '  (none yet)';
-    const taskAgg = {};
-    for (const r of openTasks) {
-        const a = taskAgg[r.type] || (taskAgg[r.type] = { ready: 0, claimed: 0 });
-        a[r.status] += r._count._all;
-    }
-    const unfinishedLines = Object.keys(taskAgg).length
-        ? Object.entries(taskAgg).map(([t, a]) => `  ${pad(t, 20)} ${a.ready} queued${a.claimed ? `, ${a.claimed} in flight` : ''}`).join('\n')
-        : '  (empty)';
 
     const report = [
-        runStateLine(conductorStatus()),
-        funnelLine,
+        runStateLine(conductorStatus(), { realQueued, planDone, planTotal }),
+        `DONE TODAY   ${doneBits.join('  ·  ')}`,
+        `LEFT TO DO   ${leftText}`,
         '',
         ...(await listJobLines()),
-        `HOT LEEDZ  ${unifiedCount}   <- ACT ON THESE   (say "draft outreach for rows 1-${Math.min(unifiedCount || 1, 15)}" or "draft outreach for all ready leedz")`,
+        `HOT LEEDZ  ${unifiedCount}${unifiedCount ? `   (say "draft outreach for rows 1-${Math.min(unifiedCount, 15)}" or "draft outreach for all ready leedz")` : ''}`,
         hotLines,
-        ...(needNameCount ? [`  + ${needNameCount} more waiting for the contact's first name (DRILL_DOWN finds it when the workflow runs)`] : []),
+        ...(needNameCount ? [`  + ${needNameCount} more waiting for contact's first name`] : []),
         '',
-        'LEEDZ PIPELINE',
-        `  live / workable    ${bookingsBrewing - brewingSeedStubs}`,
-        `  hot (judged)       ${hotTierCount}   (${bookingsHot} raw rows incl. any waiting/deduped)`,
-        `  cold / acted-on    ${bookingsCold}`,
-        `  placeholder stubs  ${brewingSeedStubs}   (client saved, no real event yet)`,
-        '',
-        `EVIDENCE  ${factletLine}${totalFactlets === 0 ? '   <<< ZERO -- nothing is feeding the pipeline' : ''}`,
-        `CLIENTS   ${totalClients}  ·  ${sent} already contacted`,
-        `ARCHIVE   ${bookingsBooked} past gigs imported from Square/Gmail/Calendar -- history, NOT pipeline`,
-        '',
-        'WORK QUEUE',
-        unfinishedLines
+        `DB  ${totalClients} clients (${sent} contacted)  ·  ${bookingsBrewing - brewingSeedStubs} brewing  ·  ${bookingsBooked} won archive`
     ].join('\n');
 
     // REPORT-ONLY mode (2026-08-06): report=true returns the pre-formatted text and
@@ -4345,7 +4357,7 @@ async function pipelineMarkBounced(id, args) {
         // the outreach candidate query until the drill finds a real one.
         await prisma.client.update({
             where: { id: c.id },
-            data: { email: null, contactGate: false, draftStatus: 'brewing', dossier }
+            data: { email: null, contactGate: false, draftStatus: 'brewing', sentAt: null, dossier }
         });
     }
     const ids = hits.map(c => c.id);
@@ -4746,6 +4758,11 @@ async function startMcpServer() {
                 'Access-Control-Allow-Headers': 'Content-Type, Mcp-Session-Id'
             });
             return res.end();
+        }
+
+        if (req.method === 'GET' && String(req.url || '').startsWith('/worker')) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            return res.end('<!doctype html><html><head><title>PRECRIME Background Browser</title></head><body style="font-family:system-ui,sans-serif;color:#555;padding:24px;margin:0;background:#fafafa"><p style="margin:0;font-size:13px">PRECRIME background browser — keep minimized.</p></body></html>');
         }
 
         if (req.method !== 'POST') {

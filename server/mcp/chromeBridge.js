@@ -21,7 +21,13 @@ const MAX_TEXT_CHARS = 9000;   // lean: cap page text like tavily_lean does
 // every few seconds. PRECRIME now keeps ONE dedicated 420x300 worker window anchored by
 // ANCHOR_URL, parks its restore position in the upper-right corner and minimizes it
 // (SW_SHOWMINNOACTIVE, zero focus steal), and opens/closes background tabs inside it.
-const ANCHOR_URL = 'https://example.com/?precrime_worker=1';
+const MCP_PORT = (() => {
+    try { return Number(process.env.PRECRIME_PORT) || (require('./runtime').PRECRIME_CONFIG.workers && require('./runtime').PRECRIME_CONFIG.workers.port) || 5179; }
+    catch (_) { return 5179; }
+})();
+// Use `localhost` (not `127.0.0.1`): mcp-chrome's chrome_navigate builds a match pattern
+// with `www.` + hostname, which Chrome rejects for numeric IPv4 addresses (`www.127.0.0.1`).
+const ANCHOR_URL = `http://localhost:${MCP_PORT}/worker?precrime_worker=1`;
 const WORKER_WIN_WIDTH = 420;
 const WORKER_WIN_HEIGHT = 300;
 let _workerWindowId = null;
@@ -118,7 +124,7 @@ async function _parkAndMinimizeHwnd(hwnd) {
 
 async function _parkWorkerWindowByTitle() {
     const wins = await _listChromeHwnds();
-    const hit = wins.find(w => /Example Domain|precrime_worker/i.test(w.title || ''));
+    const hit = wins.find(w => /PRECRIME Background Browser|precrime_worker|Example Domain/i.test(w.title || ''));
     if (hit && !hit.iconic) await _parkAndMinimizeHwnd(hit.hwnd);
 }
 
@@ -243,7 +249,7 @@ async function _ensureWorkerWindow(sid, navTo) {
 
     const afterWins = await _listChromeHwnds();
     const created = afterWins.find(w => !beforeSet.has(w.hwnd))
-        || afterWins.find(w => /Example Domain|precrime_worker/i.test(w.title || ''));
+        || afterWins.find(w => /PRECRIME Background Browser|precrime_worker|Example Domain/i.test(w.title || ''));
     if (created) await _parkAndMinimizeHwnd(created.hwnd);
     return _workerWindowId;
 }
@@ -334,10 +340,50 @@ let _activeSid = null;
 async function releaseBridge() {
     const sid = _activeSid;
     _activeSid = null;
-    if (!sid) return;
+    if (sid) {
+        try {
+            await fetch(BRIDGE_URL, { method: 'DELETE', headers: { 'mcp-session-id': sid }, signal: AbortSignal.timeout(2000) });
+        } catch (_) { /* best effort */ }
+    }
+    // Close our dedicated background anchor tab/window on shutdown so it doesn't linger in Chrome.
+    if (!_anchorTabId && !_workerWindowId) return;
+    let closeSid = null;
     try {
-        await fetch(BRIDGE_URL, { method: 'DELETE', headers: { 'mcp-session-id': sid }, signal: AbortSignal.timeout(2000) });
-    } catch (_) { /* best effort */ }
+        const init = await bridgePost(null, {
+            jsonrpc: '2.0', id: 95, method: 'initialize',
+            params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'precrime-shutdown', version: '1.0' } }
+        });
+        closeSid = init.sessionId;
+        if (closeSid) {
+            await bridgePost(closeSid, { jsonrpc: '2.0', method: 'notifications/initialized' });
+            const wtRes = await bridgePost(closeSid, {
+                jsonrpc: '2.0', id: 96, method: 'tools/call',
+                params: { name: 'get_windows_and_tabs', arguments: {} }
+            });
+            const wt = JSON.parse(toolText(wtRes.json) || '{}');
+            const toClose = [];
+            for (const w of (wt.windows || [])) {
+                const tabs = w.tabs || [];
+                const hasAnchor = tabs.some(t => String(t.url || '').includes('precrime_worker=1') || (w.windowId && w.windowId === _workerWindowId));
+                if (hasAnchor) {
+                    for (const t of tabs) if (t.tabId) toClose.push(t.tabId);
+                }
+            }
+            if (!toClose.length && _anchorTabId) toClose.push(_anchorTabId);
+            if (toClose.length) {
+                await bridgePost(closeSid, {
+                    jsonrpc: '2.0', id: 97, method: 'tools/call',
+                    params: { name: 'chrome_close_tabs', arguments: { tabIds: toClose } }
+                });
+            }
+        }
+    } catch (_) { /* best effort */ } finally {
+        _workerWindowId = null;
+        _anchorTabId = null;
+        if (closeSid) {
+            try { await fetch(BRIDGE_URL, { method: 'DELETE', headers: { 'mcp-session-id': closeSid }, signal: AbortSignal.timeout(1500) }); } catch (_) {}
+        }
+    }
 }
 
 // Pacing wrapper: cooldown check -> jittered same-domain gap -> fetch -> block scan.

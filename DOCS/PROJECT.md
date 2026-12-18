@@ -1,6 +1,6 @@
 # PRECRIME — Project, Ontology & Architecture
 
-*Updated 2026-12-16 and verified against live code (`TDS/precrime` / `PRECRIME`). Where this file and the code disagree, the code wins — fix this file.*
+*Updated 2026-12-17 and verified against live code (`TDS/precrime` / `PRECRIME`). Where this file and the code disagree, the code wins — fix this file.*
 
 ---
 
@@ -36,7 +36,8 @@ PRECRIME is an autonomous predictive lead-generation and outreach engine. All bu
   - **Email-first dedup (`saveClient.js`):** Matching by normalized email precedes name/company lookup, preventing duplicate client rows.
   - **Contact salutation (`classification.js`):** Shared `firstNameFromEmail()` and `isDeptEmailAddress()` infer clear first names from personal addresses (`Beatriz.Barnett@` -> `Beatriz`, `ingrid@` -> `Ingrid`) and allow verified department inboxes (`events@`, `activities@`, `director@`), while opaque personal handles (`nnguyen@`) stay flagged `client_name_not_person` for `DRILL_DOWN`.
 - **Booking** — A dated event attached to a `Client` (`title`, `startDate`, `startTime`, `location`, `zip`, `sourceUrl`, `notes`, `status`, `shared*`).
-  - **Same-day consolidation (`saveClient.js`):** Saving a second event for the same client on the same `YYYY-MM-DD` merges into the existing booking instead of spawning duplicates.
+  - **Same-day consolidation & blank guard (`saveClient.js`):** Saving a second event for the same client on the same `YYYY-MM-DD` merges into the existing booking instead of spawning duplicates. New bookings with neither `title` nor `startDate` are skipped.
+  - **Dismiss vs. ignore (`judge.js`):** Dismissing a booking (`sharedTo: 'dismissed'`) vetoes duplicate copies of *that* dismissed event title (e.g. `"LA Auto Show"`), never the vendor/domain for unrelated future events. Use `"ignore <name>"` (`BLACKLIST.md`) to permanently blacklist an entire org.
   - `status='booked'` is historical paid gig archive — never demoted or swept.
 - **Factlet** — Pure external harvested evidence ("water") with source URL and date. Planner moves are NOT stored in `Factlet`; `Factlet` is evidence only. `APPLY_FACTLET` attaches a factlet only when `namesClient` verifies the text actually names the client (company, full name, website host, or non-freemail domain).
 - **Task** — One unit of work (`type`, `targetId`, `input`, `status`, `output`, `error`) in the conductor queue.
@@ -86,14 +87,14 @@ Web layer: tools/web_mcp.py (extension `web`) -> :5179 -> Chrome bridge :12306 (
 Gmail token: INVOICER mcp_gmail.js --standalone on :7000 (per-account OAuth token, draft-only)
 ```
 
-### Continuous Wave Planner (`DailyPlanner.js`)
+### Daily Strategist (`DailyPlanner.js`)
 Replaces the retired `ReasonGenerator` + `ReasonPlanner` pair:
-1. Makes **one** strategic LLM call (`llm.models.reason`, `server/mcp/reasons/REASON_PROMPT.json`) reading `VALUE_PROP.md`, calendar/TARGET DATES, past booked gigs in those months, and recent hunt/drill outcomes.
-2. Writes `logs/planner_<M>-<D>-<YYYY>.md` (season, brainstorm, calendar, strategy, moves, and live spend/result log).
-3. Enqueues tasks directly:
+1. Checks if today's plan (`plan:YYYY-MM-DD` tasks in SQLite or `## HH:MM -- today's plan` in `logs/planner_<date>.md`) has already been written. If so, adopts it without re-calling Opus; type **`"replan"`** anytime to force a fresh wave.
+2. Makes **one** strategic LLM call (`llm.models.reason`, `server/mcp/reasons/REASON_PROMPT.json`) reading `VALUE_PROP.md`, calendar/TARGET DATES, past booked gigs in those months, and recent hunt/drill outcomes.
+3. Writes `logs/planner_<M>-<D>-<YYYY>.md` (season, brainstorm, calendar, strategy, moves, and live spend/result log).
+4. Enqueues tasks directly:
    - `REBOOK` (`enqueueLIFO`) — scans past paid gigs ($100+) whose anniversary falls inside `TARGET DATES` and haven't been emailed this cycle.
    - `EVENT_HUNT` (`web` moves), `LAST_30_DAYS` (`fire` moves), `MINE_REASON` (`seasonal`/`trajectory`/`referral` moves) (`enqueueFIFO`, full move context in `task.input`).
-4. Runs **continuous waves**: once a wave and its vertical `DRILL_DOWN`s complete, `DailyPlanner` plans the next wave informed by what just succeeded or ran dry, running until the user says `pause`/`shutdown` (or hits an explicit `targetHot > 0` goal). `"replan"` triggers an immediate new wave on command.
 5. Legacy passive scraping stages (`FIND_CLIENT_SOURCES`, `ENRICH_CLIENT`, `SCRAPE_SOURCE`, `DISCOVER_SOURCES`) and `DRILL_CONTAINER` are disabled by default (`tasks.enableLegacyScrapeFallback: false`).
 
 ### Queue Primitives & Vertical-Over-Horizontal Execution
@@ -106,14 +107,14 @@ Replaces the retired `ReasonGenerator` + `ReasonPlanner` pair:
 `server/mcp/workerManifest.js` is the single source of truth for worker capabilities, extensions, actions, turn/search caps, and model keys:
 - **In-process Node `APPLETS` (`mcp_server.js`):** `REBOOK` (`RebookWorker.js`), `DRAFT_OUTREACH` (`DraftOutreachWorker.js`), `JUDGE_AFFECTED`, `APPLY_FACTLET`, `BOUNCE_SWEEP`, `LAST_30_DAYS`, `SHOW_HOT_LEEDZ`, `FIND_CLIENT_SOURCES`, `ENRICH_CLIENT`. Zero subprocess startup overhead.
 - **Multi-turn Goose subprocesses:**
-  - `EVENT_HUNT` (`skills/event-hunt.md`, `model: hunter`, `maxTurns: 30`, `maxSearches: 16`) — searches open web + logged-in Chrome for dated in-window events, saves as it goes (target 4–6 real events per move).
+  - `EVENT_HUNT` (`skills/event-hunt.md`, `model: hunter`, `maxTurns: 30`, `maxSearches: 16`) — searches open web + logged-in Chrome for dated in-window events, prioritizing contactable org/venue/calendar pages over anonymous consumer flyers, saving as it goes (target 4–6 real events per move).
   - `DRILL_DOWN` (`skills/drill-down.md`, `model: hunter`, `maxTurns: 20`, `maxSearches: 10`) — fills missing contact name, direct email, venue, or dossier.
   - `MINE_REASON` (`skills/mine-reason.md`, no web tools, `maxTurns: 20`) — mines existing client history for repeat buyers.
   - `LIST_RESEARCH` (`skills/list-research.md`, `model: research`, `maxTurns: 60`, `maxSearches: 35`) — interactive special-project list builder (`pipeline research_list`): splits the service area into city/neighborhood tasks (plus `PAST CLIENTS` first), runs 1 worker at a time in the background, streams deduplicated rows directly to the target `.md` file via `pipeline list_row`, and saves each find as a `Client`. Survives restarts.
 
 ### Chrome Bridge & Web Hygiene (`chromeBridge.js`, `urlLedger.js`, `spend.js`)
 - All `web_search` (DuckDuckGo HTML) and `read_page` / `browse` calls go through `tools/web_mcp.py` -> `:5179` -> Chrome bridge `:12306` on one serialized queue with per-domain pacing (`browsePacingMs: 30000`, ±30% jitter) and a 45-minute bot-block cooldown.
-- Chrome fetches reuse **one persistent minimized anchor window** positioned in the upper-right corner (`420x300`, `SW_SHOWMINNOACTIVE`), opening and closing background tabs inside it without stealing focus or flashing windows mid-screen.
+- Chrome fetches reuse **one persistent minimized anchor window** (`http://localhost:5179/worker?precrime_worker=1`, served locally by `mcp_server.js` — `localhost`, not `127.0.0.1`, to satisfy `mcp-chrome` match patterns) positioned in the upper-right corner (`420x300`, `SW_SHOWMINNOACTIVE`), opening and closing background tabs inside it without stealing focus, and auto-closing the anchor window on shutdown.
 - `urlLedger.js` blocks banned/competitor/out-of-area/already-read URLs before fetch.
 - **Seen-email gate (`spend.js`):** Goose workers may only save email addresses that actually appeared in search results, read pages, DB records, or task input — hallucinated addresses are stripped.
 
@@ -121,7 +122,7 @@ Replaces the retired `ReasonGenerator` + `ReasonPlanner` pair:
 
 ## 4. Interactive CRM & Outreach Drafting
 
-- **Row resolution:** `status` (`HOT LEEDZ`) and `precrime__find` return server-numbered tables (`LAST_ROWS.ids`), scoped separately from worker sessions (`?scope=<taskType>`) so background workers never scramble user row numbers.
+- **Compact `status` & row resolution:** `status` prints live state (`WORKING` with active worker names/elapsed times, or `IDLE` once today's plan is done), `DONE TODAY` (moves, drills, events, emails, spend), `LEFT TO DO` (excluding 0-token housekeeping ticks), `HOT LEEDZ` (server-numbered `LAST_ROWS.ids`), and a 1-line `DB` footer. Worker sessions connect with `?scope=<taskType>` so background work never scrambles user row numbers.
 - **Drafting:**
   - `"draft outreach for all ready leedz"` -> `pipeline enqueue type=DRAFT_OUTREACH allReady=true` (pulls directly from live actionable `HOT LEEDZ`).
   - `"draft rows 1-5"` or `"draft outreach for <bookingId>"` -> synchronous `DraftOutreachWorker.js`.
@@ -133,7 +134,7 @@ Replaces the retired `ReasonGenerator` + `ReasonPlanner` pair:
 - **Contact hygiene:**
   - **One email per cycle (`followUp.recontactAfterDays: 300`):** Before drafting, checks client `sentAt`, sibling rows with the same email, and Gmail Sent across every connected account on `:7000` (syncing hand-sent emails back into `sentAt`).
   - **Gmail draft-only:** Writes only to the `VALUE_PROP.md` `Email:` account (`GET /token?account=<email>`). Never sends unless `PRECRIME_GMAIL_ALLOW_SEND=1` (unset in all launchers).
-  - **Bounce sweep:** Reads all connected mailboxes on `:7000` and clears bounced addresses.
+  - **Bounce sweep (`bounceSweep.js` + `pipelineMarkBounced`):** Reads all connected mailboxes on `:7000` (catching standard DSN bounces and plain-text `"has been blocked"` notices), clears `email`, resets `draftStatus: 'brewing'` and `sentAt: null`, logs the bounce to `dossier`, and queues a `DRILL_DOWN` for a replacement contact.
   - **Ignore / Dismiss:** `"ignore <name>"` appends to `DOCS/BLACKLIST.md` and cools all matching bookings; `"skip <bookingId>"` dismisses one booking.
 
 ---
