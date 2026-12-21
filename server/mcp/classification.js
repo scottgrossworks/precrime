@@ -217,6 +217,8 @@ function classify(client, booking, opts) {
     const defaultTrade = o.defaultTrade || '';    // VALUE_PROP trade, for outreach inference
 
     // ---- COLD: nothing to judge ----
+    // Exhausted 3 email-recovery attempts after hard bounce -> deprecated until manually updated.
+    if (client && client.draftStatus === 'bounced_dead') return cold('bounced_dead');
     // Acted upon -> recycle to cold (can warm again next cycle).
     if (booking && (booking.shared || booking.sharedAt || booking.leedId)) return cold('acted_on_shared');
     if (contactedRecently(client, now, o.recontactAfterDays)) return cold('acted_on_outreach');
@@ -472,6 +474,7 @@ function classifyClientAccountBased(client, opts) {
     const now = typeof o.now === 'number' ? o.now : Date.now();
     const prefixes = o.genericEmailPrefixes || [];
     if (!client) return cold('no_client');
+    if (client.draftStatus === 'bounced_dead') return cold('bounced_dead');
     if (contactedRecently(client, now, o.recontactAfterDays)) return cold('acted_on_outreach');
     if (Array.isArray(o.bannedTerms) && o.bannedTerms.length) {
         const hay = banText(`${client.name || ''} ${client.company || ''} ${client.segment || ''}`);
@@ -493,5 +496,15 @@ function classifyClientAccountBased(client, opts) {
     return { state: 'brewing', missing };
 }
 
+function bouncedEmailsInDossier(dossier) {
+    const out = new Set();
+    const re = /\[PERMANENT\]\s*BOUNCED:\s*([^\s<>()]+@[^\s<>()]+)/gi;
+    let m;
+    while ((m = re.exec(String(dossier || ''))) !== null) {
+        out.add(m[1].trim().toLowerCase().replace(/[.,;>]+$/, ''));
+    }
+    return [...out];
+}
+
 module.exports = { contactedRecently, isPredictedBooking, banText, bookingZip, classify, classifyClientAccountBased, isGenericEmail, isOrgName, firstNameFromEmail, isDeptEmailAddress, classifyEventClass, eventClassRank,
-    statesForZipPrefixes, detectTextStates };   // reused by the source admission gate (sourceQueue.js)
+    statesForZipPrefixes, detectTextStates, bouncedEmailsInDossier };   // reused by the source admission gate (sourceQueue.js) & bounce recovery

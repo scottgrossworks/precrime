@@ -1,6 +1,6 @@
 # PRECRIME — Project, Ontology & Architecture
 
-*Updated 2026-12-17 and verified against live code (`TDS/precrime` / `PRECRIME`). Where this file and the code disagree, the code wins — fix this file.*
+*Updated 2026-12-18 and verified against live code (`TDS/precrime` / `PRECRIME`). Where this file and the code disagree, the code wins — fix this file.*
 
 ---
 
@@ -21,7 +21,7 @@ PRECRIME is an autonomous predictive lead-generation and outreach engine. All bu
 
 **Mine first, discover second.** Past paying clients from Square/Gmail/Calendar history come before cold web hunts.
 
-**Agentic judgment, procedural choke points.** LLMs decide relevance, brainstorm moves, hunt pages, and write emails. Code enforces every hard invariant: deduplication, service area, `TARGET DATES`, banned terms, competitors, self-exclusion, seen-email verification, Gmail draft-only, and 300-day recontact limits.
+**Agentic judgment, procedural choke points.** LLMs decide relevance, brainstorm moves, hunt pages, and write emails. Code enforces every hard invariant: deduplication, service area, `TARGET DATES`, banned terms, competitors, self-exclusion, seen-email verification, Gmail draft-only, and configurable per-cycle recontact limits (`recontactAfterDays: 45`).
 
 **Portable, no vendor lock-in.** Any CLI orchestrator (Goose today) and any OpenRouter model. Never bind to a single vendor SDK.
 
@@ -88,9 +88,12 @@ Gmail token: INVOICER mcp_gmail.js --standalone on :7000 (per-account OAuth toke
 ```
 
 ### Daily Strategist (`DailyPlanner.js`)
-Replaces the retired `ReasonGenerator` + `ReasonPlanner` pair:
-1. Checks if today's plan (`plan:YYYY-MM-DD` tasks in SQLite or `## HH:MM -- today's plan` in `logs/planner_<date>.md`) has already been written. If so, adopts it without re-calling Opus; type **`"replan"`** anytime to force a fresh wave.
-2. Makes **one** strategic LLM call (`llm.models.reason`, `server/mcp/reasons/REASON_PROMPT.json`) reading `VALUE_PROP.md`, calendar/TARGET DATES, past booked gigs in those months, and recent hunt/drill outcomes.
+Replaces the retired `ReasonGenerator` + `ReasonPlanner` pair with an **uncapped, continuous wave planner** designed for unattended runs on budget OpenRouter models without frontier babysitting:
+1. **No move-count cap (`REASON_PROMPT.json`):** The planner is never forced into an arbitrary fixed quota or truncated by `movesPerDay` — it emits **every** genuinely strong, distinct move warranted by `VALUE_PROP.md`, calendar/TARGET DATES, multi-year seasonal gig history (`lastYearBook`), and recent hunt outcomes (more during peak holiday windows, fewer on quiet weeks).
+2. **Tiered continuous waves:**
+   - **First plan of the day (or explicit `"replan"`):** Runs once on `llm.models.reason` (`anthropic/claude-opus-5.5`, 14k max tokens). `"replan"` uses `user-replan`, immediately arming the conductor and starting the new wave.
+   - **Mid-wave restart / open drills:** Adopts any open `PlanMove` tasks or open vertical `DRILL_DOWN`s from today without re-calling the planner.
+   - **Wave complete -> auto-continue:** Once every move in the wave and all its vertical `DRILL_DOWN`s finish, `DailyPlanner` automatically plans the next continuous wave on `llm.models.hunter` (`anthropic/claude-haiku-5.5`, reading recent results to avoid dry holes) and keeps running until you say `pause` / `quit` (or hit an explicit `targetHot > 0`).
 3. Writes `logs/planner_<M>-<D>-<YYYY>.md` (season, brainstorm, calendar, strategy, moves, and live spend/result log).
 4. Enqueues tasks directly:
    - `REBOOK` (`enqueueLIFO`) — scans past paid gigs ($100+) whose anniversary falls inside `TARGET DATES` and haven't been emailed this cycle.
@@ -132,7 +135,7 @@ Replaces the retired `ReasonGenerator` + `ReasonPlanner` pair:
   - Model writes a 40–90 word tailored body and subject using real history/event facts and `VALUE_PROP.md` voice samples (never fixed copy-paste templates).
   - Code fact-checks names, years, forbidden phrases, word count, and hidden Unicode, and **hard-blocks any `BLOCKED:` / `SKIP:` / `REFUSED:` model output** from ever entering Gmail Drafts or marking a client contacted.
 - **Contact hygiene:**
-  - **One email per cycle (`followUp.recontactAfterDays: 300`):** Before drafting, checks client `sentAt`, sibling rows with the same email, and Gmail Sent across every connected account on `:7000` (syncing hand-sent emails back into `sentAt`).
+  - **One email per cycle (`followUp.recontactAfterDays: 45`):** Before drafting, checks client `sentAt`, sibling rows with the same email, and Gmail Sent across every connected account on `:7000` (syncing hand-sent emails back into `sentAt`). Pass `force: true` in interactive mode to override immediately on demand.
   - **Gmail draft-only:** Writes only to the `VALUE_PROP.md` `Email:` account (`GET /token?account=<email>`). Never sends unless `PRECRIME_GMAIL_ALLOW_SEND=1` (unset in all launchers).
   - **Bounce sweep (`bounceSweep.js` + `pipelineMarkBounced`):** Reads all connected mailboxes on `:7000` (catching standard DSN bounces and plain-text `"has been blocked"` notices), clears `email`, resets `draftStatus: 'brewing'` and `sentAt: null`, logs the bounce to `dossier`, and queues a `DRILL_DOWN` for a replacement contact.
   - **Ignore / Dismiss:** `"ignore <name>"` appends to `DOCS/BLACKLIST.md` and cools all matching bookings; `"skip <bookingId>"` dismisses one booking.
@@ -144,8 +147,8 @@ Replaces the retired `ReasonGenerator` + `ReasonPlanner` pair:
 | Role | Model | Purpose |
 |---|---|---|
 | `model` (chat) | `anthropic/claude-haiku-5.5` | Interactive Goose session |
-| `reason` | `anthropic/claude-opus-5.5` | `DailyPlanner` strategic wave planning |
-| `hunter` | `anthropic/claude-haiku-5.5` | `EVENT_HUNT` & `DRILL_DOWN` workers |
+| `reason` | `anthropic/claude-opus-5.5` | `DailyPlanner` first plan of the day / explicit `replan` |
+| `hunter` | `anthropic/claude-haiku-5.5` | `EVENT_HUNT`, `DRILL_DOWN`, and continuous follow-up waves |
 | `research` | `anthropic/claude-haiku-5.5` | `LIST_RESEARCH` background list workers |
 | `draft` | `anthropic/claude-haiku-5.5` | `DraftOutreachWorker` (high reasoning effort) |
 | `judge`, `gate`, `apply`, `last30days` | `deepseek/deepseek-v4.1-flash` | High-volume classification, factlet matching, fire scans |

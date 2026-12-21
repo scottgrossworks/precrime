@@ -1,9 +1,9 @@
 # PRECRIME — Open TODOs
 
-*Current snapshot as of 2026-12-17. Superseded Dec 13 backlog archived at `DOCS/TMP/TODO_2026-12-13.md`.*
+*Current snapshot as of 2026-12-18. Superseded Dec 13 backlog archived at `DOCS/TMP/TODO_2026-12-13.md`.*
 
 ## Near-Term Verification
-- **Verify live `goose.bat` run after restart:** confirm `http://localhost:5179/worker?precrime_worker=1` anchor window stays minimized, closes cleanly on `quit`, and `status` shows `WORKING` -> `IDLE` + `DONE TODAY` / `LEFT TO DO` accurately.
+- **Verify live `goose.bat` overnight run:** confirm uncapped `DailyPlanner` waves auto-continue on `hunter` without stalling, `http://localhost:5179/worker?precrime_worker=1` stays minimized and closes on `quit`, and `status` shows `WORKING` + `DONE TODAY` / `LEFT TO DO` accurately.
 - **Verify bounced-contact redrill flow:** confirm clients cleared by `BOUNCE_SWEEP` (now resetting `sentAt: null`) re-promote and draft cleanly once `DRILL_DOWN` finds a replacement email.
 - **Monitor `EVENT_HUNT` contactability yield:** measure email-hit rate after prioritizing direct org/venue/calendar pages over anonymous Eventbrite/AllEvents flyers; tune `skills/event-hunt.md` or `skills/drill-down.md` if `DRILL_DOWN` hit rate stays low.
 

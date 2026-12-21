@@ -21,7 +21,7 @@ const API = 'https://gmail.googleapis.com/gmail/v1/users/me';
 
 function followUpConfig() {
     const f = (PRECRIME_CONFIG && PRECRIME_CONFIG.followUp) || {};
-    return { recontactAfterDays: Number(f.recontactAfterDays) > 0 ? Number(f.recontactAfterDays) : 300 };
+    return { recontactAfterDays: Number(f.recontactAfterDays) > 0 ? Number(f.recontactAfterDays) : 45 };
 }
 
 async function _gm(path, token) {

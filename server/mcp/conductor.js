@@ -416,10 +416,14 @@ async function conductorLoop(cfg, hooks) {
     // discovery on its own. The conductor never plans itself; replan is injected
     // by mcp_server.js so conductor.js stays orchestrator-agnostic.
     const replan = (hooks && typeof hooks.replan === 'function') ? hooks.replan : null;
+    const bounceSweep = (hooks && typeof hooks.bounceSweep === 'function') ? hooks.bounceSweep : null;
     // In-process executor for JUDGE_AFFECTED / SHOW_HOT_LEEDZ (the hot-leedz path).
     // These have no spawned worker; the conductor runs them via this injected hook.
     const runInProcess = (hooks && typeof hooks.runInProcess === 'function') ? hooks.runInProcess : null;
     const idleReplanCooldownMs = Number.isFinite(w.idleReplanCooldownMs) ? w.idleReplanCooldownMs : 30000;
+    const bouncePollCooldownMs = Number.isFinite(w.bouncePollCooldownMs) ? w.bouncePollCooldownMs : 300000;
+    let lastBounceSweepAt = 0;
+    let bounceInFlight = false;
 
     // taskId -> { proc, killTimer }
     const active = new Map();
@@ -523,6 +527,20 @@ async function conductorLoop(cfg, hooks) {
     console.error('[conductor] DORMANT — waiting for RUN_WORKFLOW (plan_tasks) before claiming/dispatching');
 
     while (true) {
+        // Automatic Gmail bounce poll (0 LLM tokens): runs once at startup and every 5 min
+        // thereafter — both while dormant (right after you send drafts) and mid-wave.
+        if (bounceSweep && !bounceInFlight && (Date.now() - lastBounceSweepAt >= bouncePollCooldownMs)) {
+            bounceInFlight = true;
+            lastBounceSweepAt = Date.now();
+            Promise.resolve()
+                .then(() => bounceSweep())
+                .then((r) => {
+                    if (r && r.flagged > 0) console.error(`[conductor] auto ${r.summary}`);
+                })
+                .catch((e) => console.error('[conductor] auto bounce sweep error:', e.message))
+                .finally(() => { bounceInFlight = false; });
+        }
+
         // Max-priority LIFO Applets (e.g. user-ordered REBOOK, DRAFT_OUTREACH, BOUNCE_SWEEP)
         // execute IMMEDIATELY even while the background workflow is dormant, resting, or listOnly.
         const drainInproc = async (lifoOnly) => {

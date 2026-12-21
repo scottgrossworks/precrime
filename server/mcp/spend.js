@@ -99,25 +99,66 @@ async function taskCost(type, taskId, model) {
     return pr ? s.input * pr.p + s.output * pr.c : null;
 }
 
-// Every PRECRIME worker session since local midnight: { sessions, tokens, cost }.
-async function daySpend(model) {
-    if (!fs.existsSync(SESSIONS_DB)) return null;
-    let db;
+let _orSpendCache = null;
+let _orSpendAt = 0;
+let _orStartRemaining = null;
+async function openRouterDaySpend() {
+    const key = process.env.OPENROUTER_API_KEY;
+    if (!key) return null;
+    if (_orSpendCache && Date.now() - _orSpendAt < 30000) return _orSpendCache;
     try {
-        const { DatabaseSync } = require('node:sqlite');
-        db = new DatabaseSync(SESSIONS_DB, { readOnly: true });
-        const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
-        const since = midnight.toISOString().replace('T', ' ').slice(0, 19);   // stored as UTC text
-        const r = db.prepare("SELECT count(*) n, sum(accumulated_input_tokens) i, sum(accumulated_output_tokens) o, sum(accumulated_cost) c FROM sessions WHERE name LIKE 'precrime-%' AND created_at >= ?").get(since);
-        const input = Number(r.i) || 0, output = Number(r.o) || 0;
-        let cost = r.c == null ? null : Number(r.c);
-        if (cost == null || cost === 0) { const pr = await priceOf(model); cost = pr ? input * pr.p + output * pr.c : null; }
-        return { sessions: Number(r.n) || 0, tokens: input + output, cost };
-    } catch (_) {
-        return null;
-    } finally {
-        try { if (db) db.close(); } catch (_) {}
-    }
+        const r = await fetch('https://openrouter.ai/api/v1/key', {
+            headers: { Authorization: `Bearer ${key}` },
+            signal: AbortSignal.timeout(5000)
+        });
+        if (!r.ok) return _orSpendCache;
+        const j = await r.json();
+        const d = j && j.data;
+        if (d && (Number.isFinite(Number(d.usage_daily)) || Number.isFinite(Number(d.limit_remaining)))) {
+            const remaining = Number.isFinite(Number(d.limit_remaining)) ? Number(d.limit_remaining) : null;
+            if (_orStartRemaining == null && remaining != null) _orStartRemaining = remaining;
+            const sessionDelta = (_orStartRemaining != null && remaining != null) ? Math.max(0, _orStartRemaining - remaining) : 0;
+            _orSpendCache = {
+                cost: Math.max(Number(d.usage_daily) || 0, sessionDelta),
+                remaining
+            };
+            _orSpendAt = Date.now();
+        }
+    } catch (_) {}
+    return _orSpendCache;
 }
 
-module.exports = { countSearch, searchesOf, forget, emailsIn, noteSeen, sawEmail, sessionSpend, spendLine, taskCost, daySpend };
+// Every PRECRIME worker session since local midnight: { sessions, tokens, cost, remaining }.
+// Merges goose sessions.db with OpenRouter's live usage_daily + session balance delta so
+// status reflects real dollars spent even across UTC midnight or when sessions.db is unlogged.
+async function daySpend(model) {
+    let sessions = 0, input = 0, output = 0, cost = null;
+    if (fs.existsSync(SESSIONS_DB)) {
+        let db;
+        try {
+            const { DatabaseSync } = require('node:sqlite');
+            db = new DatabaseSync(SESSIONS_DB, { readOnly: true });
+            const midnight = new Date(); midnight.setHours(0, 0, 0, 0);
+            const since = midnight.toISOString().replace('T', ' ').slice(0, 19);   // stored as UTC text
+            const r = db.prepare("SELECT count(*) n, sum(accumulated_input_tokens) i, sum(accumulated_output_tokens) o, sum(accumulated_cost) c FROM sessions WHERE name LIKE 'precrime-%' AND created_at >= ?").get(since);
+            sessions = Number(r.n) || 0;
+            input = Number(r.i) || 0;
+            output = Number(r.o) || 0;
+            cost = r.c == null ? null : Number(r.c);
+            if ((cost == null || cost === 0) && (input + output) > 0) {
+                const pr = await priceOf(model);
+                if (pr) cost = input * pr.p + output * pr.c;
+            }
+        } catch (_) {
+        } finally {
+            try { if (db) db.close(); } catch (_) {}
+        }
+    }
+    const orSpend = await openRouterDaySpend();
+    if (orSpend) {
+        cost = Math.max(cost || 0, orSpend.cost || 0);
+    }
+    return { sessions, tokens: input + output, cost, remaining: orSpend ? orSpend.remaining : null };
+}
+
+module.exports = { countSearch, searchesOf, forget, emailsIn, noteSeen, sawEmail, sessionSpend, spendLine, taskCost, daySpend, openRouterDaySpend };

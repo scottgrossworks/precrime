@@ -31,7 +31,7 @@
     "THE SELLER'S INSTRUCTIONS: {userInstructions}",
     "If not 'none', they come first and override the rules above about what the email says.",
     "{skipRule}",
-    "Otherwise reply: line 1 SUBJECT: <3 to 7 words specific to this person and occasion, like \"Caricatures for your NYE party\" or \"A year since your wedding\">, then a blank line, then the email body. Nothing else."
+    "Otherwise reply: line 1 SUBJECT: <3 to 7 words specific to this person and occasion, like \"Idea for your upcoming NYE party\" or \"Following up on our past work\">, then a blank line, then the email body. Nothing else."
   ],
   "rehireRule": "They HIRED the seller before (FACTS history, 'hired the seller'). Name that past event the way a person talks, never a pasted record title: 'your wedding', 'your son's birthday party', 'Deloitte's holiday party'. Say 'the staff' only for a company or school event; for a family party 'your guests'. venueWhereItHappened is only the venue ('at the Marriott'), never the host. The trigger: that event coming around again inside FACTS upcomingOccasions, or its anniversary. If it was a commission, propose another piece or {trade} at a party this year.",
   "tipperRule": "This person met the seller as a GUEST at someone else's party, {metWhen} ago, and never hired him. Recall that meeting obliquely and warmly (\"It's been {metWhen} since we partied together\"); never mention a tip, money, a purchase, or the other host's event, name or place. Propose live {trade} at THEIR OWN party for the occasion in FACTS upcomingOccasions that fits them best. Never 'again' or 'another': they never booked.",

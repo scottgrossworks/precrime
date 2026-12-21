@@ -1,14 +1,11 @@
 {
-  "_comment": "PRECRIME runtime/API config sample. Copy to precrime_config.json and fill in API keys locally. Product/sales truth (company, pitch, trade, buyers, geography) lives in DOCS/VALUE_PROP.md -- never here.",
+  "_comment": "PRECRIME starter config. Copy to precrime_config.json, set databaseFile + API keys, and fill DOCS/VALUE_PROP.md.",
   "deploymentName": "MyProject",
-  "_databaseFile_note": "The ONE place that selects PRECRIME's SQLite DB. Change this line + restart to switch databases. Accepts a path relative to the project root (e.g. data/myproject.sqlite) OR an absolute path (e.g. C:/Users/Scott/.../leedz.sqlite).",
   "databaseFile": "data/myproject.sqlite",
   "defaultMode": "interactive",
-  "_chromeScrape_note": "true = background fb/ig SCRAPE workers drive your logged-in Chrome via the mcp-chrome bridge (:12306), in EVERY mode. Requires mcp-chrome-bridge + the extension. The bridge is single-client and the pipeline owns it: the conductor serializes browser workers to one at a time. The orchestrator has no chrome tools.",
-  "chromeScrape": false,
-  "_browseFirst_note": "Web search and page reads run through the user's own Chrome via the pipeline server (:5179 -> Chrome bridge :12306). Logged to logs/web_mcp.log.",
+  "mode": "outreach",
+  "chromeScrape": true,
   "browseFirst": true,
-  "_browsePacingMs_note": "SPEED IS NOT THE GOAL -- staying invisible is. Minimum milliseconds between chrome-bridge fetches to the SAME domain (old.reddit.com and www.reddit.com count as one). Every browse caller (workers, orchestrator, signal drills) shares ONE paced queue, and +/-30% random jitter is applied so the rhythm never looks mechanical. If a fetched page looks like a bot-block wall, that domain is automatically frozen for 45 minutes. 30000 (30s) is deliberately conservative: raise only if scraping stalls, LOWER it never below 10000, and if a platform still blocks us the answer is a higher value, not retries.",
   "browsePacingMs": 30000,
   "apiKeys": {
     "openai": "",
@@ -22,43 +19,32 @@
   },
   "llm": {
     "provider": "openrouter",
-    "model": "anthropic/claude-haiku-4-5",
-    "_models_note": "OPTIONAL per-role overrides. Unset roles fall back to `model`. Roles: judge (hot/brewing verdicts, ~150-400/session, one word out), gate (container-vendor YES/NO, one word out), reason (re-contact reasons, short JSON list), apply (factlet/enrichment JSON), draft (the outreach email). SPEND ASYMMETRICALLY: judge+gate+reason are high-volume and want the cheapest fast model; draft is the LOWEST-volume call in the system (user-triggered only) and the only output a customer ever reads -- give it your best model, the cost is negligible.",
-    "_reasoning_note": "Reasoning effort is set per-role IN CODE (server/mcp/factlets.js REASONING_EFFORT), not here: draft='high', apply='medium', everything else='low'. It is not a config knob because it must stay coupled to the max_tokens floor -- on OpenRouter, hidden reasoning tokens count against max_tokens, so raising effort without raising headroom truncates the visible answer. If you point `draft` at a reasoning model it will now actually think; if you point it at a non-reasoning model the field is ignored.",
+    "model": "anthropic/claude-haiku-5.5",
+    "_models_note": "Verify OpenRouter model slugs periodically as catalog offerings change. Cheap flash models handle high-volume workers/judge; stronger models handle Wave 1 planning and drafts.",
     "models": {
-      "draft": "anthropic/claude-sonnet-5"
+      "judge": "deepseek/deepseek-v4.1-flash-1214",
+      "gate": "deepseek/deepseek-v4.1-flash-1214",
+      "apply": "deepseek/deepseek-v4.1-flash-1214",
+      "last30days": "deepseek/deepseek-v4.1-flash-1214",
+      "hunter": "deepseek/deepseek-v4.1-flash-1214",
+      "worker": "qwen/qwen3.7-flash",
+      "reason": "anthropic/claude-opus-5.5",
+      "draft": "anthropic/claude-haiku-5.5",
+      "research": "anthropic/claude-haiku-5.5"
     },
     "baseUrl": "https://openrouter.ai/api/v1"
   },
-  "tasks": {
-    "limits": {
-      "DISCOVER_SOURCES": 1,
-      "SCRAPE_SOURCE": 2,
-      "APPLY_FACTLET": 2,
-      "ENRICH_CLIENT": 10,
-      "JUDGE_AFFECTED": 5,
-      "SHOW_HOT_LEEDZ": 1,
-      "SHARE_BOOKING": 3,
-      "DRAFT_OUTREACH": 5
-    },
-    "_discover_note": "2026-08-14: sessionBudgets.DISCOVER_SOURCES is 3 (not 1) so the planner's per-channel adequacy audit can stock more than one thin channel per session. NEVER 0.",
-    "sessionBudgets": {
-      "DISCOVER_SOURCES": 3,
-      "SCRAPE_SOURCE": 25,
-      "APPLY_FACTLET": 200,
-      "ENRICH_CLIENT": 50,
-      "JUDGE_AFFECTED": 50,
-      "SHOW_HOT_LEEDZ": 1,
-      "SHARE_BOOKING": 10,
-      "DRAFT_OUTREACH": 25
-    },
-    "workflowStrategy": {
-      "factletBacklogDiscoveryPause": 25
-    }
+  "outreach": {
+    "recontactAfterDays": 45
   },
-  "_workers_note": "No workers block on purpose: orchestrator is chosen by the LAUNCHER, not config. precrime.bat sets PRECRIME_WORKER_* (Claude); goose.bat sets none -> conductor uses its goose defaults (goose run --instructions <skill>). Hardcoding gooseBin here would force one orchestrator on both paths. Conductor defaults cover pollMs/maxWorkers/port/skillsRoot.",
+  "workers": {
+    "maxWorkers": 2,
+    "restMs": 900000,
+    "maxRunMs": 900000,
+    "maxWorkersPerRun": 40
+  },
   "recycler": {
-    "factletStaleDays": 30,
+    "factletStaleDays": 60,
     "taskRetentionDays": 30,
     "claimTimeoutMinutes": 10
   },
@@ -68,9 +54,5 @@
     "redditConfig": "reddit/reddit_config.json",
     "igConfig": "ig/ig_config.json",
     "gmailConfig": "server/mcp/gmail_mcp_config.json"
-  },
-  "workers": {
-    "_maxWorkers_note": "CONCURRENCY vs PROVIDER RPM: total simultaneous workers (goose spawns + background in-process jobs). Each worker makes ~8-12 LLM requests/min (one per tool turn) and ALL workers + the server's own judge/apply calls share ONE provider rate limit. On a 50 rpm budget (openrouter free tiers) 10 workers is ~2x over budget and guarantees rate-limit ORPHANs the moment the queue fills; 4 stays under it. Raise only on a paid tier with real rpm headroom. Focus > breadth: fewer workers also means the vertical (drill) work gets the rpm budget instead of the horizontal sweep.",
-    "maxWorkers": 4
   }
 }

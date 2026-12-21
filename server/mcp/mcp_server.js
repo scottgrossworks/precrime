@@ -63,7 +63,7 @@ if (!fs.existsSync(resolvedDbPath)) {
 const { PRECRIME_CONFIG, RUNTIME_CONFIG, VALUE_PROP, SCORING, PROMPTS, CHROME_SCRAPE_ACTIVE, BLACKLIST_PATH } = require('./runtime');
 
 // Unified Daily Strategist -> Task Queue (2026-12-15): replaces ReasonGenerator + ReasonPlanner.
-const { planDailyTasks, replan: replanDaily, todayPlanTargetId, getTodayPlanMoveTasks, hunterForKind } = require('./DailyPlanner');
+const { planDailyTasks, replan: replanDaily, todayPlanTargetId, getTodayPlanMoveTasks, getTodayPlanStats, hunterForKind } = require('./DailyPlanner');
 const { appendPlan, hhmm } = require('./planLog');
 
 // DATABASE_URL is now guaranteed to be a `file:` URL pointing at an existing DB
@@ -280,9 +280,9 @@ function runStateLine(c, ctx) {
     if (c.listOnly) return `WORKING ON LIST: ${q} area(s) left.`;
     if (q > 0) return `WORKING: ${q} task(s) queued, starting next worker...`;
     if (planTotal > 0 && planDone >= planTotal) {
-        return `IDLE — today's plan finished (${planDone}/${planTotal} moves). Say "replan" for a new wave.`;
+        return `WORKING: wave finished (${planDone}/${planTotal} moves) — queuing next wave...`;
     }
-    return 'IDLE — nothing queued. Say "replan" to run a new wave.';
+    return 'WORKING: queuing next wave...';
 }
 
 async function handlePipeline(id, params) {
@@ -417,7 +417,7 @@ async function handlePipeline(id, params) {
             // running ones finish. Then the new scorecard.
             if (args && args.replan) {
                 replanDaily();
-                const r = JSON.parse((await pipelinePlanTasks('conductor-replan', { mode: 'workflow' })).result.content[0].text || '{}');
+                const r = JSON.parse((await pipelinePlanTasks('user-replan', { mode: 'workflow' })).result.content[0].text || '{}');
                 if (r.skipped === 'plan_in_flight') return onScreen('A planning pass is running; the new plan is made on the next pass. Ask for the plan in a minute.');
             }
             return onScreen(await todaysPlan());
@@ -1004,9 +1004,9 @@ async function pipelineStatus(id, args) {
     const pad = (s, n) => String(s == null ? '' : s).padEnd(n);
     const clip = (s, n) => { const v = String(s == null ? '' : s); return v.length > n ? v.slice(0, n - 1) + '…' : v; };
     const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
-    const [openTasks, todayMoves, todayDrills, todayEvents, todayEmails, todaySpend] = await Promise.all([
+    const [openTasks, planStats, todayDrills, todayEvents, todayEmails, todaySpend] = await Promise.all([
         prisma.task.groupBy({ by: ['type', 'status'], where: { status: { in: ['ready', 'claimed'] } }, _count: { _all: true } }),
-        getTodayPlanMoveTasks().catch(() => []),
+        getTodayPlanStats().catch(() => ({ waves: 0, totalMoves: 0, totalDone: 0, totalFailed: 0, waveTotal: 0, waveDone: 0 })),
         prisma.task.count({ where: { type: 'DRILL_DOWN', status: 'done', finishedAt: { gte: startOfToday } } }),
         prisma.booking.count({
             where: {
@@ -1021,9 +1021,9 @@ async function pipelineStatus(id, args) {
         require('./spend').daySpend(((RUNTIME_CONFIG || {}).llmModels || {}).hunter || ((RUNTIME_CONFIG || {}).llmModels || {}).worker).catch(() => null)
     ]);
 
-    const planTotal = todayMoves.length;
-    const planDone = todayMoves.filter(t => ['done', 'failed', 'cancelled'].includes(t.status)).length;
-    const planFailed = todayMoves.filter(t => ['failed', 'cancelled'].includes(t.status)).length;
+    const planTotal = planStats.totalMoves;
+    const planDone = planStats.totalDone;
+    const planFailed = planStats.totalFailed;
 
     // Exclude 0-token housekeeping ticks (SHOW_HOT_LEEDZ, BOUNCE_SWEEP) from "left to do" so idle looks idle.
     const HOUSEKEEPING = new Set(['SHOW_HOT_LEEDZ', 'BOUNCE_SWEEP']);
@@ -1036,16 +1036,20 @@ async function pipelineStatus(id, args) {
         realQueued += r._count._all;
     }
 
+    const waveNote = planStats.waves > 1 ? ` · wave ${planStats.waves}: ${planStats.waveDone}/${planStats.waveTotal}` : '';
+    const spendBit = todaySpend && todaySpend.cost != null
+        ? `$${todaySpend.cost.toFixed(2)} spent${todaySpend.remaining != null ? ` ($${todaySpend.remaining.toFixed(2)} left)` : ''}`
+        : null;
     const doneBits = [
-        planTotal ? `${planDone}/${planTotal} plan moves${planFailed ? ` (${planFailed} failed)` : ''}` : 'no plan yet',
+        planTotal ? `${planDone}/${planTotal} plan moves${planFailed ? ` (${planFailed} failed)` : ''}${waveNote}` : 'no plan yet',
         `${todayDrills} drills`,
         `${todayEvents} events`,
         `${todayEmails} emails`,
-        ...(todaySpend && todaySpend.cost != null ? [`$${todaySpend.cost.toFixed(2)} spent`] : [])
+        ...(spendBit ? [spendBit] : [])
     ];
     const leftText = Object.keys(taskAgg).length
         ? Object.entries(taskAgg).map(([t, a]) => `${t} (${[a.claimed ? `${a.claimed} active` : '', a.ready ? `${a.ready} queued` : ''].filter(Boolean).join(', ')})`).join(' · ')
-        : '(none — say "replan" for a new wave)';
+        : '(wave complete — next wave auto-queues when workflow is running)';
 
     const hotLines = displayedLeads.length
         ? displayedLeads.map((b, i) => {
@@ -2029,7 +2033,10 @@ async function cleanupOpenTasksOnStartup() {
         where: {
             status: { in: ['ready', 'claimed'] },
             type: { not: 'LIST_RESEARCH' },
-            NOT: { AND: [{ targetType: 'PlanMove' }, { targetId: todayPlan }] }
+            NOT: [
+                { AND: [{ targetType: 'PlanMove' }, { targetId: todayPlan }] },
+                { input: { contains: '"userOrdered":true' } }
+            ]
         },
         data: {
             status: 'cancelled',
@@ -3642,6 +3649,10 @@ async function pipelinePlanTasksInner(id, args) {
                 }
             }
 
+            // Catch any bounced clients whose recovery drill crashed/cancelled (conductorFailTask / restart)
+            // so a transient search failure never abandons bounce email recovery mid-trail.
+            try { await reconcileBounceDrills(); } catch (e) { logInfo(`reconcileBounceDrills skipped: ${e.message}`); }
+
             // NOTE (2026-12-15): Do NOT auto-queue DRILL_DOWN on bare clients with zero
             // future bookings (`bookings: none`). Previously this swept up hundreds of
             // email-less `list research` facilities and passive venue-directory rows,
@@ -4077,7 +4088,7 @@ async function pipelinePlanTasksInner(id, args) {
     ];
     if (workflowState) {
         explanationParts.push(
-            `strategy=${workflowState.strategy}; unprocessedFactlets=${workflowState.unprocessedFactletCount}; claimableSources=${workflowState.claimableSourceCount}`
+            `strategy=${workflowState.strategy}; unprocessedFactlets=${workflowState.unprocessedFactletCount}`
         );
     }
     if (sum.budgetExhausted.length > 0) {
@@ -4318,86 +4329,230 @@ async function pipelineIgnore(id, args) {
     }, null, 2));
 }
 
+// BOUNCE RECOVERY HELPERS (2026-12-18):
+// Up to 3 distinct DRILL_DOWN angles via LIFO (`EnqueueLIFO`) whenever an address bounces.
+// Only deprecates the client (`draftStatus='bounced_dead'`) after all 3 attempts exhaust with 0 valid emails.
+const BOUNCE_MAX_ATTEMPTS = 3;
+
+async function pickBounceDrillTarget(clientId) {
+    const liveBooking = await prisma.booking.findFirst({
+        where: { clientId, shared: false, status: { notIn: ['booked', 'expired'] }, startDate: { gte: new Date() } },
+        orderBy: { startDate: 'asc' },
+        select: { id: true, startDate: true, title: true }
+    });
+    if (liveBooking) return { targetType: 'Booking', targetId: liveBooking.id, startDate: liveBooking.startDate };
+    return { targetType: 'Client', targetId: clientId, startDate: null };
+}
+
+async function hasOpenClientDrill(clientId) {
+    const n = await prisma.task.count({
+        where: {
+            type: 'DRILL_DOWN',
+            status: { in: ['ready', 'claimed'] },
+            OR: [{ targetType: 'Client', targetId: clientId }, { input: { contains: clientId } }]
+        }
+    });
+    return n > 0;
+}
+
+async function deprecateBouncedClient(clientId, bouncedEmails) {
+    const c = await prisma.client.findUnique({ where: { id: clientId }, select: { id: true, email: true, draftStatus: true, dossier: true } });
+    if (!c || c.email || c.draftStatus === 'bounced_dead') return false;
+    const stamp = new Date().toISOString().slice(0, 10);
+    const list = (bouncedEmails && bouncedEmails.length ? bouncedEmails : require('./classification').bouncedEmailsInDossier(c.dossier));
+    const note = `[${stamp}] [PERMANENT] DEPRECATED (NO_VALID_EMAIL): exhausted ${BOUNCE_MAX_ATTEMPTS} email-recovery attempts after bounce (${list.join(', ') || 'unknown'}). Client retired until a valid address is added manually.`;
+    const dossier = (c.dossier ? c.dossier + '\n\n' : '') + note;
+    await prisma.client.update({ where: { id: c.id }, data: { draftStatus: 'bounced_dead', contactGate: false, dossier } });
+    await prisma.booking.updateMany({
+        where: { clientId: c.id, status: { notIn: ['booked', 'expired'] }, shared: false },
+        data: actedOnData('no_valid_email')
+    });
+    logInfo(`bounce recovery: deprecated client ${c.id} (bounced_dead) after ${BOUNCE_MAX_ATTEMPTS} failed email-recovery attempts.`);
+    return true;
+}
+
+async function enqueueBounceDrill(clientId, { attempt, reason, bouncedEmails, earlierAttempts = [] }) {
+    if (await hasOpenClientDrill(clientId)) return false;
+    const tgt = await pickBounceDrillTarget(clientId);
+    await enqueueLIFO('DRILL_DOWN', {
+        targetType: tgt.targetType,
+        targetId: tgt.targetId,
+        input: {
+            clientId,
+            missing: ['client_email'],
+            ...(tgt.startDate ? { startDate: tgt.startDate } : {}),
+            attempt,
+            maxAttempts: BOUNCE_MAX_ATTEMPTS,
+            bouncedEmails: [...new Set(bouncedEmails || [])],
+            earlierAttempts: earlierAttempts.slice(-3),
+            reason
+        }
+    });
+    return true;
+}
+
+async function advanceBounceDrill(taskRow) {
+    if (!taskRow || taskRow.type !== 'DRILL_DOWN') return;
+    const inp = taskRow.input ? safeJsonParse(taskRow.input) : null;
+    if (!inp || !inp.reason || !String(inp.reason).startsWith('bounced:') || !inp.clientId) return;
+    const c = await prisma.client.findUnique({ where: { id: inp.clientId }, select: { id: true, email: true, draftStatus: true, dossier: true } });
+    if (!c || c.draftStatus === 'bounced_dead') return;
+    const { bouncedEmailsInDossier } = require('./classification');
+    const bounced = [...new Set([...(inp.bouncedEmails || []), ...bouncedEmailsInDossier(c.dossier)])];
+    if (c.email && !bounced.includes(String(c.email).trim().toLowerCase())) return; // Valid replacement email saved!
+
+    const attempt = Math.max(1, parseInt(inp.attempt, 10) || 1);
+    const prevNotes = Array.isArray(inp.earlierAttempts) ? inp.earlierAttempts.slice() : [];
+    const out = taskRow.output ? safeJsonParse(taskRow.output) : null;
+    const summary = (out && out.summary) || taskRow.error || '';
+    if (summary) prevNotes.push(`Attempt ${attempt}: ${String(summary).slice(0, 220)}`);
+
+    if (taskRow.status !== 'done') {
+        const crashes = await prisma.task.count({
+            where: {
+                type: 'DRILL_DOWN',
+                status: { in: ['failed', 'cancelled'] },
+                input: { contains: inp.clientId },
+                error: { not: 'superseded' }
+            }
+        });
+        if (crashes <= 2) {
+            await enqueueBounceDrill(c.id, { attempt, reason: inp.reason, bouncedEmails: bounced, earlierAttempts: prevNotes });
+            return;
+        }
+    }
+    if (attempt < BOUNCE_MAX_ATTEMPTS) {
+        await enqueueBounceDrill(c.id, { attempt: attempt + 1, reason: inp.reason, bouncedEmails: bounced, earlierAttempts: prevNotes });
+    } else {
+        await deprecateBouncedClient(c.id, bounced);
+    }
+}
+
+async function reconcileBounceDrills() {
+    const { bouncedEmailsInDossier } = require('./classification');
+    const stuck = await prisma.client.findMany({
+        where: { email: null, draftStatus: { notIn: ['bounced_dead', 'sent'] }, dossier: { contains: '[PERMANENT] BOUNCED:' } },
+        select: { id: true, dossier: true, sentAt: true }
+    });
+    for (const c of stuck) {
+        if (await hasOpenClientDrill(c.id)) continue;
+        const bounced = bouncedEmailsInDossier(c.dossier);
+        if (!bounced.length) continue;
+        const history = await prisma.task.findMany({
+            where: { type: 'DRILL_DOWN', input: { contains: c.id } },
+            orderBy: { createdAt: 'desc' },
+            take: 6,
+            select: { status: true, input: true, output: true, error: true }
+        });
+        const bounceTasks = history.filter(t => {
+            const i = safeJsonParse(t.input || '{}');
+            return i && i.reason && String(i.reason).startsWith('bounced:');
+        });
+        const doneAttempts = bounceTasks.filter(t => t.status === 'done').length;
+        const crashes = bounceTasks.filter(t => t.status === 'failed' || t.status === 'cancelled').length;
+        if (c.sentAt) {
+            await prisma.client.update({ where: { id: c.id }, data: { sentAt: null, draftStatus: 'brewing', contactGate: false } });
+        }
+        await prisma.booking.updateMany({
+            where: { clientId: c.id, status: { notIn: ['booked', 'expired'] }, sharedTo: { in: ['email_user', 'drafted'] } },
+            data: { status: 'brewing', shared: false, sharedTo: null, sharedAt: null }
+        });
+        if (doneAttempts >= BOUNCE_MAX_ATTEMPTS) {
+            await deprecateBouncedClient(c.id, bounced);
+        } else {
+            const nextAttempt = Math.min(BOUNCE_MAX_ATTEMPTS, Math.max(1, doneAttempts + (crashes > 0 && doneAttempts === 0 ? 0 : 1)));
+            const notes = bounceTasks.map(t => {
+                const o = safeJsonParse(t.output || '{}');
+                return (o && o.summary) || t.error || '';
+            }).filter(Boolean).slice(0, 3);
+            await enqueueBounceDrill(c.id, {
+                attempt: doneAttempts > 0 ? Math.min(BOUNCE_MAX_ATTEMPTS, doneAttempts + 1) : 1,
+                reason: `bounced:${bounced[0]}`,
+                bouncedEmails: bounced,
+                earlierAttempts: notes
+            });
+        }
+    }
+}
+
 // mark_bounced -- DEAD-FLAG an undeliverable address (standing rule 2026-07-13). Called
 // by the BOUNCE_SWEEP task when Gmail reports a hard bounce for an address we emailed.
-// Policy = dead-flag: clear the bad email (so the client fails contactGate and can never
-// re-promote to hot on it), tag the client with a dated dossier note recording the bounce,
-// and leave its bookings cold. The org-level acted veto (company/domain) already keeps the
-// org out of hot, so a re-ingested variant row won't resurface either.
+// Policy = reopen un-won bounced bookings, clear the bad email, and doggedly hunt a valid
+// email via LIFO DRILL_DOWN across up to 3 angles; only deprecate after all 3 fail.
 async function pipelineMarkBounced(id, args) {
     const email = args && args.email ? String(args.email).trim().toLowerCase() : '';
     if (!email) return createErrorResponse(id, -32602, 'mark_bounced requires email.');
-    // Case-insensitive email match (SQLite `=` is case-sensitive).
-    const withEmail = await prisma.client.findMany({ where: { email: { not: null } }, select: { id: true, email: true, dossier: true } });
-    const hits = withEmail.filter(c => String(c.email).trim().toLowerCase() === email);
+    const { bouncedEmailsInDossier } = require('./classification');
+    // Match active email OR uncleaned older bounce with stale sentAt.
+    const candidates = await prisma.client.findMany({
+        where: {
+            OR: [
+                { email: { not: null } },
+                { AND: [{ email: null }, { dossier: { contains: email } }, { draftStatus: { not: 'bounced_dead' } }] }
+            ]
+        },
+        select: { id: true, email: true, draftStatus: true, sentAt: true, dossier: true }
+    });
+    const hits = candidates.filter(c => {
+        if (c.email && String(c.email).trim().toLowerCase() === email) return true;
+        if (!c.email && c.draftStatus !== 'bounced_dead') {
+            return bouncedEmailsInDossier(c.dossier).includes(email) && !!c.sentAt;
+        }
+        return false;
+    });
     if (hits.length === 0) {
-        return createSuccessResponse(id, JSON.stringify({ marked: 0, note: `no client with email ${email}` }, null, 2));
+        return createSuccessResponse(id, JSON.stringify({ marked: 0, note: `no active client with email ${email}` }, null, 2));
     }
-    // A BOUNCE IS A CONTACT PROBLEM, NOT A LEAD PROBLEM (2026-08-10, user rule).
-    // The old behaviour dead-flagged the whole client -- draftStatus 'sent' plus
-    // actedOnData('bounced') (shared+cold) across EVERY unshared booking. That did two
-    // things wrong at once:
-    //   1) it swept TERMINAL rows. 'booked' = a gig already WON and paid; 'contacted' =
-    //      outreach already out. Both went cold, and expirePastBookings then moved the
-    //      past-dated ones to 'expired' -- so BOOKED, the headline conversion metric,
-    //      silently decayed every time an old client's mailbox died. Observed live:
-    //      Christina Conner's two won gigs, BOOKED 546 -> 544.
-    //   2) it killed the LEAD. Her Halloween party is still real; we just lost her
-    //      address. The right move is to go FIND the new one.
-    // Now: clear the dead address, leave every booking alone (classify() already holds
-    // an email-less client at brewing -- it can never reach hot, so the cold-write was
-    // redundant as well as destructive), and queue a DRILL_DOWN to hunt a new contact.
     const stamp = new Date().toISOString().slice(0, 10);
+    let drills = 0;
     for (const c of hits) {
-        const note = `[${stamp}] [PERMANENT] BOUNCED: ${email} is undeliverable (mailer-daemon). Email cleared; DRILL_DOWN queued to find a new contact.`;
-        const dossier = (c.dossier ? c.dossier + '\n\n' : '') + note;
-        // draftStatus back to 'brewing', NOT 'sent': 'sent' is the acted-on tombstone
-        // (classify -> cold('acted_on_outreach')) and would bury this client forever.
-        // We never reached them, so nothing was "sent". A null email keeps them out of
-        // the outreach candidate query until the drill finds a real one.
+        const hadEmail = !!(c.email && String(c.email).trim().toLowerCase() === email);
+        const note = `[${stamp}] [PERMANENT] BOUNCED: ${email} is undeliverable (mailer-daemon). Email cleared; LIFO DRILL_DOWN queued to find a new contact.`;
+        const dossier = hadEmail ? ((c.dossier ? c.dossier + '\n\n' : '') + note) : c.dossier;
         await prisma.client.update({
             where: { id: c.id },
-            data: { email: null, contactGate: false, draftStatus: 'brewing', sentAt: null, dossier }
+            data: { email: null, contactGate: false, draftStatus: 'brewing', sentAt: null, ...(hadEmail ? { dossier } : {}) }
         });
+        // Reopen un-won bookings that only went cold because of this bounced outreach so
+        // finding a new valid email puts them right back in HOT LEEDZ (never touch won 'booked' rows).
+        await prisma.booking.updateMany({
+            where: { clientId: c.id, status: { notIn: ['booked', 'expired'] }, sharedTo: { in: ['email_user', 'drafted'] } },
+            data: { status: 'brewing', shared: false, sharedTo: null, sharedAt: null }
+        });
+        const bounced = [...new Set([...bouncedEmailsInDossier(dossier), email])];
+        if (await enqueueBounceDrill(c.id, { attempt: 1, reason: `bounced:${email}`, bouncedEmails: bounced })) {
+            drills++;
+        }
     }
-    const ids = hits.map(c => c.id);
-    // One open email-hunt per client -- never stack drills on repeat bounces.
-    let drills = 0;
-    for (const cid of ids) {
-        const open = await prisma.task.count({
-            where: { type: 'DRILL_DOWN', targetType: 'Client', targetId: cid,
-                     status: { in: ['ready', 'claimed'] } }
-        });
-        if (open > 0) continue;
-        await createTaskRow('DRILL_DOWN', {
-            targetType: 'Client', targetId: cid,
-            input: { clientId: cid, missing: ['client_email'], reason: `bounced:${email}` }
-        });
-        drills++;
-    }
-    logInfo(`mark_bounced: ${email} -> cleared the dead address on ${ids.length} client(s) and queued ${drills} DRILL_DOWN(s) to find a new contact. Bookings untouched -- a bad address does not cancel a real event, and won gigs stay WON.`);
-    return createSuccessResponse(id, JSON.stringify({ marked: ids.length, drillsQueued: drills, bookingsCleared: 0 }, null, 2));
+    logInfo(`mark_bounced: ${email} -> cleared address on ${hits.length} client(s), reopened un-won outreach bookings, queued ${drills} LIFO DRILL_DOWN(s).`);
+    return createSuccessResponse(id, JSON.stringify({ marked: hits.length, drillsQueued: drills, bookingsCleared: 0 }, null, 2));
 }
 
 // Shared sweep logic: poll Gmail for hard bounces, dead-flag each undeliverable client.
 // Used by BOTH the automatic in-process task (cooldown-gated, planner-driven) AND the
 // on-demand `bounce_sweep` action below. Never throws -- a missing token / scope returns
 // { reason } cleanly so the caller always gets a real, quotable result, never a crash.
+let _bounceSweepInFlight = null;
 async function runBounceSweepOnce() {
-    const { addresses, scanned, reason } = await sweepBounces();
-    let flagged = 0;
-    for (const email of addresses) {
-        const r = await pipelineMarkBounced('inproc-bounce', { email });
-        try {
-            const txt = r && r.result && r.result.content && r.result.content[0] && r.result.content[0].text;
-            flagged += (JSON.parse(txt || '{}').marked || 0);
-        } catch (_) {}
-    }
+    if (_bounceSweepInFlight) return _bounceSweepInFlight;
+    _bounceSweepInFlight = (async () => {
+        const { addresses, scanned, reason } = await sweepBounces();
+        let flagged = 0;
+        for (const email of addresses) {
+            const r = await pipelineMarkBounced('inproc-bounce', { email });
+            try {
+                const txt = r && r.result && r.result.content && r.result.content[0] && r.result.content[0].text;
+                flagged += (JSON.parse(txt || '{}').marked || 0);
+            } catch (_) {}
+        }
 
-    const summary = reason
-        ? `bounce sweep skipped: ${reason}`
-        : `bounce sweep: scanned ${scanned} daemon msg(s), ${addresses.length} bounced address(es), dead-flagged ${flagged} client(s)`;
-    return { addresses, scanned, flagged, reason: reason || null, summary };
+        const summary = reason
+            ? `bounce sweep skipped: ${reason}`
+            : `bounce sweep: scanned ${scanned} daemon msg(s), ${addresses.length} bounced address(es), dead-flagged ${flagged} client(s)`;
+        return { addresses, scanned, flagged, reason: reason || null, summary };
+    })();
+    try { return await _bounceSweepInFlight; }
+    finally { _bounceSweepInFlight = null; }
 }
 
 // bounce_sweep -- ON-DEMAND, synchronous action (standing rule 2026-07-13, mirrors
@@ -4458,6 +4613,12 @@ async function pipelineCompleteTask(id, args) {
                 }
             }
         } catch (e) { logInfo(`complete_task immediate judge failed for ${updated.id}: ${e.message}`); }
+    }
+    // Dogged bounce email recovery: if a bounce DRILL_DOWN failed or ended without saving a valid
+    // non-bounced email, immediately LIFO-queue the next angle (up to attempt 3), or deprecate.
+    if (updated.type === 'DRILL_DOWN') {
+        try { await advanceBounceDrill(updated); }
+        catch (e) { logInfo(`complete_task bounce recovery failed for ${updated.id}: ${e.message}`); }
     }
     // Stamp the source worker Task as judged so pipelinePlanTasks does not
     // re-spawn JUDGE_AFFECTED for it on subsequent passes. Fires only after a
@@ -4853,7 +5014,11 @@ async function startMcpServer() {
         // JUDGE_AFFECTED / SHOW_HOT_LEEDZ in-process — the hot-leedz path).
         // The pipeline owns the :12306 bridge in every mode; the conductor's browser
         // gate (conductor.js) serializes fb/ig chrome workers to one at a time.
-        startConductor(PRECRIME_CONFIG, { replan: conductorReplan, runInProcess: runInProcessTask });
+        startConductor(PRECRIME_CONFIG, {
+            replan: conductorReplan,
+            runInProcess: runInProcessTask,
+            bounceSweep: process.env.PRECRIME_SKIP_BOOT_BOUNCE === '1' ? null : runBounceSweepOnce
+        });
     });
 
     // Release the Chrome bridge before exiting (2026-11-18): it allows one connection and

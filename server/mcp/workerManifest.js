@@ -39,7 +39,7 @@ const WORKER_MANIFEST = {
             extensions: ['developer']
         }
     },
-    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse', 'enqueue'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 10, model: 'hunter' },
+    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse', 'enqueue'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 10, model: 'worker' },
     DRILL_CONTAINER:     { skill: 'drill-container.md',     extensions: ['web'], actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'] },
     DISCOVER_SOURCES:    { skill: 'discover-sources.md',    extensions: ['web'], actions: ['get_config', 'complete_task', 'add_sources'], tools: ['pipeline', 'trades'] },
     // MINE_REASON (2026-08-08): the curiosity worker -- given one recontact
@@ -47,7 +47,7 @@ const WORKER_MANIFEST = {
     // affected clients are found. Deliberately a SPAWNED goose session (the
     // multi-turn query loop IS the work) and deliberately ships NO tavily
     // extension: it structurally cannot spend a web-search credit.
-    MINE_REASON:         { skill: 'mine-reason.md',         extensions: [],         actions: [...SAVE_COMPLETE, 'enqueue'],      tools: ['pipeline', 'find'], maxTurns: 20 },
+    MINE_REASON:         { skill: 'mine-reason.md',         extensions: [],         actions: [...SAVE_COMPLETE, 'enqueue'],      tools: ['pipeline', 'find'], maxTurns: 30, model: 'hunter' },
     // EVENT_HUNT (2026-12-09): the OUTWARD twin of MINE_REASON. Given one event move in
     // task.input, search the web and logged-in Chrome for REAL dated events inside TARGET DATES
     // and save each organizer + event. DRILL_DOWN then finds the contact; the judge makes it hot.

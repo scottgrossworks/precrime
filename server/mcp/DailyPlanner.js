@@ -29,7 +29,6 @@ const REASON_KINDS = new Set(['fire', 'web', 'seasonal', 'trajectory', 'referral
 const HUNTERS = { fire: 'LAST_30_DAYS', web: 'EVENT_HUNT' };
 const HUNT_TYPES = ['MINE_REASON', 'EVENT_HUNT', 'LAST_30_DAYS'];
 const OUTBOUND_LANES = ['SCRAPE_SOURCE', 'DISCOVER_SOURCES', 'DRILL_CONTAINER', 'LAST_30_DAYS', 'FIND_CLIENT_SOURCES', 'ENRICH_CLIENT'];
-const MAX_MOVES_PER_DAY = Math.max(1, Number(((PRECRIME_CONFIG || {}).plan || {}).movesPerDay) || 5);
 
 const KIND_LABEL = { fire: 'SOCIAL SEARCH -> LAST_30_DAYS', web: 'WEB + BROWSER HUNT -> EVENT_HUNT' };
 const kindLabel = (k) => KIND_LABEL[k] || `CLIENT BOOK (${k}) -> MINE_REASON`;
@@ -90,31 +89,73 @@ async function lastYearBook(vp) {
     return `${rows.length} paid gigs in these calendar months across all years (study WHO buys in this season — find MORE organizations of these proven buyer types): ${items.join('; ')}`;
 }
 
-async function recentFindings() {
-    const rows = await prisma.task.findMany({
-        where: {
-            type: { in: ['REBOOK', 'EVENT_HUNT', 'MINE_REASON', 'LAST_30_DAYS', 'DRILL_DOWN'] },
-            status: { in: ['done', 'failed', 'cancelled'] },
-            finishedAt: { gte: new Date(Date.now() - 14 * 86400000) }
-        },
-        orderBy: { finishedAt: 'desc' },
-        take: 25,
-        select: { type: true, status: true, output: true, error: true }
+function wave1HorizonBlock() {
+    try {
+        const f = planFile();
+        if (!f || !fs.existsSync(f)) return '';
+        const txt = fs.readFileSync(f, 'utf8');
+        const firstIdx = txt.search(/^## \d{2}:\d{2} -- today's plan/m);
+        if (firstIdx === -1) return '';
+        const rest = txt.slice(firstIdx);
+        const calM = rest.match(/### Calendar\r?\n([\s\S]*?)(?:\r?\n### |\r?\n## |\r?\n- \d{2}:\d{2} |$)/);
+        const seaM = rest.match(/### This season in the region\r?\n([\s\S]*?)(?:\r?\n### |\r?\n## |\r?\n- \d{2}:\d{2} |$)/);
+        const cal = calM ? calM[1].trim() : '';
+        const sea = seaM ? seaM[1].trim() : '';
+        if (!cal && !sea) return '';
+        return `\nEarlier today's full-horizon Calendar & Regional events (preserve every uncovered future item through TARGET DATES To — do not drop far-horizon events on follow-up waves):\n`
+            + (cal ? `Calendar:\n${cal}\n` : '')
+            + (sea ? `This season:\n${sea}\n` : '');
+    } catch (_) {
+        return '';
+    }
+}
+
+async function recentFindings(opts = {}) {
+    const todayId = todayPlanTargetId();
+    const [todayMoves, recentDrills, hot, rb] = await Promise.all([
+        // Keep ALL hunt moves from every wave today separate from DRILL_DOWN so drills never evict them from planner memory.
+        prisma.task.findMany({
+            where: { targetType: 'PlanMove', targetId: todayId, type: { in: HUNT_TYPES } },
+            orderBy: { createdAt: 'asc' },
+            select: { type: true, status: true, input: true, output: true, error: true }
+        }),
+        prisma.task.findMany({
+            where: {
+                type: { in: ['REBOOK', 'EVENT_HUNT', 'MINE_REASON', 'LAST_30_DAYS', 'DRILL_DOWN'] },
+                status: { in: ['done', 'failed', 'cancelled'] },
+                finishedAt: { gte: new Date(Date.now() - 14 * 86400000) }
+            },
+            orderBy: { finishedAt: 'desc' },
+            take: 12,
+            select: { type: true, status: true, output: true, error: true }
+        }),
+        prisma.booking.count({ where: { status: 'hot', startDate: { gte: new Date() } } }),
+        require('./rebook').rebookList(prisma, (VALUE_PROP || {}).latestBookingDate)
+    ]);
+
+    const moveLines = todayMoves.map(m => {
+        let inp = {}; try { inp = JSON.parse(m.input || '{}'); } catch (_) {}
+        let said = m.error || '';
+        try { said = (JSON.parse(m.output || '{}').summary) || said; } catch (_) {}
+        return `- [${m.type} ${m.status}] ${inp.occasion || '?'} (${inp.date || 'no date'}): ${String(inp.hunt || '').slice(0, 110)}${said ? ` -> ${String(said).slice(0, 100)}` : ''}`;
     });
-    const hot = await prisma.booking.count({ where: { status: 'hot', startDate: { gte: new Date() } } });
-    const lines = rows.map(r => {
+    const coveredBlock = moveLines.length
+        ? `ALREADY COVERED IN TODAY'S WAVES (${moveLines.length} move(s) — DO NOT REPEAT these exact occasions/angles; advance to UNCOVERED dates, occasions, and regional/marquee events through TARGET DATES To, or genuinely fresh angles):\n${moveLines.join('\n')}\n`
+        : '';
+    const horizonBlock = opts.isFollowUpWave ? wave1HorizonBlock() : '';
+
+    const lines = recentDrills.map(r => {
         let said = r.error || '';
         try { said = (JSON.parse(r.output || '{}').summary) || said; } catch (_) {}
-        return `${r.type} ${r.status}: ${String(said || '(no summary)').slice(0, 160)}`;
+        return `${r.type} ${r.status}: ${String(said || '(no summary)').slice(0, 140)}`;
     });
-    const rb = await require('./rebook').rebookList(prisma, (VALUE_PROP || {}).latestBookingDate);
     const rbLine = rb.length
         ? `REBOOK applet already covers ${rb.length} exact-anniversary past clients (${rb.slice(0, 8).map(r => r.name).join(', ')}). Do NOT spend moves repeating those exact names; spend moves on NEW clients or cross-season buyers in the DB.\n`
         : '';
-    return `${rbLine}hot leedz open now: ${hot}. Last ${lines.length} tasks (newest first):\n${lines.join('\n') || '(none yet)'}`;
+    return `${rbLine}${coveredBlock}${horizonBlock}hot leedz open now: ${hot}. Last ${lines.length} finished tasks (newest first):\n${lines.join('\n') || '(none yet)'}`;
 }
 
-async function buildPrompt() {
+async function buildPrompt(opts = {}) {
     const vp = VALUE_PROP || {};
     const slice = {
         trade: vp.trade || '',
@@ -136,8 +177,7 @@ async function buildPrompt() {
         occasions:  (vp.targetOccasions || []).join('; ') || 'any',
         vendor:     JSON.stringify(slice),
         lastYear:   await lastYearBook(vp),
-        recent:     await recentFindings(),
-        maxReasons: MAX_MOVES_PER_DAY
+        recent:     await recentFindings(opts)
     });
 }
 
@@ -163,7 +203,6 @@ function parsePlan(raw) {
                 why: String(m.why).trim(),
                 hunt: String(m.hunt).trim()
             }))
-            .slice(0, MAX_MOVES_PER_DAY)
     };
 }
 
@@ -195,7 +234,7 @@ async function purgeLegacyReasonFactlets(log) {
 }
 
 // Fetch today's planned move Tasks (excludes the REBOOK scan task).
-async function getTodayPlanMoveTasks(planId = todayPlanTargetId()) {
+async function getTodayPlanMoveTasks(planId = todayPlanTargetId(), opts = {}) {
     const rows = await prisma.task.findMany({
         where: {
             targetType: 'PlanMove',
@@ -204,6 +243,7 @@ async function getTodayPlanMoveTasks(planId = todayPlanTargetId()) {
         },
         orderBy: { createdAt: 'asc' }
     });
+    if (opts && opts.allBatches) return rows;
     // If replan happened today, keep only the newest batch (batchId in input).
     let latestBatch = null;
     for (const r of rows) {
@@ -216,6 +256,31 @@ async function getTodayPlanMoveTasks(planId = todayPlanTargetId()) {
     return rows.filter(r => {
         try { return JSON.parse(r.input || '{}').batchId === latestBatch; } catch (_) { return false; }
     });
+}
+
+async function getTodayPlanStats(planId = todayPlanTargetId()) {
+    const rows = await getTodayPlanMoveTasks(planId, { allBatches: true });
+    const batches = [];
+    const seen = new Set();
+    for (const r of rows) {
+        let bid = '_';
+        try { bid = JSON.parse(r.input || '{}').batchId || '_'; } catch (_) {}
+        if (!seen.has(bid)) { seen.add(bid); batches.push(bid); }
+    }
+    const latestBatch = batches.length ? batches[batches.length - 1] : null;
+    const isTerminal = (t) => ['done', 'failed', 'cancelled'].includes(t.status);
+    const isFailed = (t) => ['failed', 'cancelled'].includes(t.status);
+    const current = latestBatch ? rows.filter(r => {
+        try { return (JSON.parse(r.input || '{}').batchId || '_') === latestBatch; } catch (_) { return false; }
+    }) : rows;
+    return {
+        waves: batches.length,
+        totalMoves: rows.length,
+        totalDone: rows.filter(isTerminal).length,
+        totalFailed: rows.filter(isFailed).length,
+        waveTotal: current.length,
+        waveDone: current.filter(isTerminal).length
+    };
 }
 
 let _adoptedLogDate = null;
@@ -243,26 +308,34 @@ async function planDailyTasks(ctx) {
     const existingMoves = await getTodayPlanMoveTasks(planId);
     let planned = 0;
 
-    if (!forced && (existingMoves.length > 0 || hasPlanWrittenToday())) {
-        // Today's plan was already written (tasks in DB and/or logs/planner_<date>.md on disk).
-        // Adopt it without re-calling the planner LLM; say "replan" to generate a fresh plan.
+    const hasTodayPlan = existingMoves.length > 0 || hasPlanWrittenToday();
+    let isFollowUpWave = false;
+
+    if (!forced && hasTodayPlan) {
+        // Current wave still has queued/running moves -> adopt and keep running them.
         const openNow = existingMoves.filter(t => t.status === 'ready' || t.status === 'claimed').length;
         if (openNow > 0) {
             for (const t of OUTBOUND_LANES) suppressed.add(t);
             return { planned: 0, open: openNow };
         }
-        if (_adoptedLogDate !== today) {
-            _adoptedLogDate = today;
-            log(`PLAN: today's plan (${today}) already exists — adopting it (say "replan" to generate a new plan).`);
+        // Finish open vertical DRILL_DOWNs from this wave before planning the next wave.
+        const openDrills = await prisma.task.count({ where: { type: 'DRILL_DOWN', status: { in: ['ready', 'claimed'] } } });
+        if (openDrills > 0) {
+            return { planned: 0, open: 0 };
         }
-        return { planned: 0, open: 0 };
+        // Wave + vertical drills finished -> auto-continue with a fresh wave on `hunter` (Haiku, ~$0.008)
+        // so unattended/overnight runs NEVER stall or go idle, while Opus (`reason`) only runs once per day
+        // (or on explicit user `replan`).
+        isFollowUpWave = true;
+        log(`PLAN: wave finished (${existingMoves.length} moves + drills done) — auto-planning next continuous wave.`);
     }
 
     if (!forced && Date.now() - _failAt < 10 * 60000) {
         return { planned: 0, open: 0 };
     }
 
-    const raw = await llmComplete(await buildPrompt(), RUNTIME_CONFIG, 9000, 'reason');
+    const planRole = isFollowUpWave ? 'hunter' : 'reason';
+    const raw = await llmComplete(await buildPrompt({ isFollowUpWave }), RUNTIME_CONFIG, 14000, planRole);
     const plan = parsePlan(raw);
     if (!plan.moves.length) {
         _failAt = Date.now();
@@ -291,9 +364,22 @@ async function planDailyTasks(ctx) {
     });
     if (rbTask && typeof onTaskCreated === 'function') onTaskCreated('REBOOK', rbTask);
 
+    const { banText } = require('./classification');
+    const banned = ((VALUE_PROP && VALUE_PROP.bannedTerms) || []).map(banText).filter(Boolean);
+    const activeMoves = plan.moves.filter(m => {
+        if (!banned.length) return true;
+        const hay = banText(`${m.occasion} ${m.why} ${m.hunt}`);
+        const hit = banned.find(b => hay.includes(b));
+        if (hit) {
+            log(`PLAN: skipped move "${m.occasion}" (matches banned term "${hit}" in BLACKLIST/VALUE_PROP).`);
+            return false;
+        }
+        return true;
+    });
+
     // 2. Enqueue each daily hunt directly as a Task row via FIFO (no Factlet rows!).
-    for (let i = 0; i < plan.moves.length; i++) {
-        const m = plan.moves[i];
+    for (let i = 0; i < activeMoves.length; i++) {
+        const m = activeMoves[i];
         const type = hunterForKind(m.kind);
         const input = {
             planDate: today,
@@ -315,7 +401,7 @@ async function planDailyTasks(ctx) {
         if (row) {
             planned++;
             if (typeof onTaskCreated === 'function') onTaskCreated(type, row);
-            log(`PLAN [${i + 1}/${plan.moves.length}] ${kindLabel(m.kind)}: ${m.why.slice(0, 150)}`);
+            log(`PLAN [${i + 1}/${activeMoves.length}] ${kindLabel(m.kind)}: ${m.why.slice(0, 150)}`);
         }
     }
 
@@ -341,7 +427,7 @@ async function planDailyTasks(ctx) {
         plan.strategy || '(none given)',
         '',
         `### Today's moves (each one is a directly queued Task + REBOOK applet; ${planned} moves)`,
-        ...plan.moves.map(moveLine)
+        ...activeMoves.map(moveLine)
     ].join('\n'));
 
     if (planned > 0) {
@@ -356,6 +442,7 @@ module.exports = {
     todayIsoLocal,
     todayPlanTargetId,
     getTodayPlanMoveTasks,
+    getTodayPlanStats,
     kindLabel,
     hunterForKind
 };

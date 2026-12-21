@@ -528,6 +528,19 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId, ca
         }
     }
 
+    // BOUNCE RECOVERY GUARD: refuse saving an email that already hard-bounced on this client.
+    if (existing && patch.email && typeof patch.email === 'string' && patch.email.includes('@')) {
+        const { bouncedEmailsInDossier } = require('./classification');
+        const dead = new Set(bouncedEmailsInDossier(existing.dossier));
+        const candidate = patch.email.trim().toLowerCase();
+        if (dead.has(candidate)) {
+            await logSessionEvent(sessionId, 'save_rejected_bounced_email', { clientId, email: patch.email });
+            return createErrorResponse(id, -32602,
+                `Bounced email rejected: ${patch.email} already hard-bounced for this client. Find a different contact or working domain.`
+            );
+        }
+    }
+
     await prisma.$transaction(async (tx) => {
         // Build client update data
         const clientData = {};
@@ -539,6 +552,10 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId, ca
             if (patch[field] !== undefined) {
                 clientData[field] = patch[field];
             }
+        }
+        // Rescue a previously deprecated client if a brand-new non-bounced email is supplied.
+        if (existing && existing.draftStatus === 'bounced_dead' && patch.email && patch.draftStatus === undefined) {
+            clientData.draftStatus = 'brewing';
         }
 
         // CLIENT CLASS (2026-08-14, build item #6): 'host' (default) | 'booker'.

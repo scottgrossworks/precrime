@@ -28,20 +28,19 @@ Substitute real values in every call. Never send `{ } < >` literally. ONE tool c
 - Your assignment is directly in `task.input` (`occasion`, `date`, `kind`, `why`, `hunt`).
   Do NOT call `find factlets` — there is no factlet to look up.
 
-## Step 1 -- Query the DB across 3 to 6 angles
-Iterate with `precrime__find`:
-- `find bookings` filters: `monthIn:[3,4,5,6,7,8,9,10,11]` (array of months!), `anniversaryWithinDays:N`,
-  `search` (matches title/description/notes/location), `status:"booked"`.
-- `find clients` filters: `search`, `segment`, `company`, `name` (great for finding corporate planners,
-  agencies, schools, senior living directors, temples, country clubs, or event bookers in the DB!).
+## Step 1 -- Query the DB across 2 to 4 fast angles (STRICT TURN BUDGET)
+Iterate with `precrime__find` (MAX **4** `find` calls total so you always save + finish well before turn 20):
+- For past bookings, ALWAYS pass `compact:true, limit:100` so you get slim lines with emails instead of huge 200-row tables:
+  `find({ action:"bookings", filters:{ monthIn:[3,4,5,6,7,8,9,10,11], status:"booked" }, compact:true, limit:100 })`
+- `find bookings` filters: `monthIn`, `anniversaryWithinDays:N`, `search` (matches title/description/notes/location), `status:"booked"`.
+- `find clients` filters: `search`, `segment`, `company`, `name`, `limit:25` (great for finding corporate planners, agencies, schools, senior living directors, temples, country clubs, or event bookers in the DB!).
 
 Rules:
 - Drop any client outside the Greater SoCal service area, missing a direct email, dismissed/blacklisted,
-  or already contacted within the last 10 months (`contacted <date>`).
-- Load full detail on your top candidates (`max 8`):
-  `precrime__find({ action:"clients", filters:{ id: clientId }, summary:false, limit:1 })`
+  or already contacted within the last 45 days (`contacted <date>`).
+- Load full detail (`summary:false`) ONLY for your top `max 5` candidates if needed; do NOT browse dozens of records one by one.
 
-## Step 2 -- Save the case per client (max 8, fold completion into the LAST save)
+## Step 2 -- Save the case per client (max 5, fold completion into the LAST save)
 For each qualifying client (who has a real email and was NOT contacted in the last 10 months):
 - Append one concise, factual pitch angle via `dossierAppend`:
   `[mine:${task.input.kind || 'book'}] <their real history/role in DB + why they fit ${task.input.occasion || 'this season'}>`
