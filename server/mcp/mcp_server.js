@@ -366,22 +366,35 @@ async function handlePipeline(id, params) {
             if (expanded.missingRows.length) {
                 return createErrorResponse(id, -32602, `Row ${expanded.missingRows.join(', ')} is not in the last table shown. Run status or find first, then share by row.`);
             }
-            const targetId = expanded.ids[0] || args.bookingId;
-            if (targetId) {
-                const isBk = await prisma.booking.findUnique({ where: { id: targetId }, select: { id: true } });
+            let resolvedId = expanded.ids[0] || args.bookingId;
+            if (resolvedId) {
+                const isBk = await prisma.booking.findUnique({ where: { id: resolvedId }, select: { id: true } });
                 if (!isBk) {
-                    const isCl = await prisma.client.findUnique({ where: { id: targetId }, select: { company: true, name: true } });
+                    const isCl = await prisma.client.findUnique({ where: { id: resolvedId }, select: { company: true, name: true } });
                     if (isCl) {
                         return createSuccessResponse(id, JSON.stringify({
                             mode: args.mode || 'draft',
                             posted: false,
                             error: 'warm_outreach_no_event',
-                            hint: `${isCl.company || isCl.name || targetId} is a WARM outreach client with no specific dated event yet — draft outreach instead; only HOT event leedz with date/time/location can be shared.`
+                            hint: `${isCl.company || isCl.name || resolvedId} is a WARM outreach client with no specific dated event yet — draft outreach instead; only HOT event leedz with date/time/location can be shared.`
                         }, null, 2));
                     }
+                    // Name/substring lookup fallback (e.g. bookingId="Camp Dror"): match non-dismissed future booking (incl. posted leedId for reshare).
+                    const q = String(resolvedId).trim();
+                    const matches = await prisma.booking.findMany({
+                        where: {
+                            status: { notIn: ['booked', 'expired'] },
+                            OR: [{ sharedTo: null }, { sharedTo: 'leedz_api' }],
+                            AND: [{ OR: [{ title: { contains: q } }, { client: { is: { name: { contains: q } } } }, { client: { is: { company: { contains: q } } } }] }]
+                        },
+                        orderBy: { startDate: 'asc' },
+                        take: 2,
+                        select: { id: true }
+                    });
+                    if (matches.length === 1) resolvedId = matches[0].id;
                 }
             }
-            const nextArgs = expanded.ids[0] ? { ...args, bookingId: expanded.ids[0] } : args;
+            const nextArgs = resolvedId ? { ...args, bookingId: resolvedId } : args;
             return await pipelineShareBooking(id, nextArgs);
         }
         case 'dismiss_booking': {
@@ -2954,11 +2967,22 @@ async function enqueueClientTask(id, args, type) {
                 hint: 'A worker holds this vertical drill right now.'
             }, null, 2));
         }
+        // If user re-drills a previously posted leed (sharedTo === 'leedz_api'), reopen it
+        // cleanly while preserving Booking.leedId so resharing updates the existing listing.
+        if (!args._worker && booking.shared && booking.sharedTo === 'leedz_api') {
+            await prisma.booking.update({
+                where: { id: booking.id },
+                data: { shared: false, sharedTo: null, sharedAt: null, status: 'brewing' }
+            });
+            booking.shared = false;
+            booking.sharedTo = null;
+            booking.status = 'brewing';
+        }
         const proc = classifyBookingProcedural(booking, booking.client);
-        const derived = (proc && Array.isArray(proc.missing) && proc.missing.length) ? proc.missing : ['client_email'];
-        const missing = (Array.isArray(args.missing) && args.missing.length)
-            ? [...new Set([...args.missing, ...derived])]
-            : derived;
+        const derived = (proc && Array.isArray(proc.missing) && proc.missing.length) ? proc.missing : [];
+        const needPhone = (!booking.client.phone || /phone/i.test(String(args.reason || ''))) ? ['client_phone'] : [];
+        const missing = [...new Set([...(Array.isArray(args.missing) ? args.missing : []), ...derived, ...needPhone])];
+        if (!missing.length) missing.push('client_email');
         const row = await enqueueLIFO('DRILL_DOWN', {
             targetType: 'Booking',
             targetId: booking.id,
@@ -3020,10 +3044,15 @@ async function enqueueClientTask(id, args, type) {
     const label = client.company || client.name || client.email || client.id;
 
     // If DRILL_DOWN was requested by clientId/client and the client already has a live future
-    // real booking missing schema fields, target that Booking directly on the LIFO stack.
+    // real booking (unshared OR posted leedz_api when user-ordered), target that Booking on LIFO.
     if (type === 'DRILL_DOWN') {
         const liveB = await prisma.booking.findFirst({
-            where: { clientId: client.id, shared: false, status: { in: ['cold', 'brewing'] }, startDate: { gt: new Date() }, sourceUrl: { not: null } },
+            where: {
+                clientId: client.id,
+                startDate: { gt: new Date() },
+                sourceUrl: { not: null },
+                OR: [{ shared: false, status: { in: ['cold', 'brewing'] } }, ...(!args._worker ? [{ sharedTo: 'leedz_api' }] : [])]
+            },
             orderBy: { startDate: 'asc' }
         });
         if (liveB && !/^(seed:|predicted:|square:forward:)/.test(String(liveB.source || ''))) {

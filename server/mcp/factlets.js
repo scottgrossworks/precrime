@@ -521,7 +521,7 @@ async function gateContainerVendor(company, show) {
     return judgeContainerFit(VALUE_PROP, company, show, RUNTIME_CONFIG);
 }
 
-async function computeBookingTargetScore(bookingId) {
+async function computeBookingTargetScore(bookingId, opts = {}) {
     const booking = await prisma.booking.findUnique({
         where: { id: bookingId },
         include: { client: true }
@@ -551,6 +551,7 @@ async function computeBookingTargetScore(bookingId) {
     const defaultTrade = (VALUE_PROP && VALUE_PROP.trade) || (cfg && cfg.defaultTrade) || '';
     const proc = classification.classify(client, booking, {
         futureMinHours, mode, defaultTrade,
+        allowReshare: !!opts.allowReshare,
         genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
         bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],
         serviceZipPrefixes: (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [],
@@ -585,7 +586,7 @@ async function computeBookingTargetScore(bookingId) {
     if (client) await computeClientScore(client.id, null, { client, liveFactlets });
 
     // Persist status change (and judge verdict tag when status changed or first judged).
-    if (status !== booking.status) {
+    if (opts.writeStatus !== false && status !== booking.status) {
         const updateData = { status };
         if (judgeTag) {
             const baseNotes = rawNotes.trim();

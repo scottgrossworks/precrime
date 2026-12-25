@@ -284,21 +284,27 @@ function createShareHandlers(deps) {
         }
 
         // 3. Rescore via the canonical Judge before publishing.
+        // If Booking already carries leedId (reshare / in-place update), bypass acted_on_shared
+        // so both reopened bookings and already-posted leedz_api listings update via /changeLeed.
+        const isUpdate = Boolean(booking.leedId);
         const judged = await judgeAffected({
-            clientIds:   [client.id],
-            bookingIds:  [booking.id],
-            reason:      'share_booking',
-            writeStatus: true
+            clientIds:    [client.id],
+            bookingIds:   [booking.id],
+            reason:       'share_booking',
+            writeStatus:  !isUpdate,
+            allowReshare: isUpdate
         });
         const fresh = await prisma.booking.findUnique({ where: { id: bookingId } });
+        const judgedEntry = judged && Array.isArray(judged.statuses) ? judged.statuses.find(s => s.bookingId === booking.id) : null;
+        const effectiveStatus = isUpdate && judgedEntry ? judgedEntry.status : fresh.status;
 
-        if (fresh.status !== 'hot') {
+        if (effectiveStatus !== 'hot') {
             return createSuccessResponse(id, JSON.stringify({
                 mode,
                 posted: false,
                 error: 'booking_not_hot',
                 currentStatus: fresh.status,
-                judgedStatus: fresh.status,
+                judgedStatus: effectiveStatus,
                 judgedChanged: judged.changed
             }, null, 2));
         }
@@ -471,9 +477,10 @@ function createShareHandlers(deps) {
         if (mode === 'draft') {
             return createSuccessResponse(id, JSON.stringify({
                 mode: 'draft',
+                ...(isUpdate ? { isUpdate: true, existingLeedId: fresh.leedId } : {}),
                 bookingId:    fresh.id,
                 clientId:     client.id,
-                judgedStatus: fresh.status,
+                judgedStatus: effectiveStatus,
                 payload,
                 humanReadable
             }, null, 2));
@@ -493,16 +500,35 @@ function createShareHandlers(deps) {
         let postError = null;
         try {
             // addLeed needs a US location to end with the zip. Blank fields are left out.
+            // changeLeed updates an existing leedId in place; skip lc/zp when abroad (ISRAEL)
+            // because changeLeed.py hardcodes FilterCountries=["USA"] on lc geocoding.
             const lc = !abroad && payload.lc && !payload.lc.trim().endsWith(payload.zp) ? `${payload.lc.trim()} ${payload.zp}` : payload.lc.trim();
-            const fields = { ...payload, tn: payload.tn.trim().toLowerCase(), lc,
-                ph: payload.ph.replace(/\D/g, ''), email: 'false',
-                session: await getLeedzSession(cfg.companyEmail) };
+            const session = await getLeedzSession(cfg.companyEmail);
+            const endpoint = isUpdate ? 'changeLeed' : 'addLeed';
+            const fields = isUpdate
+                ? {
+                    id: fresh.leedId,
+                    tn: payload.tn.trim().toLowerCase(),
+                    ti: payload.ti,
+                    dt: payload.dt,
+                    rq: payload.rq,
+                    st: payload.st,
+                    et: payload.et,
+                    em: payload.em,
+                    ph: payload.ph.replace(/\D/g, ''),
+                    pr: payload.pr,
+                    ...(abroad ? {} : { lc, zp: payload.zp }),
+                    session
+                }
+                : { ...payload, tn: payload.tn.trim().toLowerCase(), lc,
+                    ph: payload.ph.replace(/\D/g, ''), email: 'false',
+                    session };
             const query = new URLSearchParams(Object.entries(fields).filter(([k, v]) => k === 'pr' || v));
-            const res = await fetch(`${LEEDZ_API_URL}/addLeed?${query}`, { signal: AbortSignal.timeout(30000) });
+            const res = await fetch(`${LEEDZ_API_URL}/${endpoint}?${query}`, { signal: AbortSignal.timeout(30000) });
             if (res.status === 401 || res.status === 403) _leedzSession = null;   // sign in again next time
             const body = (await res.json().catch(() => null)) || {};
             // Shared ONLY when the Leedz says so: { cd: 1, id }. A rejection is { cd: 0, er }.
-            if (!res.ok || body.cd !== 1 || !body.id) throw new Error(body.er || body.message || `Leedz did not confirm the post (HTTP ${res.status})`);
+            if (!res.ok || body.cd !== 1 || !body.id) throw new Error(body.er || body.message || `Leedz did not confirm the ${isUpdate ? 'update' : 'post'} (HTTP ${res.status})`);
             leedzId = String(body.id);
         } catch (e) {
             postError = String(e.message || e);
@@ -512,6 +538,7 @@ function createShareHandlers(deps) {
             return createSuccessResponse(id, JSON.stringify({
                 mode: 'post',
                 posted: false,
+                ...(isUpdate ? { isUpdate: true, existingLeedId: fresh.leedId } : {}),
                 error: postError,
                 payload,
                 humanReadable
@@ -532,6 +559,7 @@ function createShareHandlers(deps) {
         return createSuccessResponse(id, JSON.stringify({
             mode: 'post',
             posted: true,
+            ...(isUpdate ? { updated: true } : {}),
             leedzId,
             bookingId: fresh.id,
             clientId:  client.id,

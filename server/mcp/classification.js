@@ -226,8 +226,9 @@ function classify(client, booking, opts) {
     // ---- COLD: nothing to judge ----
     // Exhausted 3 email-recovery attempts after hard bounce -> deprecated until manually updated.
     if (client && client.draftStatus === 'bounced_dead') return cold('bounced_dead');
-    // Acted upon -> recycle to cold (can warm again next cycle).
-    if (booking && (booking.shared || booking.sharedAt || booking.leedId)) return cold('acted_on_shared');
+    // Acted upon -> recycle to cold (can warm again next cycle). Reshare preserves
+    // Booking.leedId so reopening (shared: false) or explicit allowReshare passes cleanly.
+    if (!o.allowReshare && booking && (booking.shared || booking.sharedAt)) return cold('acted_on_shared');
     if (contactedRecently(client, now, o.recontactAfterDays)) return cold('acted_on_outreach');
     // Event already passed.
     if (booking && booking.startDate && new Date(booking.startDate).getTime() < now) return cold('event_passed');

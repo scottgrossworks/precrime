@@ -48,7 +48,8 @@ function normTitle(s) {
         .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
     return k.length >= 6 ? k : '';
 }
-async function buildActedVetoSets() {
+async function buildActedVetoSets(excludeBookingIds = []) {
+    const excludeSet = new Set(Array.isArray(excludeBookingIds) ? excludeBookingIds : []);
     const emails = new Set(), orgs = new Set(), domains = new Set(), dismissedTitles = new Set();
     const addClient = (c) => {
         if (!c) return;
@@ -77,9 +78,10 @@ async function buildActedVetoSets() {
     // Use action="ignore" (BLACKLIST.md) to permanently blacklist an entire org.
     const sharedRows = await prisma.booking.findMany({
         where: { shared: true },
-        select: { title: true, sharedTo: true, client: { select: sel } }
+        select: { id: true, title: true, sharedTo: true, client: { select: sel } }
     });
     for (const r of sharedRows) {
+        if (excludeSet.has(r.id)) continue;
         if (r.sharedTo === 'dismissed') {
             const t = String(r.title || '');
             if (t && !/\(seed\)/i.test(t) && !/^Re-engagement:/i.test(t)) {
@@ -109,7 +111,7 @@ function actedVetoHit(sets, client, booking) {
     return !!(dom && sets.domains.has(dom));
 }
 
-async function judgeAffected({ clientIds, bookingIds, reason, writeStatus, intelOverride }) {
+async function judgeAffected({ clientIds, bookingIds, reason, writeStatus, intelOverride, allowReshare }) {
     if (writeStatus === undefined) writeStatus = true;
 
     // PAST-DUE SHORTCUT (standing rule 2026-07-13): a booking whose date has passed is dead —
@@ -149,11 +151,13 @@ async function judgeAffected({ clientIds, bookingIds, reason, writeStatus, intel
     // ALREADY emailed/dismissed/shared -- matched by email, normalized company name, or website
     // domain, across ANY duplicate/variant client row -- it must NOT resurface as hot. This is
     // the fix for "I already contacted/dismissed them but they're hot again".
-    const actedSets = await buildActedVetoSets();
+    const excludeIds = (reason === 'share_booking' || reason === 'user_reopen') ? Array.from(bookingIdSet) : [];
+    const actedSets = await buildActedVetoSets(excludeIds);
 
     const changed = [];
     const errors  = [];
     const labels  = [];   // human names of the bookings actually judged (not skipped)
+    const statuses = [];
     for (const b of bookings) {
         try {
             // TERMINAL hard skip (unification 2026-07-20): 'contacted' = outreach went
@@ -164,12 +168,13 @@ async function judgeAffected({ clientIds, bookingIds, reason, writeStatus, intel
             // Past-due hard skip: zero classification, zero LLM. Expiry demotes it.
             if (b.startDate && new Date(b.startDate) < new Date()) continue;
             labels.push(labelOf(b));
-            const score = await computeBookingTargetScore(b.id);
+            const score = await computeBookingTargetScore(b.id, { allowReshare: !!allowReshare, writeStatus });
             if (!score || !score.status) continue;
             let target = score.status;
             if (target === 'hot' && actedVetoHit(actedSets, b.client, b)) {
                 target = 'cold';   // org already contacted/shared, or event title already dismissed
             }
+            statuses.push({ bookingId: b.id, status: target });
             if (target !== b.status) {
                 if (writeStatus) {
                     await prisma.booking.update({ where: { id: b.id }, data: { status: target } });
@@ -200,6 +205,7 @@ async function judgeAffected({ clientIds, bookingIds, reason, writeStatus, intel
         affectedBookingIds: Array.from(bookingIdSet),
         affectedClientIds:  uniqueClientIds,
         changed,
+        statuses,
         labels,
         clientScores,
         clientScore: lastScore,
