@@ -418,28 +418,22 @@ function createShareHandlers(deps) {
             }, null, 2));
         }
         if (!words || (mode === 'draft' && !dictated.length)) {
-            const plain = (s) => String(s || '').replace(/https?:\S+/g, '').trim();
-            const phoneMatches = `${fresh.notes || ''} ${client.clientNotes || ''} ${client.dossier || ''}`.match(/(?:\+?\d[\d\s().-]{6,}\d)/g) || [];
-            const primaryDigits = String(client.phone || '').replace(/\D/g, '');
-            const extraPhones = [...new Set(phoneMatches.map(p => p.trim()).filter(p => {
-                if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(p)) return false;
-                const d = p.replace(/\D/g, '');
-                return d.length >= 7 && d !== primaryDigits;
-            }))];
+            const cleanText = (s) => String(s || '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim();
+            const clientNotes = [
+                client.website ? `Website: ${cleanText(client.website)}` : '',
+                fresh.sourceUrl ? `Event URL: ${cleanText(fresh.sourceUrl)}` : '',
+                cleanText(client.clientNotes),
+                cleanText(fresh.notes),
+                cleanText(String(client.dossier || '').slice(-1200))
+            ].filter(Boolean).join(' | ');
             const composed = await composeLeed({
                 title: fresh.title,
                 date: new Date(st).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' }),
                 startTime: timeUnknown ? 'not confirmed' : fresh.startTime,
                 location: fresh.location,
                 client: client.company || client.name,
-                website: client.website || '',
-                sourceUrl: fresh.sourceUrl || '',
-                extraPhones,
-                clientNotes: plain(client.clientNotes || ''),
-                about: plain(fresh.description),
-                // Internal stamps ([start time defaulted ...], [judge: hot] ...) are not facts.
-                researchNotes: plain(String(fresh.notes || '').split(/\[(?:start time defaulted|judge:)/)[0]),
-                aboutTheClient: plain(client.dossier).slice(-1200)
+                about: cleanText(fresh.description),
+                clientNotes
             }, fresh);
             if (composed.errors) {
                 return createSuccessResponse(id, JSON.stringify({
@@ -454,10 +448,6 @@ function createShareHandlers(deps) {
         }
         if (mode === 'draft') words = { ...words, ...draftCheck.drafts };
         _leedText.set(fresh.id, words);
-        const isPaidListing = Number(fresh.leedPrice || 0) > 0;
-        const paidNotesWarning = (isPaidListing && PRECRIME_MODE === 'interactive' && words.rqDraft && !draftCheck.drafts.rqDraft)
-            ? 'Paid leed: Notes (rq) is shown before purchase — ask the user whether to keep or edit rqDraft before posting.'
-            : null;
 
         // 5. Build marketplace payload server-side from DB hard fields plus
         // validated share-skill prose drafts: tn, ti, lc, dt, rq, st, et, zp,
@@ -495,7 +485,6 @@ function createShareHandlers(deps) {
             return createSuccessResponse(id, JSON.stringify({
                 mode: 'draft',
                 ...(isUpdate ? { isUpdate: true, existingLeedId: fresh.leedId } : {}),
-                ...(paidNotesWarning ? { askUserBeforePost: paidNotesWarning } : {}),
                 bookingId:    fresh.id,
                 clientId:     client.id,
                 judgedStatus: effectiveStatus,
