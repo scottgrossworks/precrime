@@ -566,6 +566,10 @@ const TOOL_DEFS = [
                                         type: 'boolean',
                                         description: 'bookings only: filter by whether the booking has already been shared.'
                                     },
+                                    sharedTo: {
+                                        type: 'string',
+                                        description: 'bookings only: filter by sharedTo (e.g. "leedz_api" for marketplace-posted leedz).'
+                                    },
                                     future: {
                                         type: 'boolean',
                                         description: 'bookings only: when true, only bookings with startDate >= now.'

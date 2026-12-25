@@ -161,6 +161,7 @@ function createFindHandlers(deps) {
         // every imported payment record.
         if (filters.source) where.source = { contains: filters.source };
         if (filters.shared !== undefined) where.shared = !!filters.shared;
+        if (filters.sharedTo) where.sharedTo = String(filters.sharedTo);
         if (filters.future === true) where.startDate = { gte: new Date() };
         if (filters.startDateGte) {
             where.startDate = Object.assign(where.startDate || {}, { gte: new Date(filters.startDateGte) });

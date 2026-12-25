@@ -366,7 +366,17 @@ async function handlePipeline(id, params) {
             if (expanded.missingRows.length) {
                 return createErrorResponse(id, -32602, `Row ${expanded.missingRows.join(', ')} is not in the last table shown. Run status or find first, then share by row.`);
             }
-            let resolvedId = expanded.ids[0] || args.bookingId;
+            const shareList = expanded.ids.length ? expanded.ids : (args.bookingId ? [args.bookingId] : []);
+            if (shareList.length > 1) {
+                const results = [];
+                for (const bid of shareList) {
+                    const sub = await pipelineShareBooking(id, { ...args, bookingId: bid, bookingIds: undefined });
+                    const txt = sub?.result?.content?.[0]?.text || sub?.error?.message || '';
+                    try { results.push(JSON.parse(txt)); } catch (_) { results.push({ bookingId: bid, raw: txt }); }
+                }
+                return createSuccessResponse(id, JSON.stringify({ mode: args.mode || 'draft', count: results.length, results }, null, 2));
+            }
+            let resolvedId = shareList[0];
             if (resolvedId) {
                 const isBk = await prisma.booking.findUnique({ where: { id: resolvedId }, select: { id: true } });
                 if (!isBk) {
@@ -2937,6 +2947,22 @@ async function pipelineEnqueue(id, args) {
 
 
 async function enqueueClientTask(id, args, type) {
+    if (!args.bookingId && Array.isArray(args.bookingIds) && args.bookingIds.length) {
+        const exp = expandLastRows(args.bookingIds);
+        if (exp.missingRows.length) return createErrorResponse(id, -32602, `Rows ${exp.missingRows.join(', ')} are not in the last table shown.`);
+        const bids = exp.ids;
+        if (bids.length === 1) {
+            args = { ...args, bookingId: bids[0], bookingIds: undefined };
+        } else if (bids.length > 1) {
+            const results = [];
+            for (const bid of bids) {
+                const sub = await enqueueClientTask(id, { ...args, bookingId: bid, bookingIds: undefined }, type);
+                const txt = sub?.result?.content?.[0]?.text || sub?.error?.message || '';
+                try { results.push(JSON.parse(txt)); } catch (_) { results.push({ bookingId: bid, raw: txt }); }
+            }
+            return createSuccessResponse(id, JSON.stringify({ status: 'BATCH_ENQUEUED', count: results.length, results }, null, 2));
+        }
+    }
     // Expand row numbers ("4", "row 4", "#4") passed in bookingId or client into Booking.id cleanly.
     const rowHint = args.bookingId || (/^(?:row\s*|#)?\d+$/i.test(String(args.client || '').trim()) ? args.client : '');
     if (rowHint) {
