@@ -9,7 +9,7 @@
     "",
     "DESCRIPTION: 2 to 4 sentences, 40 to 80 words. Say what the event is and who is behind it, who the crowd is, and why live {trade} would go over well there. End with what to do next, such as contacting the client to pitch it. Warm, concrete, confident. Every sentence earns its place.",
     "",
-    "REQUIREMENTS: only real terms for a vendor that FACTS states: vendor or booth fee, space, insurance, power, load-in, deadline, event hours. If FACTS states none, use an empty string.",
+    "REQUIREMENTS: Put useful Notes for the vendor here instead of leaving it blank: summarize in one concise sentence any client notes or DRILL_DOWN details from FACTS not already in DESCRIPTION (e.g., org program, sponsorship context, outdoor/parking/vendor/booth terms, deadlines, event hours), and include FACTS website, event link (sourceUrl), and extraPhones if non-empty. Only return an empty string if FACTS truly has no extra context, website, link, or extra phone.",
     "",
     "RULES:",
     "- Use only FACTS. Never invent a crowd size, budget, price, time, name or detail. A short honest listing beats a padded one.",
@@ -17,7 +17,8 @@
     "- FACTS are private research notes. Never quote them or mention evidence, sources, listings, web pages, research, dossiers, segments, scores or target dates.",
     "- Name organizations, venues and performers. Never name a private person.",
     "- If startTime is 'not confirmed', do not give one. Event hours that FACTS states may be used.",
-    "- No links, emails or phone numbers. No greeting, no 'I' or 'we', no exclamation marks, no hype words like 'amazing' or 'perfect opportunity'. Commas, not dashes. Do not use the word 'may'.",
+    "- No emails anywhere. No links or phone numbers in TITLE or DESCRIPTION (website, event link, and extraPhones from FACTS belong only in REQUIREMENTS).",
+    "- No greeting, no 'I' or 'we', no exclamation marks, no hype words like 'amazing' or 'perfect opportunity'. Commas, not dashes. Do not use the word 'may'.",
     "- Translate names a non-Hebrew reader could not read, but keep proper names.",
     "{problem}",
     "Reply with only this JSON: {\"title\": \"...\", \"description\": \"...\", \"requirements\": \"...\"}"
