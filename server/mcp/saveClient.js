@@ -13,11 +13,12 @@ const { prisma } = require('./db');
 const { createSuccessResponse, createErrorResponse } = require('./responses');
 const verify = require('./verify');
 const { isGenericEmail } = require('./factlets');
+const { isValidEmailAddress } = require('./classification');
 const { stripBannedDashes } = require('./textSanitize');
 const { normalizeBookingDatesForSave } = require('./dates');
 const { judgeAffected, actedOnData } = require('./judge');
 const { logSessionEvent } = require('./sessionLog');
-const { VALUE_PROP } = require('./runtime');
+const { VALUE_PROP, SCORING } = require('./runtime');
 
 // A client with NO booking can never be enriched or promoted (both require a future
 // booking), so it sits as a permanent zombie. Every NEW client is therefore born with a
@@ -206,6 +207,14 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId, ca
     // skills/client-finder.md to find the decision-maker's direct email first.
     // The save is rejected outright so the agent cannot "claim" the client with
     // a junk email and move on.
+    if (patch.email && typeof patch.email === 'string' && patch.email.trim()) {
+        if (!isValidEmailAddress(patch.email)) {
+            await logSessionEvent(sessionId, 'save_rejected_invalid_email', { email: patch.email, name: patch.name, company: patch.company });
+            return createErrorResponse(id, -32602,
+                `Malformed or obfuscated email rejected: "${patch.email}". Do NOT save placeholders like "[email protected]". Find the real email address or omit the email field.`
+            );
+        }
+    }
     if (patch.email && typeof patch.email === 'string' && patch.email.includes('@') && isGenericEmail(patch.email)) {
         await logSessionEvent(sessionId, 'save_rejected_generic_email', { email: patch.email, name: patch.name, company: patch.company });
         return createErrorResponse(id, -32602,
@@ -894,46 +903,87 @@ async function pipelineSave(id, clientId, patch, sessionId, judge, factletId, ca
     // immediately push a DRILL_DOWN onto the LIFO stack so the conductor freezes horizontal
     // work and goes vertical to complete the lead right away.
     const verticalDrillsQueued = [];
-    if (Array.isArray(patch.bookings) && patch.bookings.length > 0 && callerScope !== 'DRILL_DOWN'
-        && enqueueLIFO && classifyBookingProcedural) {
+    if (callerScope !== 'DRILL_DOWN' && enqueueLIFO && classifyBookingProcedural) {
         try {
             const freshClient = await prisma.client.findUnique({ where: { id: clientId } });
-            const liveWithProof = await prisma.booking.findMany({
-                where: {
-                    clientId,
-                    shared: false,
-                    status: { in: ['cold', 'brewing'] },
-                    startDate: { gt: new Date() },
-                    sourceUrl: { not: null }
-                }
-            });
-            for (const b of liveWithProof) {
-                if (/^(seed:|predicted:|square:forward:)/.test(String(b.source || ''))) continue;
-                const proc = classifyBookingProcedural(b, freshClient);
-                if (!proc || proc.state !== 'brewing' || !Array.isArray(proc.missing) || !proc.missing.length) continue;
-                const alreadyOpen = await prisma.task.findFirst({
-                    where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: b.id, status: { in: ['ready', 'claimed'] } },
-                    select: { id: true }
-                });
-                if (alreadyOpen) continue;
-                const priorDone = await prisma.task.count({
-                    where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: b.id, status: 'done' }
-                });
-                if (priorDone >= 3) continue;
-                const drillRow = await enqueueLIFO('DRILL_DOWN', {
-                    sessionId: sessionId || null,
-                    targetType: 'Booking',
-                    targetId: b.id,
-                    dedupTarget: true,
-                    input: {
+            if (Array.isArray(patch.bookings) && patch.bookings.length > 0) {
+                const liveWithProof = await prisma.booking.findMany({
+                    where: {
                         clientId,
-                        missing: proc.missing,
-                        startDate: b.startDate,
-                        attempt: priorDone + 1,
-                        reason: `auto_vertical_on_save:${callerScope || 'save'}`
+                        shared: false,
+                        status: { in: ['cold', 'brewing'] },
+                        startDate: { gt: new Date() },
+                        sourceUrl: { not: null }
                     }
                 });
-                verticalDrillsQueued.push({ taskId: drillRow.id, bookingId: b.id, missing: proc.missing });
+                for (const b of liveWithProof) {
+                    if (/^(seed:|predicted:|square:forward:)/.test(String(b.source || ''))) continue;
+                    const proc = classifyBookingProcedural(b, freshClient);
+                    if (!proc || proc.state !== 'brewing' || !Array.isArray(proc.missing) || !proc.missing.length) continue;
+                    const alreadyOpen = await prisma.task.findFirst({
+                        where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: b.id, status: { in: ['ready', 'claimed'] } },
+                        select: { id: true }
+                    });
+                    if (alreadyOpen) continue;
+                    const priorDone = await prisma.task.count({
+                        where: { type: 'DRILL_DOWN', targetType: 'Booking', targetId: b.id, status: 'done' }
+                    });
+                    if (priorDone >= 5) continue;
+                    const drillRow = await enqueueLIFO('DRILL_DOWN', {
+                        sessionId: sessionId || null,
+                        targetType: 'Booking',
+                        targetId: b.id,
+                        dedupTarget: true,
+                        input: {
+                            clientId,
+                            missing: proc.missing,
+                            startDate: b.startDate,
+                            attempt: priorDone + 1,
+                            reason: `auto_vertical_on_save:${callerScope || 'save'}`
+                        }
+                    });
+                    verticalDrillsQueued.push({ taskId: drillRow.id, bookingId: b.id, missing: proc.missing });
+                }
+            } else if (freshClient && !freshClient.sentAt
+                && !['sent', 'bounced_dead', 'dismissed'].includes(String(freshClient.draftStatus || ''))
+                && !String(freshClient.source || '').startsWith('square:')) {
+                // Client-only warm/booker save (e.g. wine bar, venue, country club with no 2027 event page yet):
+                // auto-queue a LIFO DRILL_DOWN when missing a direct decision-maker email or person name.
+                const { isValidEmailAddress, isGenericEmail, isOrgName, isDeptEmailAddress, firstNameFromEmail } = require('./classification');
+                const em = String(freshClient.email || '').trim();
+                const genericPrefixes = ((SCORING || {}).booking && SCORING.booking.genericEmailPrefixes) || [];
+                const orgTokens = ((SCORING || {}).classification && SCORING.classification.orgNameTokens) || [];
+                const needsEmail = !isValidEmailAddress(em) ? ['client_email']
+                    : (isGenericEmail(em, genericPrefixes) ? ['client_email_generic'] : []);
+                const nm = String(freshClient.name || '').trim();
+                const needsPerson = (!nm || (!isDeptEmailAddress(em) && !firstNameFromEmail(em)
+                    && (isOrgName(nm, orgTokens) || (freshClient.company && nm.toLowerCase() === String(freshClient.company).trim().toLowerCase()))))
+                    ? ['client_name_not_person'] : [];
+                const cMissing = [...needsPerson, ...needsEmail];
+                if (cMissing.length) {
+                    const alreadyOpenC = await prisma.task.findFirst({
+                        where: { type: 'DRILL_DOWN', targetType: 'Client', targetId: clientId, status: { in: ['ready', 'claimed'] } },
+                        select: { id: true }
+                    });
+                    const priorDoneC = await prisma.task.count({
+                        where: { type: 'DRILL_DOWN', targetType: 'Client', targetId: clientId, status: 'done' }
+                    });
+                    if (!alreadyOpenC && priorDoneC < 4) {
+                        const drillRow = await enqueueLIFO('DRILL_DOWN', {
+                            sessionId: sessionId || null,
+                            targetType: 'Client',
+                            targetId: clientId,
+                            dedupTarget: true,
+                            input: {
+                                clientId,
+                                missing: cMissing,
+                                attempt: priorDoneC + 1,
+                                reason: `auto_vertical_client_on_save:${callerScope || 'save'}`
+                            }
+                        });
+                        verticalDrillsQueued.push({ taskId: drillRow.id, clientId, missing: cMissing });
+                    }
+                }
             }
             if (verticalDrillsQueued.length && wakeConductor) wakeConductor();
         } catch (e) {

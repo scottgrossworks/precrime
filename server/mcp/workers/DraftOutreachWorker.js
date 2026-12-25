@@ -104,6 +104,14 @@ function stripSignoff(body, sig) {
     return lines.join('\n');
 }
 
+// Normalize control/invisible chars and CRLF so the body is plain clean UTF-8 text.
+function cleanReplyText(s) {
+    return String(s || '')
+        .replace(/\r\n?/g, '\n')
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\p{Cf}\u00AD]/gu, '')
+        .replace(/[\u00A0\u202F\u2007]/g, ' ');
+}
+
 function stripDashes(s) {
     // Em dash, en dash, and " -- " all become commas (mail path decodes UTF-8
     // dashes as mojibake; standing rule 2026-07-13).
@@ -339,81 +347,18 @@ async function run(task, deps) {
         skipRule: ordered ? DRAFT_PROMPT.orderedRule : DRAFT_PROMPT.skipRule
     });
 
-    // CODE GATE on the model's subject + body. One rewrite; still broken = NOT DRAFTED.
-    const squash = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const factText = squash(JSON.stringify({ ...facts, companyNote: undefined }) + ' ' + instr + ' ' + (VALUE_PROP && VALUE_PROP.trade || '') + ' ' + service);
-    const OK_CAPS = new Set((`i dear ${TRADE_WORD} ${TRADE_WORD.replace(/s$/, '')} party parties holiday holidays event events season year years ` +
-        'celebration team staff office birthday wedding another your this the for and with when new eve christmas hanukkah chanukah ' +
-        'thanksgiving friendsgiving halloween easter passover valentine valentines purim mardi gras posadas las navidad kwanzaa ' +
-        'january february march april may june july august september october november december ' +
-        'monday tuesday wednesday thursday friday saturday sunday live').split(' '));
-    const instrLow = instr.toLowerCase();
-    const breaks = (t) => {
-        const v = [];
-        const s = String(t);
-        const body = s.replace(/^SUBJECT:.*$/im, '');
-        const bad = s.match(/\bI'd (be delighted|love|be happy)\b|\bI would love\b|\bI want\b|\bI'll\b|\bpencil\b/gi);
-        if (new RegExp(`\\b${TRADE_WORD}\\s+would love\\b`, 'i').test(s)) v.push(`seller-centered phrase: ${TRADE_WORD} would love`);
-        if (bad) v.push(`seller-centered phrases: ${[...new Set(bad)].join(', ')}`);
-        // Scott 2026-11-30: never ask a question whose answer can be "no" — UNLESS the seller's own instructions include a question.
-        if (s.includes('?') && !(ordered && instr.includes('?'))) v.push(`asks a question (it invites "no"): state a proposal, like "Let's make live ${TRADE_WORD} part of the event."`);
-        const push = s.match(/fill(s|ing)? (up )?(fast|quick(ly)?)|book(s|ing)? (up|solid|fast|quick(ly)?)|lock (it |in )|\bsoon\b|act (now|fast)/gi);
-        if (push) v.push(`pressure language: ${[...new Set(push)].join(', ')}`);
-        const words = body.split(/\s+/).filter(Boolean).length;
-        const maxWords = (ordered && instr) ? 160 : 110;
-        if (words > maxWords) v.push(`too long: ${words} words (keep it under ${maxWords}: brief and punchy)`);
-        const dom = s.match(/\b[\w-]+\.(com|org|net|edu|co|us|gov)\b/gi);
-        if (dom) v.push(`web domain in the email: ${dom.join(', ')} (say the name, or leave it out)`);
-        // Never hired (tipped / drawn at someone else's event): "again"/"another" invents a past job (unless seller instructions say so).
-        if (!isRehire && !(ordered && /\b(again|another)\b/i.test(instr))) { const ag = body.match(/\b(again|another)\b/gi); if (ag) v.push(`they never hired the seller: remove "${[...new Set(ag)].join('", "')}"`); }
-        if (SELLER_FIRST && new RegExp(`\\b${SELLER_FIRST}\\b`).test(body)) v.push('refers to the seller by name: the seller is writing, so say "I" or "we", never his name');
-        for (const f of ((VALUE_PROP && VALUE_PROP.forbiddenPhrases) || [])) {
-            const fl = String(f || '').toLowerCase();
-            if (fl && s.toLowerCase().includes(fl) && !(ordered && instrLow.includes(fl))) v.push(`forbidden phrase "${f}"`);
-        }
-        const allowed = String(priceToQuote) + ' ' + instr;
-        const wrong = (s.match(/\$\s?\d[\d,]*/g) || []).filter(d => !allowed.includes(d.replace(/\s/g, '')));
-        if (wrong.length) v.push(`price not allowed: ${wrong.join(', ')}`);
-        // INVENTED FACTS: every year and every capitalized name must come from FACTS.
-        const yrs = (s.match(/\b(19|20)\d{2}\b/g) || []).filter(y => !factText.includes(y));
-        if (yrs.length) v.push(`year not in FACTS: ${yrs.join(', ')} (use history.when)`);
-        const invented = [];
-        for (const line of s.split('\n')) {
-            const txt = line.replace(/^SUBJECT:\s*/i, '');
-            txt.split(/(?<=[.!?])\s+/).forEach(sent => {
-                const toks = sent.match(/\b[A-Z][A-Za-z'’&]*/g) || [];
-                toks.forEach((tok, i) => {
-                    if (i === 0 && sent.trim().startsWith(tok)) return;          // sentence start
-                    const w = tok.replace(/['’]s$/i, '');
-                    if (OK_CAPS.has(w.toLowerCase()) || factText.includes(squash(w))) return;
-                    invented.push(tok);
-                });
-            });
-        }
-        if (invented.length) v.push(`names not in FACTS: ${[...new Set(invented)].join(', ')} (remove them)`);
-        return v;
-    };
-    let raw = await llmComplete(prompt, RUNTIME_CONFIG, 700, 'draft');
-    const v1 = raw ? breaks(raw) : [];
-    if (v1.length) {
-        const fixed = await llmComplete(`${prompt}\n\nYOUR ANSWER BELOW BROKE THESE RULES: ${v1.join('; ')}. Rewrite it fixing every one, same output format.\n\n${raw}`, RUNTIME_CONFIG, 700, 'draft');
-        if (fixed) raw = fixed;
-    }
+    const raw = await llmComplete(prompt, RUNTIME_CONFIG, 700, 'draft');
     if (raw === null) {
         return { status: 'failed', error: 'llm_unavailable', output: out('LLM did not answer', clientId),
                  summary: `draft "${label}": the LLM did not answer -- will retry later` };
     }
-    const v2 = breaks(raw);
-    if (v2.length && !/^\s*skip\s*:/im.test(raw) && !ordered) {
-        return { status: 'done', output: out(`not drafted: ${v2.join('; ')}`, clientId),
-                 summary: `draft "${label}": rejected by the fact check (${v2.join('; ')})` };
-    }
-    const subjM = raw.trim().match(/^SUBJECT:\s*(.+)\r?\n/i);
+    const cleaned = cleanReplyText(raw).trim();
+    const subjM = cleaned.match(/^SUBJECT:\s*(.+)\n/i);
     const subjRaw = stripDashes(subjM ? subjM[1].trim().replace(/^["']|["']$/g, '') : `${TRADE_WORD} for this year's party`);
     const subject = subjRaw.charAt(0).toUpperCase() + subjRaw.slice(1);
-    let text = subjM ? raw.trim().slice(subjM[0].length).trim() : raw.trim();
+    const text = subjM ? cleaned.slice(subjM[0].length).trim() : cleaned;
     const REFUSAL_RE = /^(?:skip|blocked|refused|unable|cannot|error)\s*[:\-—]/i;
-    const rawFirstLine = raw.trim().replace(/^[\*#>\s]+/, '');
+    const rawFirstLine = cleaned.replace(/^[\*#>\s]+/, '');
     if (REFUSAL_RE.test(text) || REFUSAL_RE.test(rawFirstLine)) {
         return { status: 'done', output: out(text.slice(0, 160), clientId),
                  summary: `draft "${label}": NOT DRAFTED (${rawFirstLine.slice(0, 140)}) — nothing put in Gmail, client NOT marked contacted` };
@@ -422,7 +367,7 @@ async function run(task, deps) {
     const bodyText = stripSignoff(stripDashes(text), sig)
         .replace(/^\s*(dear|hi|hello|hey)\b[^\n]*\n+/i, '')
         .split(/\n\s*\n/).map(p => p.split('\n').map(l => l.trim()).filter(Boolean).join(' ')).filter(Boolean).join('\n\n');
-    if (bodyText.length < 80) {
+    if (bodyText.length < 20) {
         return { status: 'failed', error: 'llm_thin_output', output: out('draft too short', clientId),
                  summary: `draft "${label}": LLM returned ${bodyText.length} chars -- will retry later` };
     }

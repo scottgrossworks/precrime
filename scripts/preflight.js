@@ -17,7 +17,8 @@ const path = require('path');
 const cfg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'precrime_config.json'), 'utf8'));
 const BRIDGE = 'http://127.0.0.1:12306/mcp';
 const GMAIL_TOKEN = 'http://127.0.0.1:7000/token';
-const LEEDZ = 'http://127.0.0.1:4000/';
+const LEEDZ_PORT = Number(cfg.leedzPort) || 4000;
+const LEEDZ = `http://127.0.0.1:${LEEDZ_PORT}/`;
 const LOW_CREDIT_WARN = 25, LOW_CREDIT_FATAL = 2;
 
 const fatal = [], warn = [];
@@ -107,8 +108,8 @@ async function llm() {
 }
 
 async function leedz() {
-    try { await fetch(LEEDZ, { signal: AbortSignal.timeout(3000) }); ok('Leedz server :4000 up'); }
-    catch (_) { warn.push('LEEDZ: server not on :4000 (PRECRIME reads the shared DB directly, so this is not blocking)'); }
+    try { await fetch(LEEDZ, { signal: AbortSignal.timeout(3000) }); ok(`Leedz server :${LEEDZ_PORT} up`); }
+    catch (_) { warn.push(`LEEDZ: server not on :${LEEDZ_PORT} (PRECRIME reads the shared DB directly, so this is not blocking)`); }
 }
 
 (async () => {

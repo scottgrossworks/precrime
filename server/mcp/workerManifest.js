@@ -39,7 +39,7 @@ const WORKER_MANIFEST = {
             extensions: ['developer']
         }
     },
-    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse', 'enqueue'], tools: ['pipeline', 'find'], maxTurns: 20, maxSearches: 10, model: 'worker' },
+    DRILL_DOWN:          { skill: 'drill-down.md',          extensions: ['web'], actions: [...SAVE_COMPLETE, 'browse', 'enqueue'], tools: ['pipeline', 'find'], maxTurns: 28, maxSearches: 18, model: 'worker' },
     DRILL_CONTAINER:     { skill: 'drill-container.md',     extensions: ['web'], actions: SAVE_COMPLETE,                tools: ['pipeline', 'find'] },
     DISCOVER_SOURCES:    { skill: 'discover-sources.md',    extensions: ['web'], actions: ['get_config', 'complete_task', 'add_sources'], tools: ['pipeline', 'trades'] },
     // MINE_REASON (2026-08-08): the curiosity worker -- given one recontact

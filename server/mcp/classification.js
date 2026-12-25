@@ -16,6 +16,7 @@
 const DEFAULT_GENERIC_PREFIXES = [
     'info', 'contact', 'hello', 'support', 'admin', 'office', 'sales',
     'events', 'bookings', 'team', 'mail', 'help', 'noreply',
+    'newsletter', 'subscribe', 'unsubscribe', 'thelist', 'list', 'listings',
     // event / vendor role inboxes -- never a real decision-maker
     'expo', 'vendor', 'vendors', 'exhibitor', 'exhibitors', 'exhibits',
     'booth', 'booths', 'registration', 'register', 'tickets', 'boxoffice',
@@ -39,6 +40,12 @@ function isGenericEmail(email, prefixes) {
     const set = new Set((prefixes && prefixes.length ? prefixes : DEFAULT_GENERIC_PREFIXES));
     const prefix = String(email).split('@')[0].toLowerCase().replace(/[^a-z]/g, '');
     return set.has(prefix);
+}
+
+function isValidEmailAddress(email) {
+    const s = String(email || '').trim();
+    if (!s || /\[?\s*email\s*[\s_-]*protected\s*\]?/i.test(s)) return false;
+    return /^[^\s@<>[\]()]+@[^\s@<>[\]()]+\.[A-Za-z]{2,}$/.test(s);
 }
 
 // True when `name` looks like an organization / team / role rather than a person.
@@ -176,7 +183,7 @@ function cold(reason) {
  *                            defaultTrade is the VALUE_PROP trade used to INFER a missing
  *                            booking trade in outreach mode (see the trade gate below).
  */
-const DEPT_EMAIL_RE = /^(info|contact|hello|hi|events?|activities|programs?|bookings?|recreation|community|hospitality|volunteer(?:ing|s)?|calendar|entertainment|festivals?|parade|tetparade|vendors?|senior(?:s|center)?|marketing|pr|social|concierge|catering|banquets?|director|sales|admin|office|support|team|staff|press|media|news|mail|help|billing|noreply|no-reply|general|enquiries|inquiries|registration|tickets|boxoffice|sponsors?|partnerships?)$/i;
+const DEPT_EMAIL_RE = /^(info|contact|hello|hi|events?|activities|programs?|bookings?|recreation|community|hospitality|volunteer(?:ing|s)?|calendar|entertainment|festivals?|parade|tetparade|vendors?|senior(?:s|center)?|marketing|pr|social|concierge|catering|banquets?|director|sales|admin|office|support|team|staff|press|media|news|mail|help|billing|noreply|no-reply|general|enquiries|inquiries|registration|tickets|boxoffice|sponsors?|partnerships?|thelist|list|listings)$/i;
 const VALID_NAME_ONSET_RE = /^(?:[aeiouy]|[bcdfghjklmnpqrstvwxz][aeiouy]|(?:bl|br|ch|cl|cr|dr|fl|fr|gh|gl|gr|kh|kl|kr|ph|pl|pr|sc|sh|sk|sl|sm|sn|sp|st|sw|th|tr|tw|wh|wr))/i;
 
 // Single source of truth for inferring a real first name from an email address
@@ -292,7 +299,7 @@ function classify(client, booking, opts) {
         missing.push('client_name_not_person');
     }
 
-    if (!email) missing.push('client_email');
+    if (!isValidEmailAddress(email)) missing.push('client_email');
     else if (isGenericEmail(email, prefixes)) missing.push('client_email_generic');
 
     if (!booking) {
@@ -322,7 +329,7 @@ function classify(client, booking, opts) {
         // ready, until the trade is confirmed (the reply / enrichment writes it).
         const tradeInferable = mode === 'outreach' && nonEmpty(defaultTrade);
         if (!nonEmpty(booking.trade) && !tradeInferable) missing.push('trade');
-        if (!nonEmpty(booking.title) && !nonEmpty(booking.description)) missing.push('title');
+        if (!nonEmpty(booking.title)) missing.push('title');
     }
 
     // Decide on FIELDS + event timing ONLY -- no factlet dependency. A complete lead
@@ -487,7 +494,7 @@ function classifyClientAccountBased(client, opts) {
     const name = client.name ? String(client.name).trim() : '';
     if (!name) missing.push('client_name');
     const email = client.email ? String(client.email).trim() : '';
-    if (!email) missing.push('client_email');
+    if (!isValidEmailAddress(email)) missing.push('client_email');
     else if (isGenericEmail(email, prefixes)) missing.push('client_email_generic');
     const dossier = String(client.dossier || '').trim();
     const isStubOnly = !dossier || (dossier.length < 180 && /Client created from initial discovery/i.test(dossier));
@@ -506,5 +513,5 @@ function bouncedEmailsInDossier(dossier) {
     return [...out];
 }
 
-module.exports = { contactedRecently, isPredictedBooking, banText, bookingZip, classify, classifyClientAccountBased, isGenericEmail, isOrgName, firstNameFromEmail, isDeptEmailAddress, classifyEventClass, eventClassRank,
+module.exports = { contactedRecently, isPredictedBooking, banText, bookingZip, classify, classifyClientAccountBased, isGenericEmail, isValidEmailAddress, isOrgName, firstNameFromEmail, isDeptEmailAddress, classifyEventClass, eventClassRank,
     statesForZipPrefixes, detectTextStates, bouncedEmailsInDossier };   // reused by the source admission gate (sourceQueue.js) & bounce recovery

@@ -99,8 +99,17 @@ function wave1HorizonBlock() {
         const rest = txt.slice(firstIdx);
         const calM = rest.match(/### Calendar\r?\n([\s\S]*?)(?:\r?\n### |\r?\n## |\r?\n- \d{2}:\d{2} |$)/);
         const seaM = rest.match(/### This season in the region\r?\n([\s\S]*?)(?:\r?\n### |\r?\n## |\r?\n- \d{2}:\d{2} |$)/);
-        const cal = calM ? calM[1].trim() : '';
+        const calRaw = calM ? calM[1].trim() : '';
         const sea = seaM ? seaM[1].trim() : '';
+        const vp = VALUE_PROP || {};
+        const cal = calRaw.split(/\r?\n/).filter(line => {
+            if (!line.trim()) return false;
+            const dm = line.match(/\((\d{4}-\d{2}-\d{2})\)/);
+            if (!dm) return true;
+            if (vp.earliestBookingDate && dm[1] < vp.earliestBookingDate) return false;
+            if (vp.latestBookingDate && dm[1] > vp.latestBookingDate) return false;
+            return true;
+        }).join('\n');
         if (!cal && !sea) return '';
         return `\nEarlier today's full-horizon Calendar & Regional events (preserve every uncovered future item through TARGET DATES To — do not drop far-horizon events on follow-up waves):\n`
             + (cal ? `Calendar:\n${cal}\n` : '')
@@ -346,6 +355,34 @@ async function planDailyTasks(ctx) {
         return { planned: 0, open: 0 };
     }
 
+    const vp = VALUE_PROP || {};
+    const { banText } = require('./classification');
+    const banned = (vp.bannedTerms || []).map(banText).filter(Boolean);
+    const activeMoves = plan.moves.filter(m => {
+        if (m.date && vp.earliestBookingDate && m.date < vp.earliestBookingDate) {
+            log(`PLAN: skipped move "${m.occasion}" (date ${m.date} before TARGET DATES From ${vp.earliestBookingDate}).`);
+            return false;
+        }
+        if (m.date && vp.latestBookingDate && m.date > vp.latestBookingDate) {
+            log(`PLAN: skipped move "${m.occasion}" (date ${m.date} after TARGET DATES To ${vp.latestBookingDate}).`);
+            return false;
+        }
+        if (!banned.length) return true;
+        const hay = banText(`${m.occasion} ${m.why} ${m.hunt}`);
+        const hit = banned.find(b => hay.includes(b));
+        if (hit) {
+            log(`PLAN: skipped move "${m.occasion}" (matches banned term "${hit}" in BLACKLIST/VALUE_PROP).`);
+            return false;
+        }
+        return true;
+    });
+    if (!activeMoves.length) {
+        _failAt = Date.now();
+        _replan = false;
+        log('PLAN: all planned moves fell outside TARGET DATES or matched banned terms; retrying in 10 minutes.');
+        return { planned: 0, open: 0 };
+    }
+
     // Cancel any unstarted PlanMove tasks from an older plan / earlier today before queuing the new batch.
     await prisma.task.updateMany({
         where: { targetType: 'PlanMove', status: 'ready' },
@@ -363,19 +400,6 @@ async function planDailyTasks(ctx) {
         input: { planDate: today, batchId, action: 'scan' }
     });
     if (rbTask && typeof onTaskCreated === 'function') onTaskCreated('REBOOK', rbTask);
-
-    const { banText } = require('./classification');
-    const banned = ((VALUE_PROP && VALUE_PROP.bannedTerms) || []).map(banText).filter(Boolean);
-    const activeMoves = plan.moves.filter(m => {
-        if (!banned.length) return true;
-        const hay = banText(`${m.occasion} ${m.why} ${m.hunt}`);
-        const hit = banned.find(b => hay.includes(b));
-        if (hit) {
-            log(`PLAN: skipped move "${m.occasion}" (matches banned term "${hit}" in BLACKLIST/VALUE_PROP).`);
-            return false;
-        }
-        return true;
-    });
 
     // 2. Enqueue each daily hunt directly as a Task row via FIFO (no Factlet rows!).
     for (let i = 0; i < activeMoves.length; i++) {
@@ -406,8 +430,8 @@ async function planDailyTasks(ctx) {
     }
 
     // 3. Write human-readable daily plan to logs/planner_<date>.md.
-    const vp = VALUE_PROP || {};
     const todayUtc = new Date().toISOString().slice(0, 10);
+    const calFloor = (vp.earliestBookingDate && vp.earliestBookingDate > todayUtc) ? vp.earliestBookingDate : todayUtc;
     const moveLine = (m, i) => `${i + 1}. **${m.occasion || 'Any time'}${m.date ? ` (${m.date}, ${daysAway(m.date)})` : ''}** [${kindLabel(m.kind)}]\n   - Why: ${m.why}\n   - Task: ${m.hunt}`;
     appendPlan([
         `## ${hhmm()} -- today's plan`,
@@ -415,7 +439,7 @@ async function planDailyTasks(ctx) {
         `Target dates: ${vp.earliestBookingDate || 'any'} to ${vp.latestBookingDate || 'any'}.`,
         '',
         '### Calendar',
-        ...plan.calendar.filter(c => c.date >= todayUtc).sort((a, b) => a.date.localeCompare(b.date)).map(calendarLine),
+        ...plan.calendar.filter(c => c.date >= calFloor && (!vp.latestBookingDate || c.date <= vp.latestBookingDate)).sort((a, b) => a.date.localeCompare(b.date)).map(calendarLine),
         '',
         '### This season in the region',
         ...(plan.thisSeason.length ? plan.thisSeason.map(e => `- **${e.event}**${e.date ? ` (${e.date})` : ''}: ${e.why || ''}`) : ['- (nothing out of the ordinary)']),

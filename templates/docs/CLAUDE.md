@@ -62,7 +62,7 @@ No `.env` file is part of the build. Launchers (`precrime.bat`, `goose.bat`, `he
 | `skills/enrichment-agent.md` | One-Task `ENRICH_CLIENT` worker. |
 | `skills/apply-factlet.md` | One-Task `APPLY_FACTLET` worker. |
 | `skills/show-hot-leedz.md` | One-Task `SHOW_HOT_LEEDZ` presenter. Routes share via `share_booking`, email via `share-skill.md` Step 3. |
-| `skills/share-skill.md` | Single marketplace sharing skill: drafts vendor-facing `titleDraft` / `dtDraft` / `rqDraft`, previews the server-built `share_booking` payload, and routes `leedz_api` / email share paths. |
+| `skills/share-skill.md` | Single marketplace sharing skill: previews the server-written, server-built `share_booking` payload (`server/mcp/LEED_PROMPT.json`), and routes `leedz_api` / email share paths. |
 | `skills/outreach-drafter.md` | Outreach email composition (called by `show-hot-leedz.md` for `outreach_ready` Bookings). |
 | `skills/client-finder.md` | Direct-email verification helper, called by `enrichment-agent.md`. |
 | `skills/shared/booking-detect.md` | Booking detection helper. |

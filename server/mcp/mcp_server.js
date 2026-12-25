@@ -235,21 +235,16 @@ async function gateSavedEmail(taskId, args) {
     }
     delete patch.email;
     logInfo(`email gate: task ${taskId} tried to save ${email}, never seen in anything the task read -- refused.`);
+    // Do NOT force-close the task via completeTask when an email was refused: keep it open
+    // so the worker can browse the source URL to verify the address on-page or pivot to another trail.
     if (args.completeTask && typeof args.completeTask === 'object') {
-        let o = args.completeTask.output;
-        if (typeof o === 'string') { try { o = JSON.parse(o); } catch (_) { o = { summary: o }; } }
-        if (!o || typeof o !== 'object') o = {};
-        o.summary = `EMAIL REFUSED (${email}: not on any page, search or record this task read). ` + (o.summary || '');
-        args.completeTask.output = o;
+        delete args.completeTask;
     }
     const left = Object.keys(patch).some(k => patch[k] !== null && patch[k] !== undefined && patch[k] !== '');
-    if (!left && args.completeTask && typeof args.completeTask === 'object') {
-        // The email was the whole save: nothing to write, so just close the task with the refusal.
-        const ct = args.completeTask;
-        for (const k of Object.keys(args)) delete args[k];
-        Object.assign(args, { action: 'complete_task', taskId: ct.taskId || taskId, status: ct.status || 'done', output: ct.output });
+    if (!left) {
+        return { errorOnly: `EMAIL REFUSED: ${email} was not saved because it is not in any page, search, or record read in this task. Call browse / web_read_page on the page containing it (or hunt another angle) before saving and completing.` };
     }
-    return `EMAIL REFUSED: ${email} was not saved. It is not written in any search result, page or record this task read, so it is a guess. Save only an address you saw written out.`;
+    return { warning: `EMAIL REFUSED: ${email} was not saved (other fields saved, task still open). Browse the source page directly to verify the address or keep searching before calling complete_task.` };
 }
 
 // RUN STATE, FIRST LINE OF THE STATUS REPORT.
@@ -365,8 +360,56 @@ async function handlePipeline(id, params) {
         case 'delete':         return await pipelineDelete(id, args);
         case 'rescore':        return await pipelineRescore(id, args.scope || 'all', args.procedural === true);
         case 'resolve_dates':  return createSuccessResponse(id, JSON.stringify(await resolveEventDates(args), null, 2));
-        case 'share_booking':  return await pipelineShareBooking(id, args);
-        case 'dismiss_booking': return await pipelineDismissBooking(id, args);
+        case 'share_booking': {
+            const rawShare = args.bookingId ? [args.bookingId] : (Array.isArray(args.bookingIds) ? args.bookingIds : []);
+            const expanded = expandLastRows(rawShare);
+            if (expanded.missingRows.length) {
+                return createErrorResponse(id, -32602, `Row ${expanded.missingRows.join(', ')} is not in the last table shown. Run status or find first, then share by row.`);
+            }
+            const targetId = expanded.ids[0] || args.bookingId;
+            if (targetId) {
+                const isBk = await prisma.booking.findUnique({ where: { id: targetId }, select: { id: true } });
+                if (!isBk) {
+                    const isCl = await prisma.client.findUnique({ where: { id: targetId }, select: { company: true, name: true } });
+                    if (isCl) {
+                        return createSuccessResponse(id, JSON.stringify({
+                            mode: args.mode || 'draft',
+                            posted: false,
+                            error: 'warm_outreach_no_event',
+                            hint: `${isCl.company || isCl.name || targetId} is a WARM outreach client with no specific dated event yet — draft outreach instead; only HOT event leedz with date/time/location can be shared.`
+                        }, null, 2));
+                    }
+                }
+            }
+            const nextArgs = expanded.ids[0] ? { ...args, bookingId: expanded.ids[0] } : args;
+            return await pipelineShareBooking(id, nextArgs);
+        }
+        case 'dismiss_booking': {
+            const rawList = Array.isArray(args.bookingIds) ? args.bookingIds : (args.bookingId ? [args.bookingId] : []);
+            const expanded = expandLastRows(rawList);
+            if (expanded.missingRows.length) {
+                return createErrorResponse(id, -32602, `Rows ${expanded.missingRows.join(', ')} are not in the last table shown. Run status or find first, then dismiss by row.`);
+            }
+            if (!expanded.ids.length) return await pipelineDismissBooking(id, args);
+            const foundBks = await prisma.booking.findMany({ where: { id: { in: expanded.ids } }, select: { id: true } });
+            const bkSet = new Set(foundBks.map(b => b.id));
+            const bkIds = expanded.ids.filter(x => bkSet.has(x));
+            const clIds = expanded.ids.filter(x => !bkSet.has(x));
+            let clDismissed = 0;
+            if (clIds.length) {
+                const upd = await prisma.client.updateMany({ where: { id: { in: clIds } }, data: { draftStatus: 'dismissed' } });
+                clDismissed = upd.count;
+            }
+            if (bkIds.length && !clIds.length) {
+                return await pipelineDismissBooking(id, { ...args, bookingIds: bkIds });
+            }
+            if (!bkIds.length && clIds.length) {
+                return createUserVisibleResponse(id, `Dismissed ${clDismissed} warm outreach client(s) from the ready list.`);
+            }
+            const bkRes = await pipelineDismissBooking(id, { ...args, bookingIds: bkIds });
+            const bkMsg = (bkRes && bkRes.result && bkRes.result.content && bkRes.result.content[0] && bkRes.result.content[0].text) || '';
+            return createUserVisibleResponse(id, `${bkMsg}\nAlso dismissed ${clDismissed} warm outreach client(s).`.trim());
+        }
         case 'start_session':
             // DISABLED. The Node conductor owns all dispatch in this architecture; the
             // interactive orchestrator has NO legitimate reason to open a session (workers
@@ -386,25 +429,21 @@ async function handlePipeline(id, params) {
         case 'import_sources': return await pipelineImportSources(id);
         case 'work_status':    return await pipelineWorkStatus(id);
         case 'plan': {
-            // ON SCREEN, NOT THROUGH THE CHAT MODEL (2026-12-10). Told to "output EXACTLY", the chat
-            // model still boiled the scorecard down to one sentence. MCP content annotations fix it
-            // mechanically: the audience:user part is printed by Goose itself on the user's screen
-            // (priority 1 = shown at every GOOSE_CLI_MIN_PRIORITY setting); the model only gets
-            // the audience:assistant note, so it has nothing to summarize.
-            const onScreen = (text) => ({
+            const planText = await todaysPlan();
+            // Open full plan in Notepad when verbose=true; always include the compact plan summary
+            // in audience:['assistant'] so the chat model can answer questions about today's plan
+            // truthfully instead of guessing from find(bookings).
+            const onScreen = (userText, assistantNote) => ({
                 jsonrpc: '2.0', id,
                 result: { content: [
-                    { type: 'text', text: '```text\n' + text + '\n```', annotations: { audience: ['user'], priority: 1 } },
-                    { type: 'text', text: 'Already printed on the user\'s screen, word for word. Do not repeat, restate or summarize it. Reply with nothing, or at most: "Plan shown above."', annotations: { audience: ['assistant'] } }
+                    { type: 'text', text: '```text\n' + userText + '\n```', annotations: { audience: ['user'], priority: 1 } },
+                    { type: 'text', text: assistantNote || ('Shown on the user\'s screen. If the user only asked to show the plan, add nothing; if they asked a specific question about the plan, answer strictly from the plan text below:\n\n' + planText), annotations: { audience: ['assistant'] } }
                 ] }
             });
-            // --verbose (2026-12-10): the full plan (calendar, brainstorm, every move's why, every
-            // result) is long, and the chat model shortens long tool results. So it is opened in
-            // Notepad on the user's screen, whole and unedited, instead of passed through the chat.
             if (args && args.verbose) {
                 const { planFile } = require('./planLog');
                 const f = planFile();
-                if (!require('fs').existsSync(f)) return onScreen('No plan yet today.');
+                if (!require('fs').existsSync(f)) return onScreen('No plan yet today.', 'No plan file yet today.');
                 try {
                     require('child_process').spawn('notepad.exe', [f], { detached: true, stdio: 'ignore' }).unref();
                     return onScreen(`Opened today's full plan in Notepad: ${f}`);
@@ -412,15 +451,13 @@ async function handlePipeline(id, params) {
                     return onScreen(`Today's full plan is in ${f} (could not open Notepad: ${e.message})`);
                 }
             }
-            // REPLAN (2026-12-10): the user's command only. One planning call now (it reads today's
-            // results, so it learns from them); waiting hunts of the old plan are cancelled,
-            // running ones finish. Then the new scorecard.
             if (args && args.replan) {
                 replanDaily();
                 const r = JSON.parse((await pipelinePlanTasks('user-replan', { mode: 'workflow' })).result.content[0].text || '{}');
-                if (r.skipped === 'plan_in_flight') return onScreen('A planning pass is running; the new plan is made on the next pass. Ask for the plan in a minute.');
+                if (r.skipped === 'plan_in_flight') return onScreen('A planning pass is running; the new plan is made on the next pass. Ask for the plan in a minute.', 'Planning pass in flight.');
+                return onScreen(await todaysPlan());
             }
-            return onScreen(await todaysPlan());
+            return onScreen(planText);
         }
         case 'browse': {
             // Interactive Chrome (2026-07-19): fetch a page through the user's OWN
@@ -547,10 +584,12 @@ async function handlePipeline(id, params) {
         case 'mark_sent':      return Array.isArray(args.clientIds) && args.clientIds.length
                                    ? await markSentMany(id, args.clientIds)     // "mark 31-34 sent" = ONE call
                                    : await pipelineMarkSent(id, args);
+        case 'reopen':         return await pipelineReopen(id, args);
+        case 'redrill':        return await pipelineRedrill(id, args);
         case 'mark_bounced':   return await pipelineMarkBounced(id, args);
         case 'bounce_sweep':   return await pipelineBounceSweep(id, args);
         default:
-            return createErrorResponse(id, -32602, `Unknown pipeline action: "${action}". Must be: status, configure, get_config, get_task, next, save, delete, rescore, resolve_dates, share_booking, dismiss_booking, ignore, mark_sent, mark_bounced, bounce_sweep, browse, web_search, signal, pause, resume, shutdown, report_session, audit_session, next_source, mark_source, add_sources, import_sources, work_status, judge_affected, plan_tasks, claim_task, complete_task, tasks, recycler.`);
+            return createErrorResponse(id, -32602, `Unknown pipeline action: "${action}". Must be: status, configure, get_config, get_task, next, save, delete, rescore, resolve_dates, share_booking, dismiss_booking, ignore, mark_sent, reopen, redrill, mark_bounced, bounce_sweep, browse, web_search, signal, pause, resume, shutdown, report_session, audit_session, next_source, mark_source, add_sources, import_sources, work_status, judge_affected, plan_tasks, claim_task, complete_task, tasks, recycler.`);
     }
 }
 
@@ -813,6 +852,31 @@ async function pipelineRescore(id, scope, procedural = false) {
 // own search and drafted 4 different clients. Row numbers now resolve here, in code.
 const LAST_ROWS = { ids: [] };
 
+// Shared row-number -> Booking.id expander for ALL interactive row commands
+// (DRAFT_OUTREACH, mark_sent, reopen, redrill, dismiss_booking, enqueue).
+// Accepts single values or arrays containing IDs, "11", "row 11", "#11", or "1-8".
+function expandLastRows(raw) {
+    const arr = Array.isArray(raw) ? raw : (raw !== undefined && raw !== null && raw !== '' ? [raw] : []);
+    const rowRe = /^(?:row\s*|#)?(\d+)(?:\s*-\s*(\d+))?$/i;
+    const ids = [];
+    const missingRows = [];
+    let sawRowToken = false;
+    for (const s of arr) {
+        const v = String(s == null ? '' : s).trim();
+        if (!v) continue;
+        const m = v.match(rowRe);
+        if (!m) { ids.push(v); continue; }
+        sawRowToken = true;
+        const a = Number(m[1]), b = m[2] ? Number(m[2]) : a;
+        const lo = Math.min(a, b), hi = Math.max(a, b);
+        for (let n = lo; n <= hi; n++) {
+            if (LAST_ROWS.ids[n - 1]) ids.push(LAST_ROWS.ids[n - 1]);
+            else missingRows.push(n);
+        }
+    }
+    return { ids: [...new Set(ids)], missingRows, sawRowToken };
+}
+
 async function pipelineStatus(id, args) {
     // Config -- in-memory runtime config (see buildRuntimeConfig)
     const cfg = RUNTIME_CONFIG;
@@ -872,20 +936,24 @@ async function pipelineStatus(id, args) {
         }
     });
 
-    // UNIFIED HOT LEEDZ LIST (2026-12-16): one clean ontology, one deduplicated heat-ranked
-    // list in interactive mode. No separate OUTREACH-READY workaround table.
-    //   [HOT]   = Judge-verified hot lead (full schema: date, time, location, email, demand signal on top)
-    //   [READY] = Contactable lead (dated in-window event + valid email, ready to email & work now)
-    // Strictly one row per client/email (keeping their hottest, most complete, soonest booking).
-    // LAST_ROWS.ids maps 1:1 to this unified list so "draft rows 1-8" / allReady:true match screen exactly.
+    // TWO-TIER TAXONOMY (2026-12-23):
+    //   [HOT]  = Verified dated in-window event + location + demand signal -> ready for outreach OR marketplace share.
+    //   [WARM] = Targeted outreach prospect without full hot-booking proof (brewing event OR uncontacted
+    //            relevant/booker client with no specific event date/time yet) -> outreach-ready, NOT share-ready.
+    // LAST_ROWS.ids maps 1..N across [...hotRows, ...warmRows] so row commands work uniformly on both.
+    const recontactDays = require('./gmailState').followUpConfig().recontactAfterDays;
+    const activeClientWhere = {
+        email: { not: null },
+        OR: [
+            { sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { notIn: ['sent', 'bounced_dead', 'dismissed'] } }] },
+            { sentAt: { lt: new Date(Date.now() - recontactDays * 86400000) }, OR: [{ draftStatus: null }, { draftStatus: { notIn: ['bounced_dead', 'dismissed'] } }] }
+        ]
+    };
     const actionableWhere = {
         status: { in: ['hot', 'brewing'] },
         shared: false,
         startDate: { gte: bookingWindowStart(), ...(bookingWindowEnd() ? { lte: bookingWindowEnd() } : {}) },
-        client: { email: { not: null }, OR: [
-            { sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }] },
-            { sentAt: { lt: new Date(Date.now() - require('./gmailState').followUpConfig().recontactAfterDays * 86400000) } }
-        ] },
+        client: activeClientWhere,
         NOT: { title: { contains: '(seed)' } }
     };
     const showAll = !!(args && (args.outreachAll === true || args.outreachAll === 'true'));
@@ -895,13 +963,7 @@ async function pipelineStatus(id, args) {
         isAccountBased
             ? Promise.all([
                 prisma.client.findMany({
-                    where: {
-                        email: { not: null },
-                        OR: [
-                            { sentAt: null, OR: [{ draftStatus: null }, { draftStatus: { not: 'sent' } }] },
-                            { sentAt: { lt: new Date(Date.now() - require('./gmailState').followUpConfig().recontactAfterDays * 86400000) } }
-                        ]
-                    },
+                    where: activeClientWhere,
                     orderBy: { updatedAt: 'desc' },
                     select: { id: true, name: true, company: true, email: true, phone: true, website: true, dossier: true, segment: true, updatedAt: true }
                 }),
@@ -910,7 +972,7 @@ async function pipelineStatus(id, args) {
                 const opts = {
                     genericEmailPrefixes: (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [],
                     bannedTerms: (VALUE_PROP && VALUE_PROP.bannedTerms) || [],
-                    recontactAfterDays: require('./gmailState').followUpConfig().recontactAfterDays
+                    recontactAfterDays
                 };
                 const seenEmail = new Set();
                 const ready = clients.filter(c => {
@@ -932,11 +994,22 @@ async function pipelineStatus(id, args) {
                     select: { id: true, clientId: true, status: true, title: true, startDate: true, startTime: true, zip: true, location: true,
                               client: { select: { name: true, company: true, email: true, phone: true, website: true } } }
                 }),
+                prisma.client.findMany({
+                    where: activeClientWhere,
+                    orderBy: { updatedAt: 'desc' },
+                    take: 250,
+                    select: {
+                        id: true, name: true, company: true, email: true, phone: true, website: true,
+                        segment: true, clientClass: true, clientNotes: true, dossierScore: true, source: true, updatedAt: true,
+                        bookings: { select: { status: true, sharedTo: true }, take: 5 }
+                    }
+                }),
                 buildActedVetoSets()
-            ]).then(([rows, actedSets]) => {
+            ]).then(([rows, warmClients, actedSets]) => {
                 const pfx = (VALUE_PROP && VALUE_PROP.serviceZipPrefixes) || [];
-                const { bookingZip, statesForZipPrefixes, detectTextStates, banText, isOrgName, firstNameFromEmail, isDeptEmailAddress } = require('./classification');
+                const { bookingZip, statesForZipPrefixes, detectTextStates, banText, isOrgName, firstNameFromEmail, isDeptEmailAddress, isValidEmailAddress, isGenericEmail } = require('./classification');
                 const allowedStates = statesForZipPrefixes(pfx);
+                const genericPrefixes = (SCORING.booking && SCORING.booking.genericEmailPrefixes) || [];
                 const inArea = (r) => {
                     if (/^Re-engagement:/.test(r.title || '')) return true;
                     const z = bookingZip(r);
@@ -957,10 +1030,6 @@ async function pipelineStatus(id, args) {
                 };
                 const banned = ((VALUE_PROP && VALUE_PROP.bannedTerms) || []).map(banText).filter(Boolean);
                 const isBanned = (r) => { const t = banText(`${r.title || ''} ${(r.client && r.client.name) || ''} ${(r.client && r.client.company) || ''}`); return banned.some(b => t.includes(b)); };
-                // Heat rank (lower = hotter):
-                //   0 = [HOT] full schema (judge-hot + date + time + location + email)
-                //   1 = [HOT] judge-hot (missing time or location detail)
-                //   2 = [READY] contactable (dated in-window event + valid email, ready to email & massage)
                 const heatRank = (r) => {
                     if (r.status === 'hot') {
                         return (r.startDate && r.startTime && r.location) ? 0 : 1;
@@ -969,25 +1038,60 @@ async function pipelineStatus(id, args) {
                 };
                 const eligible = rows
                     .filter(r => inArea(r) && !isBanned(r) && !actedVetoHit(actedSets, r.client, r))
-                    .map(r => ({ ...r, _heat: heatRank(r), heatTag: r.status === 'hot' ? 'HOT' : 'READY' }))
+                    .map(r => ({ ...r, _heat: heatRank(r), heatTag: r.status === 'hot' ? 'HOT' : 'WARM' }))
                     .sort((a, b) =>
                         (a._heat - b._heat)
                         || (!!(b.client && b.client.phone) - !!(a.client && a.client.phone))
                         || (+new Date(a.startDate || 0) - +new Date(b.startDate || 0))
                     );
                 const seen = new Set(), seenEmail = new Set(), waiting = new Set();
-                const deduped = [];
+                const hotRows = [];
+                const warmRows = [];
                 for (const r of eligible) {
                     const em = String((r.client && r.client.email) || '').trim().toLowerCase();
-                    if (seen.has(r.clientId) || (em && seenEmail.has(em))) continue;
+                    if (!isValidEmailAddress(em)) continue;
+                    if (seen.has(r.clientId) || seenEmail.has(em)) continue;
                     seen.add(r.clientId);
-                    if (em) seenEmail.add(em);
+                    seenEmail.add(em);
                     if (needsPersonName(r)) { waiting.add(r.clientId); continue; }
-                    deduped.push(r);
+                    if (r.heatTag === 'HOT') hotRows.push(r);
+                    else warmRows.push(r);
                 }
+
+                // Append relevant uncontacted outreach clients with no active event booking as [WARM].
+                for (const c of warmClients) {
+                    const em = String(c.email || '').trim().toLowerCase();
+                    if (!isValidEmailAddress(em) || isGenericEmail(em, genericPrefixes)) continue;
+                    if (seen.has(c.id) || seenEmail.has(em)) continue;
+                    if (actedVetoHit(actedSets, c)) continue;
+                    const tBan = banText(`${c.name || ''} ${c.company || ''} ${c.segment || ''}`);
+                    if (banned.some(b => tBan.includes(b))) continue;
+                    const hasRel = c.clientClass === 'booker' || Boolean(String(c.segment || '').trim()) || Boolean(String(c.clientNotes || '').trim()) || (c.dossierScore || 0) > 0;
+                    if (!hasRel) continue;
+                    if (String(c.source || '').startsWith('square:') && c.clientClass !== 'booker') continue;
+                    const bks = Array.isArray(c.bookings) ? c.bookings : [];
+                    // If a non-booker host only has dismissed bookings (e.g. out-of-area US shul), keep excluded.
+                    if (c.clientClass !== 'booker' && bks.length > 0 && bks.every(b => b.sharedTo === 'dismissed')) continue;
+                    if (needsPersonName({ client: c })) continue;
+                    seen.add(c.id);
+                    seenEmail.add(em);
+                    warmRows.push({
+                        id: c.id,
+                        clientId: c.id,
+                        status: 'client_warm',
+                        heatTag: 'WARM',
+                        title: c.segment || (c.clientClass === 'booker' ? 'Booker / Outreach Prospect' : 'Outreach Prospect'),
+                        startDate: null,
+                        startTime: null,
+                        location: c.clientClass === 'booker' ? 'direct booker outreach' : 'direct outreach',
+                        client: c
+                    });
+                }
+
+                const combined = [...hotRows, ...warmRows];
                 needNameCount = waiting.size;
-                if (!args || !args._worker) LAST_ROWS.ids = deduped.map(r => r.id);
-                return deduped;
+                if (!args || !args._worker) LAST_ROWS.ids = combined.map(r => r.id);
+                return combined;
             }),
         prisma.booking.count({ where: { status: 'brewing', title: { contains: '(seed)' } } })
     ]);
@@ -1051,18 +1155,25 @@ async function pipelineStatus(id, args) {
         ? Object.entries(taskAgg).map(([t, a]) => `${t} (${[a.claimed ? `${a.claimed} active` : '', a.ready ? `${a.ready} queued` : ''].filter(Boolean).join(', ')})`).join(' · ')
         : '(wave complete — next wave auto-queues when workflow is running)';
 
-    const hotLines = displayedLeads.length
-        ? displayedLeads.map((b, i) => {
-            const who = (b.client && (b.client.name || b.client.company)) || 'Unknown';
-            const when = b.startDate ? new Date(b.startDate).toISOString().slice(0, 10) + (b.startTime ? ' ' + b.startTime : '') : '—';
-            const tag = b.heatTag === 'HOT' ? '[HOT]  ' : '[READY]';
-            return `  ${i + 1}. ${tag} ${pad(clip(who, 22), 22)}  ${pad(clip(b.title || '—', 30), 30)}  ${when}\n` +
-                   `             ${clip(b.location || '—', 46)}  ·  ${(b.client && b.client.email) || '—'}  ·  ${b.id}`;
-        }).join('\n')
-          + (unifiedCount > displayedLeads.length
-              ? `\n  … rows ${displayedLeads.length + 1}-${unifiedCount} not shown (say "show all hot leedz")`
-              : '')
-        : '  (none yet)';
+    const hotTotal = unifiedAllRows.filter(r => r.heatTag === 'HOT').length;
+    const warmTotal = unifiedAllRows.length - hotTotal;
+    const formatLeadRow = (b, idx) => {
+        const who = (b.client && (b.client.name || b.client.company)) || 'Unknown';
+        const when = b.startDate ? new Date(b.startDate).toISOString().slice(0, 10) + (b.startTime ? ' ' + b.startTime : '') : 'no event date';
+        const tag = b.heatTag === 'HOT' ? '[HOT] ' : '[WARM]';
+        return `  ${idx + 1}. ${tag} ${pad(clip(who, 22), 22)}  ${pad(clip(b.title || '—', 30), 30)}  ${when}\n` +
+               `             ${clip(b.location || '—', 46)}  ·  ${(b.client && b.client.email) || '—'}  ·  ${b.id}`;
+    };
+    const indexedLeads = displayedLeads.map((b, i) => ({ b, i }));
+    const hotDisp = indexedLeads.filter(x => x.b.heatTag === 'HOT');
+    const warmDisp = indexedLeads.filter(x => x.b.heatTag !== 'HOT');
+    const hotLines = hotDisp.length ? hotDisp.map(x => formatLeadRow(x.b, x.i)).join('\n') : '  (none yet)';
+    const warmLines = warmDisp.length
+        ? warmDisp.map(x => formatLeadRow(x.b, x.i)).join('\n')
+        : (warmTotal > 0 ? `  (${warmTotal} warm prospect(s) at rows ${displayedLeads.length + 1}-${unifiedCount} — say "show all hot leedz")` : '  (none)');
+    const truncNote = unifiedCount > displayedLeads.length
+        ? `\n  … rows ${displayedLeads.length + 1}-${unifiedCount} not shown (say "show all hot leedz")`
+        : '';
 
     const report = [
         runStateLine(conductorStatus(), { realQueued, planDone, planTotal }),
@@ -1070,8 +1181,11 @@ async function pipelineStatus(id, args) {
         `LEFT TO DO   ${leftText}`,
         '',
         ...(await listJobLines()),
-        `HOT LEEDZ  ${unifiedCount}${unifiedCount ? `   (say "draft outreach for rows 1-${Math.min(unifiedCount, 15)}" or "draft outreach for all ready leedz")` : ''}`,
+        `HOT LEEDZ  ${hotTotal}${hotTotal ? '   (dated event + location + signal — ready to share OR outreach)' : ''}`,
         hotLines,
+        '',
+        `WARM OUTREACH  ${warmTotal}${unifiedCount ? `   (no fixed date/time — outreach-ready only; say "draft rows 1-${Math.min(unifiedCount, 15)}")` : ''}`,
+        warmLines + truncNote,
         ...(needNameCount ? [`  + ${needNameCount} more waiting for contact's first name`] : []),
         '',
         `DB  ${totalClients} clients (${sent} contacted)  ·  ${bookingsBrewing - brewingSeedStubs} brewing  ·  ${bookingsBooked} won archive`
@@ -1096,7 +1210,7 @@ async function pipelineStatus(id, args) {
         completeness.hasDefaultTrade = !!(cfg.defaultTrade && cfg.defaultTrade.trim());
         if (cfg.marketplaceEnabled) {
             completeness.hasLeedzEmail = !!(cfg.leedzEmail && cfg.leedzEmail.trim());
-            completeness.hasLeedzSession = !!(cfg.leedzSession && cfg.leedzSession.trim());
+            // Leedz sign-in happens at share time (share.js), so there is no session to check here.
         }
         completeness.ready = completeness.hasCompanyName
             && completeness.hasCompanyEmail
@@ -1518,12 +1632,14 @@ async function pipelineMarkSent(id, args) {
 
 async function markSentMany(id, clientIds) {
     // "mark 1-5 sent": row numbers -> the last printed table's bookings -> their clients.
-    if (clientIds.every(s => /^\d+(-\d+)?$/.test(String(s).trim()))) {
-        const rows = clientIds.flatMap(s => { const [x, y] = String(s).split('-').map(Number); return y ? Array.from({ length: y - x + 1 }, (_, i) => x + i) : [x]; });
-        const missing = rows.filter(n => !LAST_ROWS.ids[n - 1]);
-        if (missing.length) return createErrorResponse(id, -32602, `Rows ${missing.join(', ')} are not in the last table shown. Show the table again, then mark by row.`);
-        const bks = await prisma.booking.findMany({ where: { id: { in: rows.map(n => LAST_ROWS.ids[n - 1]) } }, select: { clientId: true } });
-        clientIds = bks.map(b => b.clientId).filter(Boolean);
+    const exp = expandLastRows(clientIds);
+    if (exp.missingRows.length) {
+        return createErrorResponse(id, -32602, `Rows ${exp.missingRows.join(', ')} are not in the last table shown. Show the table again, then mark by row.`);
+    }
+    if (exp.sawRowToken && exp.ids.length) {
+        const bks = await prisma.booking.findMany({ where: { id: { in: exp.ids } }, select: { id: true, clientId: true } });
+        const byBk = new Map(bks.map(b => [b.id, b.clientId]));
+        clientIds = exp.ids.map(x => byBk.get(x) || x).filter(Boolean);
     }
     const lines = [];
     for (const cid of [...new Set(clientIds.map(String))]) {
@@ -1533,6 +1649,178 @@ async function markSentMany(id, clientIds) {
         lines.push(`${who}: ${r.error ? 'ERROR ' + r.error.message : (/"marked": 0/.test(r.result.content[0].text) ? 'NOT FOUND' : 'marked contacted')}`);
     }
     return createUserVisibleResponse(id, `mark_sent ran for ${lines.length} client(s):\n` + lines.join('\n'));
+}
+
+// Shared target resolver for interactive row/id/email/name actions (reopen, redrill).
+// LAST_ROWS.ids holds Booking.id values, so row tokens passed in bookingIds OR clientIds
+// expand into bookingIds first and then resolve their Client.ids cleanly.
+async function resolveTargetIds(args) {
+    const a = args || {};
+    const bkExp = expandLastRows(Array.isArray(a.bookingIds) ? a.bookingIds : (a.bookingId ? [a.bookingId] : []));
+    const clExp = expandLastRows(Array.isArray(a.clientIds) ? a.clientIds : (a.clientId ? [a.clientId] : []));
+
+    // Non-row strings in clExp are genuine Client.ids; numeric row tokens expanded via LAST_ROWS.ids are Booking.ids.
+    const bookingIds = [...bkExp.ids];
+    const clientIds = [];
+    for (const raw of (Array.isArray(a.clientIds) ? a.clientIds : (a.clientId ? [a.clientId] : []))) {
+        const v = String(raw == null ? '' : raw).trim();
+        if (!v) continue;
+        if (/^(?:row\s*|#)?\d+(?:\s*-\s*\d+)?$/i.test(v)) {
+            const sub = expandLastRows([v]);
+            bookingIds.push(...sub.ids);
+        } else {
+            clientIds.push(v);
+        }
+    }
+
+    const email = a.email ? String(a.email).trim().toLowerCase() : '';
+    const term = (a.term || a.search || a.client) ? String(a.term || a.search || a.client).trim() : '';
+
+    if (bookingIds.length) {
+        const bks = await prisma.booking.findMany({ where: { id: { in: bookingIds } }, select: { id: true, clientId: true } });
+        const matchedBkIds = new Set(bks.map(b => b.id));
+        for (const b of bks) if (b.clientId) clientIds.push(b.clientId);
+        // Client-only warm rows stored in LAST_ROWS.ids resolve directly to Client.id.
+        const maybeClientIds = bookingIds.filter(x => !matchedBkIds.has(x));
+        if (maybeClientIds.length) {
+            const cls = await prisma.client.findMany({ where: { id: { in: maybeClientIds } }, select: { id: true } });
+            for (const c of cls) clientIds.push(c.id);
+        }
+    }
+    if (email) {
+        const withEmail = await prisma.client.findMany({ where: { email: { not: null } }, select: { id: true, email: true } });
+        for (const c of withEmail) if (String(c.email).trim().toLowerCase() === email) clientIds.push(c.id);
+    }
+    if (term) {
+        const cls = await prisma.client.findMany({
+            where: { OR: [{ name: { contains: term } }, { company: { contains: term } }, { email: { contains: term } }] },
+            select: { id: true }
+        });
+        for (const c of cls) clientIds.push(c.id);
+        const bks = await prisma.booking.findMany({
+            where: { title: { contains: term }, status: { not: 'booked' } },
+            select: { id: true, clientId: true }
+        });
+        for (const b of bks) { bookingIds.push(b.id); if (b.clientId) clientIds.push(b.clientId); }
+    }
+    return { clientIds: [...new Set(clientIds)], bookingIds: [...new Set(bookingIds)] };
+}
+
+async function pipelineReopen(id, args) {
+    let { clientIds, bookingIds } = await resolveTargetIds(args);
+    if (!clientIds.length && !bookingIds.length) {
+        return createErrorResponse(id, -32602, 'reopen requires bookingIds, clientIds, email, or term/search matching at least one lead.');
+    }
+
+    if (clientIds.length) {
+        await prisma.client.updateMany({
+            where: { id: { in: clientIds } },
+            data: { draftStatus: null, draft: null, sentAt: null }
+        });
+    }
+    const bkWhere = bookingIds.length
+        ? { id: { in: bookingIds }, status: { not: 'booked' } }
+        : { clientId: { in: clientIds }, status: { not: 'booked' }, OR: [{ sharedTo: 'email_user' }, { status: 'cold' }] };
+    const matchedBookings = await prisma.booking.findMany({ where: bkWhere, select: { id: true, clientId: true } });
+    const resetBookingIds = matchedBookings.map(b => b.id);
+    if (resetBookingIds.length) {
+        await prisma.booking.updateMany({
+            where: { id: { in: resetBookingIds } },
+            data: { shared: false, sharedTo: null, sharedAt: null, status: 'brewing' }
+        });
+    }
+    const allClients = [...new Set([...clientIds, ...matchedBookings.map(b => b.clientId).filter(Boolean)])];
+    if (resetBookingIds.length || allClients.length) {
+        await judgeAffected({ bookingIds: resetBookingIds, clientIds: allClients, reason: 'user_reopen', writeStatus: true });
+    }
+    const after = await prisma.booking.findMany({
+        where: { id: { in: resetBookingIds } },
+        select: { id: true, title: true, status: true, client: { select: { name: true, company: true, email: true } } }
+    });
+    const hotCount = after.filter(b => b.status === 'hot').length;
+    const summary = after.map(b => `${(b.client && (b.client.name || b.client.company)) || b.id} (${b.title}): ${b.status.toUpperCase()}`);
+    logInfo(`reopen: reset ${allClients.length} client(s), ${after.length} booking(s) (${hotCount} hot).`);
+    return createUserVisibleResponse(id, `Reopened ${allClients.length} client(s) and ${after.length} booking(s) (${hotCount} now HOT):\n` + (summary.join('\n') || '(none matched)'));
+}
+
+// Clear a generic/bad email without burying or dismissing the lead: keeps bookings in `brewing`
+// and pushes a LIFO DRILL_DOWN to find the named decision-maker and their direct email.
+async function pipelineRedrill(id, args) {
+    const { clientIds, bookingIds } = await resolveTargetIds(args);
+    if (!clientIds.length) {
+        return createErrorResponse(id, -32602, 'redrill requires bookingIds (or row numbers), clientIds, email, or term matching at least one client.');
+    }
+    const clients = await prisma.client.findMany({ where: { id: { in: clientIds } } });
+    if (!clients.length) {
+        return createErrorResponse(id, -32602, 'redrill: no matching client found.');
+    }
+
+    const { isOrgName } = require('./classification');
+    const orgTokens = ((RUNTIME_CONFIG || {}).orgNameTokens) || [];
+    const stamp = new Date().toISOString().slice(0, 10);
+    const customReason = args && args.reason ? String(args.reason).trim() : '';
+    const lines = [];
+
+    for (const c of clients) {
+        const oldEmail = c.email ? String(c.email).trim() : '';
+        const noteText = oldEmail
+            ? `[${stamp}] Rejected email "${oldEmail}"${customReason ? ` (${customReason})` : ''}; kept brewing and queued LIFO DRILL_DOWN for a named person + direct email.`
+            : `[${stamp}] Queued LIFO DRILL_DOWN${customReason ? ` (${customReason})` : ''} for a named person + direct email.`;
+        const dossier = c.dossier ? `${c.dossier}\n\n${noteText}` : noteText;
+
+        await prisma.client.update({
+            where: { id: c.id },
+            data: { email: null, contactGate: false, draft: null, draftStatus: 'brewing', sentAt: null, dossier }
+        });
+
+        const bkWhere = bookingIds.length
+            ? { id: { in: bookingIds }, clientId: c.id, status: { notIn: ['booked', 'expired'] } }
+            : { clientId: c.id, status: { notIn: ['booked', 'expired'] } };
+        const bks = await prisma.booking.findMany({ where: bkWhere, orderBy: { startDate: 'asc' }, select: { id: true, title: true, startDate: true } });
+        const bkIds = bks.map(b => b.id);
+        if (bkIds.length) {
+            await prisma.booking.updateMany({
+                where: { id: { in: bkIds } },
+                data: { status: 'brewing', shared: false, sharedTo: null, sharedAt: null }
+            });
+        }
+
+        const primaryBk = bks[0] || await prisma.booking.findFirst({
+            where: { clientId: c.id, status: { notIn: ['booked', 'expired'] } },
+            orderBy: { startDate: 'asc' },
+            select: { id: true, title: true, startDate: true }
+        });
+        const needsPerson = isOrgName(c.name, orgTokens) ||
+            (c.company && c.name && c.name.trim().toLowerCase() === c.company.trim().toLowerCase());
+        const missing = [...(needsPerson ? ['client_name_not_person'] : []), 'client_email'];
+        const earlier = [
+            oldEmail
+                ? `Rejected email "${oldEmail}" (generic/unwanted${customReason ? ': ' + customReason : ''}) — find the named decision-maker and their direct personal email.`
+                : (customReason || 'Find the named decision-maker and their direct personal email.')
+        ];
+        const taskRow = await enqueueLIFO('DRILL_DOWN', {
+            targetType: primaryBk ? 'Booking' : 'Client',
+            targetId: primaryBk ? primaryBk.id : c.id,
+            dedupTarget: true,
+            input: {
+                clientId: c.id,
+                missing,
+                ...(primaryBk && primaryBk.startDate ? { startDate: primaryBk.startDate } : {}),
+                attempt: 1,
+                earlierAttempts: earlier,
+                reason: customReason || 'user_rejected_email',
+                userOrdered: true
+            }
+        });
+        const label = c.company || c.name || c.id;
+        lines.push(`${label}: cleared ${oldEmail || '(no email)'}, kept brewing (${bkIds.length} booking(s)), queued LIFO DRILL_DOWN [${taskRow.id}] (${missing.join(', ')})`);
+    }
+
+    wakeConductor();
+    const cond = conductorStatus();
+    if (!(cond && cond.armed)) armConductor({ targetHot: 1 });
+    logInfo(`redrill: ${lines.join(' | ')}`);
+    return createUserVisibleResponse(id, `Queued real-contact drill-down for ${lines.length} client(s) (kept brewing, NOT buried):\n` + lines.join('\n'));
 }
 
 async function draftOneClient(target, args) {
@@ -2612,18 +2900,16 @@ async function pipelineEnqueue(id, args) {
             return createUserVisibleResponse(id, `${made} of ${directClients.length + rest.length} ${args.preview ? 'sampled' : 'in Gmail Drafts'}${rest.length ? ` (${rest.length} not run yet, see the end)` : ''}.${gmailLine}\n\n` + parts.join('\n\n==========\n\n'));
         }
         if (!ids.length) return createErrorResponse(id, -32602, 'enqueue DRAFT_OUTREACH requires bookingIds[], clientIds[], emails[], file, or rebookings:true.');
-        // Row numbers ("1", "2-5" expanded by the model or not) -> the last printed table's ids.
-        if (ids.every(s => /^\d+(-\d+)?$/.test(s))) {
-            const rows = ids.flatMap(s => { const [a, b] = s.split('-').map(Number); return b ? Array.from({ length: b - a + 1 }, (_, i) => a + i) : [a]; });
-            const missing = rows.filter(n => !LAST_ROWS.ids[n - 1]);
-            if (missing.length) return createErrorResponse(id, -32602, `Rows ${missing.join(', ')} are not in the last table shown. Show the table again (status, or the same find search), then draft by row.`);
-            ids = [...new Set(rows.map(n => LAST_ROWS.ids[n - 1]))];
-        }
+        // Row numbers ("1", "row 1", "2-5" expanded by the model or not) -> the last printed table's ids.
+        const rowExp = expandLastRows(ids);
+        if (rowExp.missingRows.length) return createErrorResponse(id, -32602, `Rows ${rowExp.missingRows.join(', ')} are not in the last table shown. Show the table again (status, or the same find search), then draft by row.`);
+        ids = rowExp.ids;
         const parts = [];
         const rest = ids.splice(BATCH_MAX);   // ~15s per draft; 15 per call stays under the client tool timeout
-        for (const bid of ids) {
-            try { parts.push(await draftOneBooking(bid, args)); }
-            catch (e) { parts.push(`NOT DRAFTED (${bid}): ${e.message}`); }
+        const knownBookings = new Set((await prisma.booking.findMany({ where: { id: { in: ids } }, select: { id: true } })).map(b => b.id));
+        for (const tid of ids) {
+            try { parts.push(knownBookings.has(tid) ? await draftOneBooking(tid, args) : await draftOneClient(tid, args)); }
+            catch (e) { parts.push(`NOT DRAFTED (${tid}): ${e.message}`); }
         }
         if (rest.length) parts.push(`NOT RUN YET (${rest.length} more): call again with bookingIds ${JSON.stringify(rest)}`);
         const made = parts.filter(p => p.startsWith('DRAFTED') || p.startsWith('SAMPLE')).length;
@@ -2638,6 +2924,17 @@ async function pipelineEnqueue(id, args) {
 
 
 async function enqueueClientTask(id, args, type) {
+    // Expand row numbers ("4", "row 4", "#4") passed in bookingId or client into Booking.id cleanly.
+    const rowHint = args.bookingId || (/^(?:row\s*|#)?\d+$/i.test(String(args.client || '').trim()) ? args.client : '');
+    if (rowHint) {
+        const exp = expandLastRows([rowHint]);
+        if (exp.missingRows.length) return createErrorResponse(id, -32602, `Row ${exp.missingRows.join(', ')} is not in the last table shown.`);
+        if (exp.sawRowToken && exp.ids[0]) {
+            const isBk = await prisma.booking.findUnique({ where: { id: exp.ids[0] }, select: { id: true } });
+            if (isBk) args = { ...args, bookingId: exp.ids[0] };
+            else { args = { ...args, clientId: exp.ids[0] }; delete args.bookingId; }
+        }
+    }
     // Booking-targeted vertical DRILL_DOWN (worker or user): if bookingId is passed, drill that exact
     // booking on the LIFO stack so missing schema fields (email, person, zip, time) are filled first.
     if (type === 'DRILL_DOWN' && args.bookingId) {
@@ -2746,11 +3043,11 @@ async function enqueueClientTask(id, args, type) {
         }, null, 2));
     }
 
-    const ROLE_EMAIL = /^(info|contact|hello|hi|events?|office|sales|admin|bookings?|team|support|enquiries|inquiries|mail|area)@/i;
+    const { isGenericEmail } = require('./classification');
     const noPerson = client.company && String(client.name || '').trim().toLowerCase() === String(client.company).trim().toLowerCase();
     const missing = (Array.isArray(args.missing) && args.missing.length) ? args.missing
         : [...(noPerson ? ['client_name_not_person'] : []),
-           ...(!client.email ? ['client_email'] : ROLE_EMAIL.test(client.email) ? ['client_email_generic'] : []),
+           ...(!client.email ? ['client_email'] : isGenericEmail(client.email) ? ['client_email_generic'] : []),
            'booking'];
     const row = await enqueueLIFO(type, {
         targetType: 'Client',
@@ -3023,13 +3320,8 @@ async function pipelinePlanTasksInner(id, args) {
                 if (!row) break;
             }
         }
-        const sum = computeBudgetSummary(sessionCreatedSoFar);
-        const closed = await maybeCloseSession();
-        return createSuccessResponse(id, JSON.stringify({
-            mode, objective, pipelineMode: 'account_based', session_id: sessionId, reclaimed, counts,
-            budgetExhausted: sum.budgetExhausted, sessionClosed: closed.sessionClosed, closeReason: closed.closeReason,
-            explanation: `Account-based mode: planned ${created.length} client DRILL_DOWN task(s).`
-        }));
+        // Fall through to unified workflow + DailyPlanner so it reads VALUE_PROP
+        // and plans hunts for sponsors, foundations, museums, artists, printers, etc.
     }
 
     // Stage-gated workflow planning. See DOCS/WHAT_I_LEARNED.md for the
@@ -3546,7 +3838,7 @@ async function pipelinePlanTasksInner(id, args) {
                 // 12:07), so attempts never repeat. The email and the contact name belong to the
                 // CLIENT: a hunt on any of the client's bookings counts for all of them.
                 // A drill that crashed searched nothing and is not counted; 2 crashes = stop.
-                const DRILL_TRIES = 3;
+                const DRILL_TRIES = 5;
                 const CLIENT_FIELDS = new Set(['client_email', 'client_email_generic', 'client_name', 'client_name_not_person']);
                 const clientIds = [...new Set(nearHot.map(n => n.clientId).filter(Boolean))];
                 const bookingClient = new Map();
@@ -3577,7 +3869,7 @@ async function pipelinePlanTasksInner(id, args) {
                         if (c) bump(clientSearched, c, miss.filter(m => CLIENT_FIELDS.has(m)));
                         let said = '';
                         try { said = (JSON.parse(t.output || '{}').summary) || ''; } catch (_) {}
-                        if (said) for (const k of [t.targetId, c].filter(Boolean)) priorNotes.set(k, (priorNotes.get(k) || []).concat(String(said).slice(0, 240)));
+                        if (said) for (const k of [t.targetId, c].filter(Boolean)) priorNotes.set(k, (priorNotes.get(k) || []).concat(String(said).slice(0, 600)));
                     }
                 }
                 // Completed hunts for one missing field of this booking (client fields: across the client).
@@ -3643,7 +3935,7 @@ async function pipelinePlanTasksInner(id, args) {
                         targetType: 'Booking', targetId: nh.bookingId,
                         input: { clientId: nh.clientId, missing: open.length ? open : nh.missing, startDate: nh.startDate,
                                  attempt: Math.min(DRILL_TRIES, 1 + Math.max(0, ...(open.length ? open : nh.missing).map(m => huntsFor(nh, m)))),
-                                 earlierAttempts: [...new Set([...(priorNotes.get(nh.bookingId) || []), ...(priorNotes.get(nh.clientId) || [])])].slice(-3) }
+                                 earlierAttempts: [...new Set([...(priorNotes.get(nh.bookingId) || []), ...(priorNotes.get(nh.clientId) || [])])].slice(-5) }
                     });
                     if (!row) break;
                 }
@@ -4183,7 +4475,13 @@ async function pipelinePlanTasksInner(id, args) {
 async function pipelineClaimTask(id, args) {
     const role      = args.role || 'worker';
     const sessionId = args.session_id || null;
-    const types     = Array.isArray(args.types) ? args.types.filter(t => TASK_TYPES.has(t)) : null;
+    let rawTypes = args.types;
+    if (typeof rawTypes === 'string') {
+        const s = rawTypes.trim();
+        try { rawTypes = s.startsWith('[') ? JSON.parse(s) : s.split(',').map(x => x.trim()).filter(Boolean); }
+        catch (_) { rawTypes = s ? [s] : null; }
+    }
+    const types = Array.isArray(rawTypes) ? rawTypes.filter(t => TASK_TYPES.has(t)) : null;
 
     // Recycle stale claims before claiming.
     await reclaimStaleTasks();
@@ -4194,7 +4492,7 @@ async function pipelineClaimTask(id, args) {
         let candidate = null;
         for (const type of typeOrder) {
             const where = { status: 'ready', type };
-            if (sessionId) where.sessionId = sessionId;
+            if (sessionId && type !== 'SHOW_HOT_LEEDZ') where.sessionId = sessionId;
             candidate = await prisma.task.findFirst({
                 where,
                 orderBy: [{ createdAt: 'asc' }]
@@ -4966,18 +5264,21 @@ async function startMcpServer() {
                 }
                 const isCall = urlTask && request && request.method === 'tools/call' && request.params;
                 const callArgs = isCall && request.params.arguments && typeof request.params.arguments === 'object' ? request.params.arguments : null;
-                let emailRefused = null;
+                let emailGateRes = null;
                 if (isCall && scope && EMAIL_GATE && scope !== 'SCRAPE_SOURCE' && request.params.name === 'pipeline'
                     && callArgs && callArgs.action === 'save') {
-                    emailRefused = await gateSavedEmail(urlTask, callArgs);
+                    emailGateRes = await gateSavedEmail(urlTask, callArgs);
                 }
-                const response = capped || await processJsonRpcRequest(request, scope);
+                const shortCircuitEmail = emailGateRes && emailGateRes.errorOnly
+                    ? createSuccessResponse(request.id, JSON.stringify({ saved: false, error: emailGateRes.errorOnly }))
+                    : null;
+                const response = capped || shortCircuitEmail || await processJsonRpcRequest(request, scope);
                 if (isCall && response) {
                     const spendMod = require('./spend');
                     spendMod.noteSeen(urlTask, JSON.stringify(response), spendMod.emailsIn(JSON.stringify(callArgs || {})));
                 }
-                if (emailRefused && response && response.result && Array.isArray(response.result.content)) {
-                    response.result.content.push({ type: 'text', text: emailRefused });
+                if (emailGateRes && emailGateRes.warning && response && response.result && Array.isArray(response.result.content)) {
+                    response.result.content.push({ type: 'text', text: emailGateRes.warning });
                 }
 
                 // Echo or issue Mcp-Session-Id per Streamable HTTP spec.

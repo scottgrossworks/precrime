@@ -19,14 +19,14 @@
   },
   "llm": {
     "provider": "openrouter",
-    "model": "anthropic/claude-haiku-5.5",
+    "model": "z-ai/glm-5.3-flash",
     "_models_note": "Verify OpenRouter model slugs periodically as catalog offerings change. Cheap flash models handle high-volume workers/judge; stronger models handle Wave 1 planning and drafts.",
     "models": {
       "judge": "deepseek/deepseek-v4.1-flash-1214",
       "gate": "deepseek/deepseek-v4.1-flash-1214",
       "apply": "deepseek/deepseek-v4.1-flash-1214",
       "last30days": "deepseek/deepseek-v4.1-flash-1214",
-      "hunter": "deepseek/deepseek-v4.1-flash-1214",
+      "hunter": "qwen/qwen3.7-flash",
       "worker": "qwen/qwen3.7-flash",
       "reason": "anthropic/claude-opus-5.5",
       "draft": "anthropic/claude-haiku-5.5",

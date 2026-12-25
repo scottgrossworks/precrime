@@ -33,27 +33,12 @@ Proceed only if the booking is still `status: "hot"`. `share_booking` (Step 2) e
 
 Do not build the addLeed JSON yourself. Do not compute `st` or `et`.
 
-You may optionally write only these marketplace prose overrides from verified Booking/dossier/factlet/source evidence. The server maps `titleDraft` -> `ti`, `dtDraft` -> `dt`, `rqDraft` -> `rq`:
-
-- `titleDraft`
-- `dtDraft`
-- `rqDraft`
-
-Compose these as a vendor-to-vendor sales pitch: you are pitching a FELLOW vendor on why this event is worth their time, NOT writing to the Client. Evidence-backed only; if the dossier does not support a claim, omit it.
-
-Rules:
-
-- `titleDraft` (`ti`): punchy event title. No emails or phone numbers.
-- `dtDraft` (`dt`): what the event is, who the client is, the DEMAND SIGNAL and product-market fit, and why a fellow vendor should want it. The demand signal lives HERE, never in `rq`.
-- `rqDraft` (`rq`): the concrete vendor-participation terms a fellow vendor needs to act -- booth / vendor fee, booth size options, certificate-of-insurance (COI) requirement, electrical / power, load-in / load-out, event hours, and any application deadline. These are RESEARCHED logistics. Pull them from the dossier; when not in evidence, research the event's vendor / exhibitor page (e.g. WebFetch) and cite only what you find. If vendor terms cannot be verified, write `vendor terms not yet researched` -- do NOT pad `rq` with the demand signal (that belongs in `dt`) or restate `dt`.
-- Never invent contacts, demand, dates, venue, location, zip, phone, email, or logistics.
-- Never output epochs, emails, phone numbers, or other PII in the prose. The server fills `tn` / `lc` / `zp` / `st` / `em` / `et`.
-- Never include payload field labels like `em:`, `cn:`, `st:`, `et:`.
+**The server writes the listing.** It composes `ti`, `dt` and `rq` from the Booking, notes and dossier as a pitch to a fellow vendor (prompt: `server/mcp/LEED_PROMPT.json`), and refuses links, emails, phones, invented numbers and claims that the client is hiring. Write nothing yourself. Pass `titleDraft`, `dtDraft` or `rqDraft` ONLY when the user dictates the wording.
 
 Then call:
 
 ```
-precrime__pipeline({ action: "share_booking", bookingId, mode: "draft", titleDraft, dtDraft, rqDraft })
+precrime__pipeline({ action: "share_booking", bookingId, mode: "draft" })
 ```
 
 The server derives the IANA timezone from the Booking's zip; do not pass `timezone`. It then loads the Booking + Client, requires `status: "hot"` (else returns `booking_not_hot`), runs structured `resolve_dates`, and returns `{ payload, humanReadable: { startDisplay, endDisplay, timezone } }`. Show EVERY field of `payload`. No ellipsis. No truncation. The `humanReadable` block is the verification dates the user reads before approving.
@@ -102,7 +87,7 @@ On stop: halt all sharing.
 
 ## Leed JSON Rules
 
-- The server builds the final payload via `share_booking`. The LLM may supply only `titleDraft`, `dtDraft`, and `rqDraft`; the server validates them before payload assembly.
+- The server builds the final payload via `share_booking`. The LLM supplies nothing except wording the user dictates (`titleDraft`, `dtDraft`, `rqDraft`), which the server validates.
 - The LLM never writes `cn`, `em`, `ph`, `lc`, `zp`, `st`, `et`, `tn`, `pr`, or `sh`.
 - `cn`, `em`, `ph` come from the CLIENT record server-side. The user is a vendor, not the contact.
 - Additional contacts may appear in `dt` / `rq` only as prose, and only when supported by evidence.

@@ -106,7 +106,7 @@ if (_blWatcher && typeof _blWatcher.unref === 'function') _blWatcher.unref();
 // Built ONCE at startup. Identity (companyName / companyEmail /
 // businessDescription / signature / defaultTrade) derives from DOCS/VALUE_PROP.md;
 // LLM + recycler settings come from precrime_config.json; the marketplace policy
-// defaults and the createLeed session JWT are derived here exactly as the former
+// defaults are derived here (Leedz sign-in happens in share.js) exactly as the former
 // server/sync-config.js produced them when it mirrored VALUE_PROP into Config.
 // Any change requires a server restart -- there is no live reconfigure. The
 // `configure` MCP action is retired (edit VALUE_PROP.md or precrime_config.json).
@@ -121,17 +121,6 @@ function _matchLeedzTrade(vp) {
         matched = LEEDZ_TRADES.find(t => hay.includes(t));
     }
     return matched || '';
-}
-
-function _generateLeedzSession(email) {
-    if (!email) return null;
-    const crypto = require('crypto');
-    const secret = '648373eeea08d422032db0d1e61a1bc096fe08dd2729ce611092c7a1af15d09c';
-    const b64url = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
-    const header  = b64url({ alg: 'HS256', typ: 'JWT' });
-    const payload = b64url({ email, type: 'session', exp: Math.floor(Date.now() / 1000) + 365 * 24 * 3600 });
-    const sig = crypto.createHmac('sha256', secret).update(`${header}.${payload}`).digest('base64url');
-    return `${header}.${payload}.${sig}`;
 }
 
 function buildRuntimeConfig(vp, pcfg) {
@@ -164,7 +153,6 @@ function buildRuntimeConfig(vp, pcfg) {
         marketplaceEnabled:   true,
         activeEntities:       JSON.stringify(["client", "booking"]),
         leedzEmail:           companyEmail,
-        leedzSession:         _generateLeedzSession(companyEmail),
         // LLM -- precrime_config.json (apiKey resolves from apiKeys[provider])
         llmProvider:          provider,
         llmModel:             llm.model || '',

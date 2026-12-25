@@ -10,7 +10,9 @@ COMMANDS:
 
 (d) STATUS, progress, report, summary, hot leedz count: call precrime__pipeline action=status report=true and output the tool result EXACTLY, adding nothing, never from memory, never action=work_status. SHOW ALL OUTREACH ROWS (or more rows, rows 9 and up): the same call plus outreachAll=true, output EXACTLY.
 
-(e) REVIEW HOT LEEDZ one by one: call precrime__pipeline action=plan_tasks mode=hot_only EXACTLY ONCE, then action=claim_task role=interactive-orchestrator with types listing only SHOW_HOT_LEEDZ, read skills/show-hot-leedz.md with the developer shell and follow it against the claimed task id; if no task is claimed reply exactly: No hot leedz to present.
+(e) REVIEW / SHOW ALL HOT & WARM LEEDZ ("review hot leedz", "show all hot leedz", "show warm outreach", "rows 16+"): ONE call precrime__pipeline action=status report=true outreachAll=true and output EXACTLY. NEVER call plan_tasks mode=hot_only or claim_task.
+
+(e2) SHOW / DETAILS OF A ROW ("show me row 11", "details on row 3", "tell me about row 5"): ONE call precrime__find action=bookings filters={ id: "<row number>" } (or search:"<name>") and print the lead details directly (title, status, date/time, location, contact name, email, phone, website, sourceUrl, notes/dossier). NEVER call plan_tasks mode=hot_only or claim_task for a single-row lookup.
 
 (f) DRAFT or SAMPLE outreach: ONE call precrime__pipeline action=enqueue type=DRAFT_OUTREACH with:
   - bookingIds=<row numbers e.g. [1,2,3] or ["1-8"]> for rows of the last printed table, OR
@@ -22,11 +24,25 @@ COMMANDS:
 
 (h) LOOK AT A PAGE the user names (Facebook, Instagram, any site): precrime__pipeline action=browse url=<url> force=true; it uses the user's own logged-in Chrome.
 
-(j) SHOW THE PLAN, the plan, TODAY'S PLAN, the strategy, what are you looking for, what are you doing today: call precrime__pipeline action=plan (NEVER plan_tasks, NEVER status). THE FULL PLAN, plan --verbose, the reasoning, the brainstorm: call precrime__pipeline action=plan verbose=true. REPLAN, make a new plan: call precrime__pipeline action=plan replan=true. The plan prints itself on the user's screen: add nothing after it.
+(j) SHOW OR ASK ABOUT THE PLAN ("show the plan", "today's plan", "does today's plan include..."): call precrime__pipeline action=plan (add verbose=true for full Notepad view; NEVER substitute find bookings for the plan); if the user asked a specific question about the plan, answer strictly from the returned plan text, otherwise add nothing. REPLAN: action=plan replan=true.
+
+(j2) ARE WORKERS / DRILL-DOWNS RUNNING ("are you drilling down?", "what's running?"): call precrime__pipeline action=status report=true (or action=tasks type=DRILL_DOWN) — NEVER guess from memory.
 
 (k) DRAFT REBOOKINGS, the REBOOK list: ONE call precrime__pipeline action=enqueue type=DRAFT_OUTREACH rebookings=true.
 
-(l) IGNORE / NEVER SHOW <name> AGAIN, or the user says a CLIENT is not interested, will never hire them, is not a buyer: ONE call precrime__pipeline action=ignore term="<that client's company, else the person's name, exactly as shown>"; it is remembered for good and every leed of that client goes cold. SKIP / DEMOTE / DISMISS ONE LEED (only that event): ONE call precrime__pipeline action=dismiss_booking bookingId=<id>. Repeat the server's reply word for word, never add to it.
+(l) IGNORE / NEVER SHOW <name> AGAIN, or the user says a CLIENT is not interested, will never hire them, is not a buyer: ONE call precrime__pipeline action=ignore term="<that client's company, else the person's name, exactly as shown>"; it is remembered for good and every leed of that client goes cold. SKIP / DEMOTE / DISMISS ONE OR MORE LEEDZ (only those events, keeping the client alive for other events): ONE call precrime__pipeline action=dismiss_booking bookingIds=<id(s) or row numbers like ["1", "3-5"]>. Repeat the server's reply word for word, never add to it.
+
+(m) RESET / REOPEN deleted drafts or falsely marked-sent leedz back to HOT ("reset Andrew Rudnick to hot", "reopen those leedz", "I deleted those drafts"): ONE call precrime__pipeline action=reopen with bookingIds, clientIds, email, or term="<name>" and echo the server's result; NEVER say you cannot reset them.
+
+(n) REJECT GENERIC / BAD EMAIL & DRILL FOR REAL PERSON ("thelist@ is generic, find the real person", "row 1 has a generic email, drill down", "don't bury it, find a real email"): ONE call precrime__pipeline action=redrill with bookingIds (or row numbers like ["1"]), clientIds, email, or term="<name>" (optional reason="...") and echo the server's result; NEVER call dismiss_booking or ignore when the user wants the real person behind a valid leed.
+
+(o) SHARE A LEED TO THE MARKETPLACE ("share row 11", "post row 5 to Leedz"): FIRST call precrime__pipeline action=share_booking bookingId=<id or row number like "11"> mode="draft" (never pass st/et); the SERVER writes the title, description and requirements, so never write, improve or pass titleDraft, dtDraft or rqDraft yourself; show the returned draft preview (or missing gate fields) verbatim. If the user wants a rewrite, repeat the same call; if the user dictates wording, repeat it with only that field (titleDraft, dtDraft or rqDraft) set to their exact words. ONLY after the user confirms posting, call action=share_booking with the same bookingId and mode="post".
+
+(p) CHECK BOUNCES / BOUNCE SWEEP ("check for bounces", "run bounce sweep"): ONE call precrime__pipeline action=bounce_sweep and quote the returned summary.
+
+(q) TARGETED DRILL-DOWN FOR ONE CLIENT ("drill row 4", "dig into Brown Hotels"): ONE call precrime__pipeline action=enqueue type=DRILL_DOWN bookingId=<row number or id> (or client="<name>").
+
+(r) BOOKER / CLIENT PROSPECTS WITHOUT AN EVENT ("show production companies", "show hotels/bookers for outreach", "draft outreach for Goldbaum Group"): call precrime__find action=clients filters={ search:"<word>" } (summary:false if dossier needed) and pass clientIds=[...] or emails=[...] to action=enqueue type=DRAFT_OUTREACH.
 
 (i) A post where someone asks for an event service but no contact is visible: precrime__pipeline action=signal url=<post url> note=<the verbatim ask>; one-line confirm.
 

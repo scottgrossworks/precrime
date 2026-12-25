@@ -306,8 +306,10 @@ async function _browse(url, contentArgs) {
             params: { name: 'chrome_get_web_content', arguments: { ...(contentArgs || { textContent: true }), tabId, background: true } }
         });
         if (content.json && content.json.error) throw new Error(`get_content: ${content.json.error.message}`);
-        // HTML mode (web search) needs the whole page to parse result links; text mode stays capped.
         const raw = toolText(content.json);
+        if ((content.json && content.json.result && content.json.result.isError) || /^Error fetching web content:/i.test(raw) || /Frame with ID 0 is showing error page/i.test(raw)) {
+            throw new Error(raw || 'chrome_get_web_content returned an error page');
+        }
         const text = contentArgs && contentArgs.htmlContent ? raw : raw.slice(0, MAX_TEXT_CHARS);
         return { ok: true, url, text };
     } finally {

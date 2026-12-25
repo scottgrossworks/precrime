@@ -4,8 +4,8 @@
 // share_booking is the ONLY sanctioned way to push a Booking to the Leedz
 // marketplace. The LLM is not allowed to supply st/et epochs. The MCP loads the
 // Booking, rescores via the Judge, demands status==hot + a confirmed trade +
-// contactGate + description + zip, converts the Booking's ALREADY-VERIFIED
-// wall-clock dates to a tz-correct epoch (it does NOT re-resolve/re-verify),
+// contactGate + zip, writes the listing text (the leed composer), sends the Booking's ALREADY-VERIFIED local
+// clock time the way the Leedz stores it (3 PM -> 15:00 UTC, shown as 3 PM),
 // then either returns the payload (mode:"draft") or posts it (mode:"post").
 //
 // Extracted from mcp_server.js. Pulls prisma/responses/runtime/dates itself;
@@ -23,10 +23,68 @@
 
 const { prisma } = require('./db');
 const { createErrorResponse, createSuccessResponse } = require('./responses');
-const { RUNTIME_CONFIG } = require('./runtime');
-const { zipToTimezone, wallClockInZoneToEpoch, formatIsoWithZone } = require('./dates');
+const { RUNTIME_CONFIG, VALUE_PROP, PRECRIME_MODE } = require('./runtime');
+const { zipToTimezone, wallClockInZoneToEpoch, leedzWallClockEpoch } = require('./dates');
+const { llmComplete } = require('./factlets');
+const { fillPrompt } = require('./promptLoader');
+const { stripBannedDashes } = require('./textSanitize');
+const LEED_PROMPT = require('./LEED_PROMPT.json');   // prompt text: edit the JSON, not this file
 
-const LEEDZ_REMOTE_URL = 'https://jjz8op6uy4.execute-api.us-west-2.amazonaws.com/Leedz_Stage_1/mcp';
+// Countries the Leedz accepts in place of a US zip. VALUE_PROP.md **Country:** picks one; without
+// it this is a US deployment and a zip is required. See FRONT_3/DOCS/COUNTRY_CODES.md.
+const COUNTRIES = { ISRAEL: { tz: 'Asia/Jerusalem', dial: '972' } };
+
+const LEEDZ_API_URL = 'https://jjz8op6uy4.execute-api.us-west-2.amazonaws.com/Leedz_Stage_1';
+// The same shared Gmail token the bounce sweep and the draft worker use.
+const TOKEN_URL = process.env.PRECRIME_GMAIL_TOKEN_URL || 'http://127.0.0.1:7000/token';
+
+// Sign in to the Leedz as the seller. Google proves the address and the Leedz issues the
+// token, so no signing key lives in PRECRIME. Never log either token.
+let _leedzSession = null;
+async function getLeedzSession(email) {
+    if (_leedzSession && _leedzSession.expires * 1000 > Date.now()) return _leedzSession.token;
+    let google = null;
+    try {
+        const r = await fetch(`${TOKEN_URL}?account=${encodeURIComponent(email)}`, { signal: AbortSignal.timeout(3000) });
+        if (r.ok) google = ((await r.json()) || {}).token || null;
+    } catch (_) {}
+    if (!google) throw new Error(`not signed in to the Leedz: in the Chrome profile signed in as ${email}, click Authorize Gmail in the Leedz extension, then share again`);
+    const res = await fetch(`${LEEDZ_API_URL}/getToken?email=${encodeURIComponent(email)}`,
+        { headers: { 'x-google-token': google }, signal: AbortSignal.timeout(15000) });
+    const body = (await res.json().catch(() => null)) || {};
+    if (!res.ok || !body.token) throw new Error(`Leedz sign-in refused for ${email}: ${body.error || `HTTP ${res.status}`}`);
+    _leedzSession = { token: body.token, expires: body.expires };
+    return body.token;
+}
+
+// The event's local clock time as a Leedz epoch. startTime is what the source said. The stored
+// date is either that same clock time, a date-only placeholder (00:00 or 12:00), or a true UTC
+// instant from an older save. Return the one day that fits; null when they conflict -- never guess.
+function eventWallClock(dateValue, timeText, tz) {
+    const clock = normalizeShareTime(timeText);
+    if (!dateValue || !clock) return null;
+    const [hour, minute] = clock.split(':').map(Number);
+    if (hour > 23 || minute > 59) return null;
+    const d = new Date(dateValue);
+    const y = d.getUTCFullYear(), mo = d.getUTCMonth() + 1, day = d.getUTCDate();
+    const stored = d.toISOString().slice(11, 16);
+    if (stored === clock) return leedzWallClockEpoch(y, mo, day, hour, minute);
+    const days = [-1, 0, 1].filter(n => wallClockInZoneToEpoch(y, mo, day + n, hour, minute, tz) === d.getTime());
+    if ((stored === '00:00' || stored === '12:00') && !days.includes(0)) days.push(0);
+    return days.length === 1 ? leedzWallClockEpoch(y, mo, day + days[0], hour, minute) : null;
+}
+
+// End time, or 0 (optional on the Leedz) when it is unknown or left over from a noon default.
+function eventEnd(booking, st) {
+    const clock = normalizeShareTime(booking.endTime);
+    if (!clock) return 0;
+    const end = booking.endDate ? new Date(booking.endDate) : null;
+    if (end && end.toISOString().slice(11, 16) === clock && end.getTime() > st) return end.getTime();
+    const [hour, minute] = clock.split(':').map(Number);
+    let et = new Date(st).setUTCHours(hour, minute, 0, 0);
+    if (et <= st) et += 86400000;                       // past midnight
+    return et - st <= 12 * 3600000 ? et : 0;
+}
 
 const SHARE_DRAFT_LIMITS = { titleDraft: 120, dtDraft: 1000, rqDraft: 1000 };
 
@@ -58,7 +116,7 @@ function validateShareDraftField(name, value, booking) {
 
     const years = new Set([booking.startDate, booking.endDate]
         .filter(Boolean)
-        .map(d => new Date(d).getFullYear()));
+        .map(d => new Date(d).getUTCFullYear()));
     const yearHits = text.match(/\b(?:19|20)\d{2}\b/g) || [];
     for (const y of yearHits) {
         if (!years.has(parseInt(y, 10))) return { ok: false, reason: `${name}:unsupported_year_${y}` };
@@ -71,7 +129,7 @@ function validateShareDraftField(name, value, booking) {
     ];
     const allowedMonths = new Set([booking.startDate, booking.endDate]
         .filter(Boolean)
-        .map(d => new Date(d).getMonth()));
+        .map(d => new Date(d).getUTCMonth()));
     const lower = text.toLowerCase();
     for (let i = 0; i < monthNames.length; i++) {
         if (monthNames[i].some(m => new RegExp(`\\b${m}\\b`, 'i').test(lower)) && !allowedMonths.has(i)) {
@@ -100,6 +158,50 @@ function validateShareDrafts(args, booking) {
         else if (result.value) out[name] = result.value;
     }
     return { ok: errors.length === 0, errors, drafts: out };
+}
+
+// THE LEED COMPOSER. The title, description and requirements vendors read are written here, from
+// the saved facts, on the same model as the outreach emails. Raw research notes are never posted.
+// _leedText holds what the user was last shown, so the post is word for word the preview.
+const _leedText = new Map();   // bookingId -> { titleDraft, dtDraft, rqDraft }
+
+// What validateShareDrafts does not cover: private or invented content. `known` is the facts JSON.
+function leedTextErrors(drafts, known) {
+    const text = Object.values(drafts).join(' \n ');
+    const errors = [];
+    if (/https?:|www\.|\S@\S|\b[a-z0-9-]+\.(?:com|org|net|co|il)\b/i.test(text)) errors.push('contains a link or email');
+    if (/\+?\d[\d\s().-]{7,}\d/.test(text)) errors.push('contains a phone number');
+    if (/demand evidence|dossier|\[judge|target (?:window|dates)|\bnoon\b/i.test(text)) errors.push('repeats private research notes');
+    const hiring = text.match(/\b(?:looking for|seeking|hiring|has requested|wants? to (?:hire|book))\b/i);
+    if (hiring && !known.toLowerCase().includes(hiring[0].toLowerCase())) errors.push(`says "${hiring[0]}", which the facts do not`);
+    const numbers = (s) => (s.match(/\d+/g) || []).map(Number);
+    const have = new Set(numbers(known));
+    const invented = numbers(text).filter(n => !have.has(n));
+    if (invented.length) errors.push(`has numbers that are not in the facts: ${invented.join(', ')}`);
+    if (String(drafts.dtDraft || '').replace(/[^\p{L}\p{N}]/gu, '').length < 15) errors.push('has no real description');
+    return errors;
+}
+
+async function composeLeed(facts, booking) {
+    const known = JSON.stringify(facts);
+    let errors = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const raw = await llmComplete(fillPrompt(LEED_PROMPT.lines, {
+            trade: booking.trade,
+            facts: known,
+            problem: errors.length ? `- YOUR LAST VERSION WAS REFUSED because it ${errors.join('; ')}. Fix that.` : ''
+        }), RUNTIME_CONFIG, 900, 'draft');
+        if (!raw) { errors = ['got no answer from the writing model']; continue; }
+        let j;
+        try { j = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); }
+        catch (_) { errors = ['was not valid JSON']; continue; }
+        const check = validateShareDrafts({
+            titleDraft: stripBannedDashes(j.title), dtDraft: stripBannedDashes(j.description), rqDraft: stripBannedDashes(j.requirements)
+        }, booking);
+        errors = [...check.errors, ...leedTextErrors(check.drafts, known)];
+        if (!errors.length) return { drafts: check.drafts };
+    }
+    return { errors };
 }
 
 function createShareHandlers(deps) {
@@ -213,26 +315,8 @@ function createShareHandlers(deps) {
             }, null, 2));
         }
 
-        // 3c. Marketplace listing needs description prose. Accept ANY source the payload can use
-        // (line ~300 builds dt from the same fallback): a caller-supplied dtDraft (the presenter
-        // synthesizes it from the client dossier at share time), OR a stored Booking.description,
-        // OR Booking.notes. Previously this hard-required a stored description, so a thin-but-real
-        // hot leed could never be shared even when the presenter had the dossier to synthesize from.
-        const _descSource = (args && args.dtDraft && String(args.dtDraft).trim())
-            || (fresh.description && String(fresh.description).trim())
-            || (fresh.notes && String(fresh.notes).trim());
-        // Substance gate: a live marketplace listing needs real prose, not "." / "TODO" / one word.
-        // A weak presenter model can synthesize a hollow dtDraft; require a short phrase's worth of
-        // alphanumerics so a hollow blurb can't post.
-        if (!_descSource || _descSource.replace(/[^a-z0-9]/gi, '').length < 15) {
-            return createSuccessResponse(id, JSON.stringify({
-                mode,
-                posted: false,
-                error: 'share_ready_gate_fail',
-                missing: ['booking.description'],
-                hint: 'Provide description prose: pass dtDraft (synthesize it from the client dossier) or enrich the booking with a description, then retry.'
-            }, null, 2));
-        }
+        // 3c. (description gate replaced by the leed composer, step 4b: it writes the prose from the
+        // saved facts, so a missing Booking.description never blocks a share.)
 
         // 3c.5. Marketplace requires a CONFIRMED trade. Outreach can infer the trade from
         // VALUE_PROP, so an outreach-hot booking may carry an empty Booking.trade -- but a
@@ -252,8 +336,11 @@ function createShareHandlers(deps) {
         // 4. Derive timezone from Booking.zip. No user-supplied timezone path.
         //    Booking.zip is mandatory for marketplace sharing; if missing or unmappable
         //    we refuse to post with a clear non-posting response.
+        //    Outside the US the country replaces the zip, so Booking.zip is not used at all.
         const cfg = RUNTIME_CONFIG;
-        if (!fresh.zip || !String(fresh.zip).trim()) {
+        const country = String(VALUE_PROP.country || '').trim().toUpperCase();
+        const abroad = COUNTRIES[country];
+        if (!abroad && (!fresh.zip || !String(fresh.zip).trim())) {
             return createSuccessResponse(id, JSON.stringify({
                 mode,
                 posted: false,
@@ -262,7 +349,7 @@ function createShareHandlers(deps) {
                 hint: 'Booking must carry a 5-digit US zip before sharing. Enrich the Booking with location data and retry.'
             }, null, 2));
         }
-        const tz = zipToTimezone(fresh.zip);
+        const tz = abroad ? abroad.tz : zipToTimezone(fresh.zip);
         if (!tz) {
             return createSuccessResponse(id, JSON.stringify({
                 mode,
@@ -273,9 +360,8 @@ function createShareHandlers(deps) {
             }, null, 2));
         }
         // The Booking already carries verified wall-clock dates (set + source-checked
-        // at enrichment time via verify.js). Do NOT re-resolve or re-verify here -- just
-        // convert the stored wall-clock to a tz-correct marketplace epoch using the same
-        // DST-safe helper the resolver used. (Timezone derived from Booking.zip above.)
+        // at enrichment time via verify.js). Do NOT re-resolve or re-verify here, and do NOT
+        // convert to the zip's timezone: the Leedz shows the epoch's UTC clock as local time.
         if (!fresh.startDate || !fresh.endDate) {
             return createSuccessResponse(id, JSON.stringify({
                 mode,
@@ -285,9 +371,20 @@ function createShareHandlers(deps) {
                 hint: 'Booking must carry startDate and endDate (set at enrichment) before sharing.'
             }, null, 2));
         }
-        const _sD = new Date(fresh.startDate), _eD = new Date(fresh.endDate);
-        const st = wallClockInZoneToEpoch(_sD.getUTCFullYear(), _sD.getUTCMonth() + 1, _sD.getUTCDate(), _sD.getUTCHours(), _sD.getUTCMinutes(), tz);
-        const et = wallClockInZoneToEpoch(_eD.getUTCFullYear(), _eD.getUTCMonth() + 1, _eD.getUTCDate(), _eD.getUTCHours(), _eD.getUTCMinutes(), tz);
+        const st = eventWallClock(fresh.startDate, fresh.startTime, tz);
+        if (!st) {
+            return createSuccessResponse(id, JSON.stringify({
+                mode,
+                posted: false,
+                error: 'unconfirmed_start_time',
+                startDate: new Date(fresh.startDate).toISOString(),
+                startTime: fresh.startTime || null,
+                hint: 'startTime is missing or conflicts with startDate. Confirm the real local start time, save startDate and startTime together, and retry.'
+            }, null, 2));
+        }
+        // Noon that PRECRIME filled in because the source gave no time: say so, and give no end time.
+        const timeUnknown = normalizeShareTime(fresh.startTime) === '12:00' && /start time defaulted/.test(fresh.notes || '');
+        const et = timeUnknown ? 0 : eventEnd(fresh, st);
 
         const draftCheck = validateShareDrafts(args, fresh);
         if (!draftCheck.ok) {
@@ -300,28 +397,74 @@ function createShareHandlers(deps) {
             }, null, 2));
         }
 
+        // 4b. The words. A preview writes them; wording the user dictates (titleDraft / dtDraft /
+        // rqDraft) replaces those fields. A post sends exactly what was previewed.
+        let words = _leedText.get(fresh.id);
+        const dictated = Object.entries(draftCheck.drafts);
+        if (mode === 'post' && (words ? dictated.some(([k, v]) => v !== words[k]) : PRECRIME_MODE === 'interactive')) {
+            return createSuccessResponse(id, JSON.stringify({
+                mode,
+                posted: false,
+                error: 'preview_first',
+                hint: 'The user has not seen this exact text. Call share_booking with mode="draft", show it, and post after they say yes.'
+            }, null, 2));
+        }
+        if (!words || (mode === 'draft' && !dictated.length)) {
+            const plain = (s) => String(s || '').replace(/https?:\S+/g, '').trim();
+            const composed = await composeLeed({
+                title: fresh.title,
+                date: new Date(st).toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' }),
+                startTime: timeUnknown ? 'not confirmed' : fresh.startTime,
+                location: fresh.location,
+                client: client.company || client.name,
+                about: plain(fresh.description),
+                // Internal stamps ([start time defaulted ...], [judge: hot] ...) are not facts.
+                researchNotes: plain(String(fresh.notes || '').split(/\[(?:start time defaulted|judge:)/)[0]),
+                aboutTheClient: plain(client.dossier).slice(-1200)
+            }, fresh);
+            if (composed.errors) {
+                return createSuccessResponse(id, JSON.stringify({
+                    mode,
+                    posted: false,
+                    error: 'leed_not_written',
+                    why: composed.errors,
+                    hint: 'The listing text could not be written, so nothing was posted. Try the same share again.'
+                }, null, 2));
+            }
+            words = composed.drafts;
+        }
+        if (mode === 'draft') words = { ...words, ...draftCheck.drafts };
+        _leedText.set(fresh.id, words);
+
         // 5. Build marketplace payload server-side from DB hard fields plus
         // validated share-skill prose drafts: tn, ti, lc, dt, rq, st, et, zp,
         // cn, em, ph, pr, sh.
+        let ph = client.phone || '';
+        if (abroad) {
+            // International digits: the Leedz stores a number, so a leading 0 would be lost.
+            ph = ph.replace(/\D/g, '').replace(/^0/, abroad.dial);
+            if (ph.length < 8) ph = '';             // short codes (*6367) only work inside the country
+        }
         const payload = {
             tn: fresh.trade || '',
-            ti: draftCheck.drafts.titleDraft || fresh.title || '',
+            ti: words.titleDraft || fresh.title || '',
             lc: fresh.location || '',
-            dt: draftCheck.drafts.dtDraft || fresh.description || fresh.notes || '',
-            rq: draftCheck.drafts.rqDraft || fresh.notes || '',
+            dt: words.dtDraft.slice(0, 950) + (timeUnknown ? ' Start time to be confirmed with the client.' : ''),
+            rq: words.rqDraft || '',
             st: st,
             et: et,
-            zp: fresh.zip || '',
+            zp: abroad ? country : fresh.zip,
             cn: client.name || '',
             em: client.email || '',
-            ph: client.phone || '',
+            ph: ph,
             pr: 0,
             sh: '*'
         };
 
         const humanReadable = {
-            startDisplay: formatIsoWithZone(_sD.getUTCFullYear(), _sD.getUTCMonth() + 1, _sD.getUTCDate(), _sD.getUTCHours(), _sD.getUTCMinutes(), tz, st),
-            endDisplay:   formatIsoWithZone(_eD.getUTCFullYear(), _eD.getUTCMonth() + 1, _eD.getUTCDate(), _eD.getUTCHours(), _eD.getUTCMinutes(), tz, et),
+            // Local clock time at the event, exactly as the Leedz will show it.
+            startDisplay: new Date(st).toISOString().slice(0, 16).replace('T', ' '),
+            endDisplay:   et ? new Date(et).toISOString().slice(0, 16).replace('T', ' ') : 'not given',
             timezone:     tz
         };
 
@@ -337,36 +480,30 @@ function createShareHandlers(deps) {
         }
 
         // mode === 'post': actually call the Leedz marketplace endpoint.
-        if (!cfg?.leedzSession) {
+        if (!cfg?.companyEmail) {
             return createSuccessResponse(id, JSON.stringify({
                 mode: 'post',
                 posted: false,
                 error: 'leedz_not_configured',
-                hint: 'Config.leedzSession is empty. Run configure to set it before sharing.'
+                hint: 'VALUE_PROP.md has no **Email:**. Set the seller email, restart, and retry.'
             }, null, 2));
         }
 
         let leedzId = null;
         let postError = null;
         try {
-            const envelope = {
-                jsonrpc: '2.0',
-                id: 1,
-                method: 'tools/call',
-                params: {
-                    name: 'createLeed',
-                    arguments: { ...payload, cr: 'theleedz.com@gmail.com', email: 'false', session: cfg.leedzSession }
-                }
-            };
-            const res = await fetch(LEEDZ_REMOTE_URL, {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify(envelope)
-            });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            const body = await res.json();
-            const txt = body?.result?.content?.[0]?.text;
-            try { leedzId = JSON.parse(txt)?.leedId || JSON.parse(txt)?.id || null; } catch (_) { leedzId = null; }
+            // addLeed needs a US location to end with the zip. Blank fields are left out.
+            const lc = !abroad && payload.lc && !payload.lc.trim().endsWith(payload.zp) ? `${payload.lc.trim()} ${payload.zp}` : payload.lc.trim();
+            const fields = { ...payload, tn: payload.tn.trim().toLowerCase(), lc,
+                ph: payload.ph.replace(/\D/g, ''), email: 'false',
+                session: await getLeedzSession(cfg.companyEmail) };
+            const query = new URLSearchParams(Object.entries(fields).filter(([k, v]) => k === 'pr' || v));
+            const res = await fetch(`${LEEDZ_API_URL}/addLeed?${query}`, { signal: AbortSignal.timeout(30000) });
+            if (res.status === 401 || res.status === 403) _leedzSession = null;   // sign in again next time
+            const body = (await res.json().catch(() => null)) || {};
+            // Shared ONLY when the Leedz says so: { cd: 1, id }. A rejection is { cd: 0, er }.
+            if (!res.ok || body.cd !== 1 || !body.id) throw new Error(body.er || body.message || `Leedz did not confirm the post (HTTP ${res.status})`);
+            leedzId = String(body.id);
         } catch (e) {
             postError = String(e.message || e);
         }

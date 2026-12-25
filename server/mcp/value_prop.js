@@ -101,6 +101,7 @@ function parse(md) {
         website:          product['website'] || '',
         socials:          product['socials'] || '',
         geography:        product['geography'] || '',
+        country:          product['country'] || '',     // outside the US only, e.g. ISRAEL (share.js)
         rate:             product['rate'] || '',
         serviceZips,
         serviceZipPrefixes,

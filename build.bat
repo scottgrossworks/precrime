@@ -6,6 +6,14 @@ echo.
 echo Pre-Crime -- Build Distribution Zip
 echo.
 
+:: build.bat [-nodb] [manifest] [zipdir]
+:: -nodb: ship no database file, for redeploying onto a folder that already has one.
+set "NODB="
+if /i "%~1"=="-nodb" (
+  set "NODB=--nodb"
+  shift /1
+)
+
 :: Use manifest.json in this directory
 if not "%~1"=="" (
   set MANIFEST=%~1
@@ -50,7 +58,7 @@ if exist "%TMPPARENT%" (
 mkdir "%STAGEDIR%"
 
 echo Running deploy.js --no-install to build workspace...
-node "%ROOT%\deploy.js" --manifest "%ROOT%\%MANIFEST%" --output "%STAGEDIR%" --no-install
+node "%ROOT%\deploy.js" --manifest "%ROOT%\%MANIFEST%" --output "%STAGEDIR%" --no-install %NODB%
 if errorlevel 1 (
   echo FATAL: deploy.js failed.
   rmdir /s /q "%TMPPARENT%"

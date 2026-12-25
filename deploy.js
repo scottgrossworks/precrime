@@ -27,6 +27,7 @@ const { execSync }  = require('child_process');
 const args      = process.argv.slice(2);
 const get       = (flag) => { const i = args.indexOf(flag); return i !== -1 ? args[i + 1] : null; };
 const noInstall = args.includes('--no-install');
+const noDb      = args.includes('--nodb');   // ship no database file (build.bat -nodb)
 
 const manifestArg = get('--manifest');
 if (!manifestArg) {
@@ -257,7 +258,7 @@ if (fs.existsSync(mcpSrc)) {
 // require()d at runtime (saveClient -> textSanitize; mcp_server -> bounceSweep;
 // conductor/browse -> chromeBridge) but were absent from this list, so every deploy
 // shipped a tree that threw MODULE_NOT_FOUND on the first save / bounce poll / browse.
-for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js', 'verify.js', 'sourceStore.js', 'dates.js', 'responses.js', 'runtime.js', 'find.js', 'share.js', 'toolDefs.js', 'factlets.js', 'logging.js', 'sessionLog.js', 'recycler.js', 'judge.js', 'saveClient.js', 'factletMatch.js', 'sourceQueue.js', 'textSanitize.js', 'bounceSweep.js', 'chromeBridge.js', 'workerManifest.js', 'promptLoader.js', 'urlLedger.js', 'planLog.js', 'spend.js', 'gmailState.js', 'rebook.js', 'DailyPlanner.js']) {
+for (const mod of ['classification.js', 'value_prop.js', 'conductor.js', 'db.js', 'verify.js', 'sourceStore.js', 'dates.js', 'responses.js', 'runtime.js', 'find.js', 'share.js', 'toolDefs.js', 'factlets.js', 'GATE_PROMPT.json', 'LEED_PROMPT.json', 'logging.js', 'sessionLog.js', 'recycler.js', 'judge.js', 'saveClient.js', 'factletMatch.js', 'sourceQueue.js', 'textSanitize.js', 'bounceSweep.js', 'chromeBridge.js', 'workerManifest.js', 'promptLoader.js', 'urlLedger.js', 'planLog.js', 'spend.js', 'gmailState.js', 'rebook.js', 'DailyPlanner.js']) {
   const src = path.join(PRECRIME, 'server', 'mcp', mod);
   if (fs.existsSync(src)) {
     copyFile(src, path.join(outputDir, 'server', 'mcp', mod));
@@ -484,7 +485,9 @@ const dbFile = (manifest.deployment.dbFile || `data/${(manifest.deployment.name|
 const dbDest = path.join(outputDir, dbFile);
 mkdir(path.dirname(dbDest));
 const blankDb = path.join(PRECRIME, 'data', 'blank.sqlite');
-if (fs.existsSync(blankDb)) {
+if (noDb) {
+  console.log('  = no database shipped (--nodb)');
+} else if (fs.existsSync(blankDb)) {
   fs.copyFileSync(blankDb, dbDest);
   console.log(`  ✓ ${dbFile} — blank DB with schema copied`);
 } else {

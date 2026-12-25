@@ -56,6 +56,7 @@ emit('PRECRIME_DEFAULT_MODE',    cfg.defaultMode);
 emit('PRECRIME_LLM_PROVIDER',    cfg.llm && cfg.llm.provider);
 emit('PRECRIME_LLM_MODEL',       cfg.llm && cfg.llm.model);
 emit('PRECRIME_LLM_BASE_URL',    cfg.llm && cfg.llm.baseUrl);
+emit('PRECRIME_PORT',            (cfg.workers && cfg.workers.port) || 5179);
 
 // API keys: emit only when the user has filled them in precrime_config.json.
 // Names match what node libs expect at import time; this is internal plumbing.

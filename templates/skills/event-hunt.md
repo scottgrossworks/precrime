@@ -8,114 +8,58 @@ triggers:
 
 # event-hunt -- execute one move of the day's plan on the web
 
-You are the hunter. The daily planner reasoned from the calendar, the region, and the seller's book
-to ONE concrete move: who throws an event inside the target dates, and where the evidence shows up.
-Your job: find REAL dated events and REAL asks, with a date, a place, and an organizer, and save them.
-A later `DRILL_DOWN` closes any missing contact email; the judge promotes hot leads; outreach drafts
-only happen when the seller orders them.
+Hunt REAL dated events and asks (date, venue, organizer) and save them. A later `DRILL_DOWN` closes missing emails; the judge promotes hot leads. RESEARCH ONLY — never contact anyone. Only advertised tools exist; substitute real values; ONE tool call per message.
 
-Only the tools advertised to you exist. Substitute real values in every call; never send `{ } < >`
-literally. ONE tool call per message.
+## Step 0 -- Read task from ASSIGNED TASK JSON
+- `taskId = task.id`; wrong `task.type` -> `complete_task` `failed` `wrong_task_type`, stop.
+- `task.input`: `occasion`, `date`, `why` (who pays / demand signal), `hunt` (search assignment; do NOT call `find factlets`).
+- `vp = task.vp`: `trade`, `geography`, `buyerRoles`, `audienceSegments`, `notBuyer`, `bannedTerms`, `adjacentVendors`, `targetDates { from, to, occasions }`. Save ONLY events dated between `from` and `to` inside `geography`.
 
-## Step 0 -- Read your task directly from the assigned packet
-- Read the **ASSIGNED TASK** JSON block at the bottom of these instructions as `task`; `taskId = task.id`.
-  Wrong `task.type` -> complete `failed` `wrong_task_type`, stop.
-- Your assignment is ALREADY inside `task.input`:
-  - `task.input.occasion` & `task.input.date`: the target occasion / window
-  - `task.input.why`: who pays and what demand signal you are looking for
-  - `task.input.hunt`: your concrete search assignment (do NOT call `find factlets` — there is no factlet to look up)
-- `vp = task.vp`: `trade`, `geography`, `buyerRoles`, `audienceSegments`, `notBuyer`, `bannedTerms`,
-  `adjacentVendors`, and `targetDates { from, to, occasions }`.
-  An event is worth saving ONLY when its date falls between `from` and `to` and it is inside `geography`.
+## Step 1 -- Hunt doggedly (up to 16 web calls: searches + page reads)
+- **Yield:** Mix ~6–8 `web__web_search` and ~8–10 `web__read_page`/`browse` calls. **Do NOT stop after 1 event** with budget remaining — aim for **4–6 distinct in-window events** or >=12 calls across cities, venues, and calendars.
+- **Queries:** Pair specific Greater SoCal cities/counties (Los Angeles, Pasadena, Santa Monica, Burbank, Glendale, Long Beach, Thousand Oaks, Ventura, Anaheim, Irvine, Costa Mesa, Riverside, etc.) with exact month + year (`"December 2026"`, `"January 2027"`, `"February 2027"`).
+- **Contactable grounds (in priority order):**
+  1. **Direct organizer sites/calendars (best):** hotels/resorts, chambers of commerce, schools/ASB/PTA, houses of worship/nonprofits, shopping centers/malls, senior centers, corporate/association pages (check `/contact`, `/about`, or `/events` on the same domain with 1 `read_page` if email isn't on the event page).
+  2. **Logged-in socials (`browse` / `read_page`):** Seller's Chrome is logged into LinkedIn, IG, FB, Nextdoor.
+  3. **Ticket platforms (`eventbrite.com`, `allevents.in`, `tock`, `fever`):** Keep ONLY when listing a real org/venue website or organizer contact/email (skip anonymous nightlife promoters/consumer flyers).
+  4. **Adjacent entertainment (`vp.adjacentVendors`):** Events booking DJs, photo booths, catering, or rentals in `vp.targetDates`.
+- **Unattributable ask** (forum/group post with handle only, actually READ): file a signal:
+  `precrime__pipeline({ action:"signal", url:"<post URL>", note:"<VERBATIM ask, date, place, poster>" })`
+- **Keep ONLY when inside `vp.geography`, matching `vp.buyerRoles` / `vp.audienceSegments` (not `vp.notBuyer`, zero `vp.bannedTerms`), and ONE holds:**
+  - **(a) Published dated event (`HOT` target):** dated inside `vp.targetDates`, guest-facing, organized by a reachable named org/person -> save `Client` + `bookings[]`.
+  - **(b) Warm venue / booker with NO 2027 date published yet (`WARM` target):** e.g., a wine bar, private restaurant, cocktail/nightlife venue, athletic/country club, or production agency in `vp.geography` that hosted past Purim parties (2025/2026) or matches `task.input.hunt` -> save the `Client` (`clientClass:"booker"`, omit `bookings[]`, put proof + URL in `dossierAppend`) so it enters `WARM OUTREACH` and `DRILL_DOWN` hunts their email!
 
-## Step 1 -- Hunt doggedly (up to 16 combined searches + page reads)
-- **Budget & Minimum Yield:** You have **16 total web calls** (searches + page reads combined) — typically 6–8 targeted
-  `web__web_search` queries and 8–10 `web__read_page` / `browse` page reads. **DO NOT stop after saving just 1 event**
-  when you still have web calls left (especially if that org was already contacted) — keep hunting different cities,
-  venues, and calendars until you have saved **4–6 distinct in-window events** or spent at least 12 of your 16 calls.
-- **Search smart:** Put specific Greater SoCal cities/counties (Los Angeles, Pasadena, Santa Monica,
-  Burbank, Glendale, Long Beach, Thousand Oaks, Ventura, Anaheim, Irvine, Costa Mesa, Riverside, etc.)
-  and the exact month + year (`"December 2026"`, `"January 2027"`, `"February 2027"`) in your queries.
-- **High-yield, CONTACTABLE grounds (prioritize pages where an organizer can actually be emailed):**
-  1. **Direct organizer websites & calendars (BEST):** hotel/resort holiday pages, chamber of commerce
-     calendars, school/ASB/PTA pages, synagogue/church/nonprofit event pages, shopping-center/mall
-     marketing pages, senior center monthly newsletters, corporate/association event pages. These
-     usually publish a real named coordinator, an `events@`/`activities@` email, or a direct org
-     domain whose `/contact` or `/about` page has one.
-  2. **Logged-in social & professional pages (`browse` / `read_page`):** The seller's Chrome is logged
-     into LinkedIn, Instagram, Facebook, and Nextdoor. Read promising event posts, organizer profiles,
-     and company event announcements directly.
-  3. **Ticket platforms (`eventbrite.com`, `allevents.in`, `tock`, `fever`) — ONLY when contactable:**
-     Skip anonymous nightlife promoters or consumer flyers that list no real organizing company
-     website, no named contact person, and no email (they waste 3 `DRILL_DOWN` hunts hitting dead ends).
-     Only keep a ticket-platform event if the listing names a real venue/org with its own website or
-     publishes an organizer contact/email.
-  4. **Hosts hiring adjacent entertainment (`vp.adjacentVendors`):** Any organizer booking DJs, photo
-     booths, catering, or party rentals for a dated event in `vp.targetDates` is buying guest entertainment.
-- **Read promising hits + grab the email while you're there:** Open pages whose snippet shows a real event
-  or active organizer in Greater SoCal. Extract: event title, exact date (and time if shown), venue/city/zip,
-  organizer company, website, and any named contact person or direct email printed on the page. If the event
-  page sits on the organizer's own domain and doesn't print an email, spend 1 quick `web__read_page` on their
-  `/contact`, `/about`, or `/events` page before moving on.
+## Step 2 -- SAVE IMMEDIATELY AS YOU FIND EACH EVENT (max 6; never hoard)
+**REAL EVENTS vs. BOOKER CLIENTS (STRICT):** Never invent synthetic placeholder bookings (no `"Spring/Purim Events"`, `"Corporate Entertainment Booking"`, `"Hotel Events & Entertainment Bookings"`, blank titles, or guessed dates like the 15th). If an agency, production company, hotel, or venue looks like a strong buyer (`clientClass:"booker"`) but has **no published dated event** inside `vp.targetDates`, save ONLY the `Client` (omit `bookings[]`!) so they are outreach-eligible without polluting `HOT LEEDZ`. Only include `bookings[]` for a real, published, dated event inside `vp.targetDates`.
 
-**An ask you cannot attribute yet** (e.g., a forum/group post asking for party entertainment with only a
-handle and no real person/org name yet): file it as a signal so `DRILL_DOWN` chases the poster:
-```
-precrime__pipeline({ action:"signal", url:"<the post URL>",
-  note:"<VERBATIM: what they asked for, the date and place they gave, who posted it>" })
-```
-Only file a signal for a post you actually READ.
-
-Keep an event when ALL hold:
-- Dated inside `vp.targetDates` (never past or dateless),
-- Inside `vp.geography`,
-- A guest-facing party, gala, mixer, fundraiser, school/PTA night, senior celebration, hotel/venue NYE party,
-  or community/mall festival that fits `vp.audienceSegments` (not in `vp.notBuyer`, zero `vp.bannedTerms`) —
-  **NEVER discard a real dated venue/org/ticketed event just because it isn't a private home party**,
-- Organized by a real named organization or person with a reachable path (direct email, named contact,
-  or real org website — skip anonymous consumer flyers, nightlife promoters with only a web form/IG handle,
-  ticket scalpers, and municipal street-permit stubs).
-
-## Step 2 -- SAVE IMMEDIATELY AS YOU FIND EACH EVENT (max 6, NEVER hoard until the end)
-**SAVE-AS-YOU-GO RULE:** The moment you read a page confirming a real dated in-window SoCal event, call
-`precrime__pipeline({ action:"save", judge:false, ... })` RIGHT AWAY before doing more searches so you never
-lose finds if you hit the search/turn limit. One save per event (omit `id` and omit `factletId`; the server
-creates or deduplicates the organizer). Even if you do not have an email yet — **SAVE THE REAL DATED EVENT
-ANYWAY** (saving an in-window real event automatically LIFO-queues a vertical `DRILL_DOWN` to find the
-missing email immediately). Verified department emails (`events@`, `activities@`, `programs@`, `bookings@`)
-printed on the organizer's page ARE valid — save them! You may also call
-`precrime__pipeline({ action:"enqueue", type:"DRILL_DOWN", clientId:"<id>", bookingId:"<id>", missing:["client_email"], reason:"<why promising>" })`
-for any other promising lead that should jump to the top of the queue.
+**SAVE-AS-YOU-GO:** Immediately after reading a confirming page, call `precrime__pipeline({ action:"save", judge:false, ... })` (omit `id` and `factletId`). Even without an email, **save the real dated event** (server auto-queues LIFO `DRILL_DOWN`). Verified department emails (`events@`, `activities@`, `programs@`, `bookings@`) on the org's page ARE valid. You may also call `precrime__pipeline({ action:"enqueue", type:"DRILL_DOWN", clientId:"<id>", bookingId:"<id>", missing:["client_email"], reason:"<why>" })` for promising leads.
 ```
 precrime__pipeline({ action:"save", judge:false,
-  patch:{ company:"<organizing organization>",
-    name:"<named organizer person if shown on page, else the organization>",
-    email:"<personal OR verified events@/activities@/programs@/bookings@ email printed on a page you read; else OMIT>",
-    phone:"<phone if printed on page; else OMIT>",
-    website:"<org website if found>",
-    segment:"<kind of event, e.g. corporate holiday mixer / school winter gala / Lunar New Year>",
-    bookings:[{ title:"<event name as written on the page>",
-      dateText:"<exact date and time as written on the page>",
-      location:"<venue name, street address, city, CA>", zip:"<5-digit zip if shown>",
-      description:"<1-2 sentences: what the event is and why it fits live guest entertainment>",
-      notes:"Demand evidence: <what you read on the page + URL: organizer role, guest/party format, theme fit, or past entertainment>",
-      sourceUrl:"<exact URL proving the event>" }] }})
+  patch:{ company:"<org>", name:"<named organizer if shown, else org>",
+    clientClass:"<"booker" if agency/producer/venue-coord, else "host">",
+    email:"<personal OR verified events@/activities@/programs@/bookings@ printed on page; else OMIT>",
+    phone:"<if printed; else OMIT>", website:"<org website>",
+    segment:"<event type>",
+    bookings:[{ title:"<exact published event title>", dateText:"<exact date and time from page>",
+      location:"<venue, street, city>", zip:"<5-digit zip if US>",
+      description:"<1-2 sentences on event & guest fit>",
+      notes:"Demand evidence: <evidence from page + URL>",
+      sourceUrl:"<proving URL>" }] }})
 ```
-Fold `completeTask` into your **LAST** save so the task closes in one turn:
+Fold `completeTask` into your **LAST** save (`bookingIds` can be `[]` when saving Client-only warm/booker venues; STOP after success):
 ```
 precrime__pipeline({ action:"save", judge:false,
-  patch:{ ...last event... },
+  patch:{ ...last event or warm booker client... },
   completeTask:{ taskId, status:"done",
-    output:{ clientIds:[<every clientId returned>], bookingIds:[<every bookingId returned>], factletIds:[], sourceIds:[],
-      summary:"<short move label>: N event(s) saved, M signal(s) filed -- <event 1 (date, city)>",
+    output:{ clientIds:[<saved clientIds>], bookingIds:[<saved bookingIds>], factletIds:[], sourceIds:[],
+      summary:"<move label>: N event(s), K warm venue(s) saved -- <name 1>",
       needsJudge:true } }})
 ```
-Never invent a date, venue, person, or email. After the folded save succeeds, STOP.
 
 ## Step 3 -- Completion when 0 events were saved
 ```
 precrime__pipeline({ action:"complete_task", taskId, status:"done",
   output:{ clientIds:[], bookingIds:[], factletIds:[], sourceIds:[],
-    summary:"<short move label>: 0 events saved after <N> calls (<briefly note angles tried>)", needsJudge:false }})
+    summary:"<move label>: 0 events saved after <N> calls (<angles tried>)", needsJudge:false }})
 ```
 Never leave the task open. Then STOP.

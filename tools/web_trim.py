@@ -7,7 +7,7 @@ import json
 import os
 import re
 
-MAX_EXTRACT_CHARS = int(os.environ.get("WEB_EXTRACT_MAX_CHARS", "8000"))
+MAX_EXTRACT_CHARS = int(os.environ.get("WEB_EXTRACT_MAX_CHARS", "4500"))
 
 EMAIL_RE = re.compile(
     r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"

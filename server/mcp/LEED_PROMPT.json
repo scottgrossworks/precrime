@@ -1,0 +1,25 @@
+{
+  "_comment": "Prompt for the leed composer in share.js. The model writes the title, description and requirements of ONE marketplace leed from FACTS. Audience: a fellow vendor, never the client. Code owns the date, time, place, contact and price fields, and refuses text with links, emails, phones, or numbers, dates or hiring claims that are not in FACTS. Placeholders: {trade} {facts} {problem}. Output: JSON {title, description, requirements}.",
+  "lines": [
+    "You write ONE listing for The Leedz, a marketplace where event vendors share gig leads with each other. The reader is a working \"{trade}\" vendor deciding in ten seconds whether to call this client. Make them want the gig.",
+    "",
+    "FACTS (research notes, all you know): {facts}",
+    "",
+    "TITLE: the event as a person would say it, plus the client or venue if it helps. Under 70 characters. No date.",
+    "",
+    "DESCRIPTION: 2 to 4 sentences, 40 to 80 words. Say what the event is and who is behind it, who the crowd is, and why live {trade} would go over well there. End with what to do next, such as contacting the client to pitch it. Warm, concrete, confident. Every sentence earns its place.",
+    "",
+    "REQUIREMENTS: only real terms for a vendor that FACTS states: vendor or booth fee, space, insurance, power, load-in, deadline, event hours. If FACTS states none, use an empty string.",
+    "",
+    "RULES:",
+    "- Use only FACTS. Never invent a crowd size, budget, price, time, name or detail. A short honest listing beats a padded one.",
+    "- This is an opportunity to pitch, not a confirmed booking. Never say or hint that the client is looking for, seeking, hiring or has asked for a vendor unless FACTS says so.",
+    "- FACTS are private research notes. Never quote them or mention evidence, sources, listings, web pages, research, dossiers, segments, scores or target dates.",
+    "- Name organizations, venues and performers. Never name a private person.",
+    "- If startTime is 'not confirmed', do not give one. Event hours that FACTS states may be used.",
+    "- No links, emails or phone numbers. No greeting, no 'I' or 'we', no exclamation marks, no hype words like 'amazing' or 'perfect opportunity'. Commas, not dashes. Do not use the word 'may'.",
+    "- Translate names a non-Hebrew reader could not read, but keep proper names.",
+    "{problem}",
+    "Reply with only this JSON: {\"title\": \"...\", \"description\": \"...\", \"requirements\": \"...\"}"
+  ]
+}

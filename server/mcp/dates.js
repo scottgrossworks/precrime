@@ -33,7 +33,10 @@ function strictDateToDate(value) {
     if (typeof value === 'number' || /^\d{13}$/.test(String(value || '').trim())) {
         return new Date(Number(value));
     }
-    return new Date(String(value).trim());
+    // A date + time with no "Z" is the event's local clock time. new Date() would read it in
+    // THIS PC's timezone and shift it by hours; pin it to UTC like every other stored date.
+    const s = String(value).trim().replace(' ', 'T');
+    return new Date(s.includes('T') && !s.endsWith('Z') ? s + 'Z' : s);
 }
 
 function cleanDateText(text) {
@@ -417,14 +420,15 @@ async function resolveEventDates(args = {}) {
         return { ok: false, errors };
     }
 
-    // 3. Compute epoch ms using IANA-zone wall-clock conversion.
-    const startEpoch = wallClockInZoneToEpoch(
+    // 3. Local clock time stored as if it were UTC -- the one Leedz convention (3 PM -> 15:00Z,
+    //    shown as 3 PM). Never convert with the timezone: that saved evenings hours off.
+    const startEpoch = leedzWallClockEpoch(
         args.start.year, args.start.month, args.start.day,
-        startV.hour24, args.start.minute, timezone
+        startV.hour24, args.start.minute
     );
-    const endEpoch = wallClockInZoneToEpoch(
+    const endEpoch = leedzWallClockEpoch(
         args.end.year, args.end.month, args.end.day,
-        endV.hour24, args.end.minute, timezone
+        endV.hour24, args.end.minute
     );
 
     // 4. Overnight rule: end<=start with a different day field is accepted
@@ -446,8 +450,8 @@ async function resolveEventDates(args = {}) {
         ok: true,
         st: startEpoch,
         et: endEpoch,
-        startIso: formatIsoWithZone(args.start.year, args.start.month, args.start.day, startV.hour24, args.start.minute, timezone, startEpoch),
-        endIso:   formatIsoWithZone(args.end.year,   args.end.month,   args.end.day,   endV.hour24,   args.end.minute,   timezone, endEpoch),
+        startIso: new Date(startEpoch).toISOString(),
+        endIso:   new Date(endEpoch).toISOString(),
         timezone,
         zip: zip || null,
         warnings,
@@ -519,10 +523,13 @@ async function normalizeBookingDatesForSave(patch) {
             const end = strictDateToDate(b.endDate).getTime();
             if (end <= start) failures.push({ kind: 'booking_date', title: b.title || null, dateText: `${b.startDate}..${b.endDate}`, reason: 'end_not_after_start' });
         }
+        // Hand the save an explicit UTC date, so saveClient's new Date() cannot shift it.
+        if (b.startDate && isStrictDateValue(b.startDate)) b.startDate = strictDateToDate(b.startDate).toISOString();
+        if (b.endDate && isStrictDateValue(b.endDate))     b.endDate   = strictDateToDate(b.endDate).toISOString();
     }
 
     return failures;
 }
 
 
-module.exports = { isStrictDateValue, strictDateToDate, resolveEventDatesLegacy, zipToTimezone, wallClockInZoneToEpoch, formatIsoWithZone, resolveEventDates, normalizeBookingDatesForSave };
+module.exports = { isStrictDateValue, strictDateToDate, resolveEventDatesLegacy, zipToTimezone, wallClockInZoneToEpoch, formatIsoWithZone, leedzWallClockEpoch, resolveEventDates, normalizeBookingDatesForSave };

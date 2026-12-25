@@ -130,7 +130,7 @@ function gooseExtArgs(taskType) {
     // isn't "precrime" (it's host-derived, e.g. localhost_5179_mcp) and workers map tools by
     // semantics, so appending the query is safe; the host still starts with a letter so the
     // function-name-must-start-with-a-letter rule (see host note above) still holds.
-    const precrime  = `--with-streamable-http-extension "http://localhost:5179/mcp?scope=${taskType}"`;
+    const precrime  = `--with-streamable-http-extension "http://localhost:${mcpPort()}/mcp?scope=${taskType}"`;
     const developer = '--with-builtin developer';
     const web       = ext(`python ${path.join(PRECRIME_ROOT, 'tools', 'web_mcp.py')}`);
     const rss       = ext(`node ${path.join(PRECRIME_ROOT, 'rss', 'rss-scorer-mcp', 'index.js')}`);
@@ -734,6 +734,11 @@ async function conductorLoop(cfg, hooks) {
                 // it exists for skill DISCOVERY, not execution; the worker already has its
                 // assignment, and every char here is re-billed on every worker turn.
                 skillContent = skillContent.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '');
+                // TOKEN DIET: Booking/Client drills never use Signal rules; drop ## SIGNAL target
+                // so it isn't re-billed on every DRILL_DOWN turn.
+                if (task.type === 'DRILL_DOWN' && task.targetType !== 'Signal') {
+                    skillContent = skillContent.replace(/\r?\n## SIGNAL target[\s\S]*?(?=\r?\n## Step 1\b)/, '');
+                }
                 // TOKEN DIET: for the VP-consuming worker types, inject the slim VALUE_PROP
                 // slice into the packet so the worker skips its get_config / read-VALUE_PROP
                 // turn entirely (a whole turn on the highest-count worker type).

@@ -446,7 +446,7 @@ if (fileSet.has('server/mcp/mcp_server.js')) {
 // manifest's dbFile, so we scan whatever .sqlite files actually shipped.
 const shippedDbs = allFiles.filter(f => f.toLowerCase().endsWith('.sqlite'));
 expect('at least one .sqlite ships (blank or named DB)',
-       shippedDbs.length > 0,
+       args.includes('--nodb') || shippedDbs.length > 0,   // build.bat -nodb ships none
        'no .sqlite found in zip');
 for (const rel of shippedDbs) {
     const buf = fs.readFileSync(path.join(ROOT, rel));

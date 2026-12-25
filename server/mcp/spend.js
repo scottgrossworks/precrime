@@ -24,6 +24,8 @@ function searchesOf(taskId) { return _searches.get(taskId) || 0; }
 const _seen = new Map();
 function emailsIn(text) {
     const t = String(text || '')
+        .replace(/mailto:/gi, ' ')
+        .replace(/%40|\\u0040|&#0*64;|&#x0*40;/gi, '@')
         .replace(/\s*[\[({]\s*at\s*[\])}]\s*/gi, '@')
         .replace(/\s*[\[({]\s*dot\s*[\])}]\s*/gi, '.');
     return (t.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []).map(e => e.toLowerCase());

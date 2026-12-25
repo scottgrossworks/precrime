@@ -123,7 +123,7 @@ extensions:
     type: streamable_http
     name: precrime
     description: Pre-Crime workflow tools - pipeline, find, trades
-    uri: http://127.0.0.1:5179/mcp
+    uri: http://127.0.0.1:__MCP_PORT__/mcp
     envs: {}
     env_keys: []
     headers: {}
@@ -131,7 +131,7 @@ extensions:
     bundled: null
     available_tools: []
   precrime-rss:
-    enabled: true
+    enabled: false
     type: stdio
     name: precrime-rss
     description: RSS article fetcher/scorer -- get_top_articles

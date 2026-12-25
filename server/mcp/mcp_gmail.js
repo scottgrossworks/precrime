@@ -494,7 +494,7 @@ async function handleToolCall(id, params) {
                 params: { name: 'pipeline', arguments: { action: 'mark_sent', email: primaryTo } }
             });
             try {
-                await axios.post('http://127.0.0.1:5179/mcp', rpcBody, {
+                await axios.post(`http://127.0.0.1:${process.env.PRECRIME_PORT || 5179}/mcp`, rpcBody, {
                     headers: { 'Content-Type': 'application/json' }, timeout: 8000
                 });
                 console.error(`[Gmail MCP] mark_sent recorded for ${primaryTo} (${isDraft ? 'draft' : 'send'})`);

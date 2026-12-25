@@ -148,7 +148,13 @@ function createFindHandlers(deps) {
         const limit = capLimit(args.limit, 20);
         const where = {};
 
-        if (filters.id)     where.id     = filters.id;
+        let resolvedId = filters.id ? String(filters.id).trim() : '';
+        const rowM = resolvedId.match(/^(?:row\s*|#)?(\d+)$/i);
+        if (rowM && lastRows && Array.isArray(lastRows.ids)) {
+            const idx = Number(rowM[1]) - 1;
+            if (lastRows.ids[idx]) resolvedId = lastRows.ids[idx];
+        }
+        if (resolvedId)     where.id     = resolvedId;
         if (filters.status) where.status = filters.status;
         if (filters.trade)  where.trade  = filters.trade;
         // Provenance, same purpose as the Client filter above: "square:payment:" recovers
@@ -250,16 +256,28 @@ function createFindHandlers(deps) {
             return createUserVisibleResponse(id, await numberedTable(ordered, totalMatched, offset, remember));
         }
 
+        const clientSelect = resolvedId
+            ? { id: true, name: true, company: true, email: true, phone: true, website: true, segment: true, clientNotes: true, draftStatus: true, sentAt: true, dossier: true }
+            : { id: true, name: true, company: true, email: true, phone: true, segment: true };
         const bookings = await prisma.booking.findMany({
             where,
             orderBy: { createdAt: 'desc' },
             take: limit,
-            include: {
-                client: {
-                    select: { id: true, name: true, company: true, email: true, phone: true, segment: true }
-                }
-            }
+            include: { client: { select: clientSelect } }
         });
+        if (resolvedId && bookings.length === 0) {
+            const client = await prisma.client.findUnique({
+                where: { id: resolvedId },
+                include: { bookings: { orderBy: { startDate: 'asc' }, take: 10 } }
+            });
+            if (client) {
+                clipFullClient(client, args.dossierLimit);
+                return createSuccessResponse(id, safeJson([client]));
+            }
+        }
+        if (resolvedId) {
+            for (const b of bookings) if (b.client) clipFullClient(b.client, args.dossierLimit);
+        }
         return createSuccessResponse(id, safeJson(bookings));
     }
 

@@ -45,9 +45,9 @@ const TOOL_DEFS = [
                         '',
                         'action="rescore": Re-classify every booking to cold / brewing / hot (procedural gates + LLM judge). Use after editing DOCS/CLASSIFICATION.md policy or DOCS/SCORING.json knobs. Pass scope="all" (default), scope="hot" to sanity-check the current hot queue, or scope=<clientId> to limit to one client. Add procedural=true for a TOKEN-FREE demote-only sweep (gates only, no LLM) -- e.g. {scope:"hot", procedural:true} cheaply scrubs legacy mis-scored hot leedz. Returns counts: rescored, changed, before/after status distribution.',
                         '',
-                        'action="resolve_dates": STRUCTURED-ONLY. Server-side date validation + tz-aware epoch math. Required: start { year, month, day, hour, minute, ampm? }, end { year, month, day, hour, minute, ampm? }, timezone (IANA, e.g. "America/Los_Angeles"). Optional: zip (echoed only -- zip-to-tz derivation NOT supported), rawText (informational evidence only -- timezone smuggled inside rawText is REJECTED), sourceProof. The LLM is forbidden from computing epoch ms; it must only extract the structured fields. Returns { ok, st, et, startIso, endIso, timezone, zip, warnings } on success, or { ok:false, errors:[fieldName:reason] } on failure.',
+                        'action="resolve_dates": STRUCTURED-ONLY. Server-side date validation. The local clock time is kept as-is (7 PM -> 19:00Z), never timezone-shifted; save startIso/endIso exactly as returned. Required: start { year, month, day, hour, minute, ampm? }, end { year, month, day, hour, minute, ampm? }, timezone (IANA, e.g. "America/Los_Angeles"). Optional: zip (echoed only -- zip-to-tz derivation NOT supported), rawText (informational evidence only -- timezone smuggled inside rawText is REJECTED), sourceProof. The LLM is forbidden from computing epoch ms; it must only extract the structured fields. Returns { ok, st, et, startIso, endIso, timezone, zip, warnings } on success, or { ok:false, errors:[fieldName:reason] } on failure.',
                         '',
-                        'action="share_booking": ONLY normal path to marketplace posting. Required: bookingId, mode ("draft" | "post"). FORBIDDEN inputs: st, et (LLM-supplied epochs are rejected by name). Loads the Booking + Client, rescores via judgeAffected, requires status hot, then converts the Booking\'s already-verified wall-clock dates (set at enrichment) to a tz-correct epoch -- no re-resolution. In "draft" mode returns the addLeed payload + humanReadable verification block. In "post" mode posts to Leedz and records leedId/sharedAt.',
+                        'action="share_booking": ONLY normal path to marketplace posting. Required: bookingId, mode ("draft" | "post"). FORBIDDEN inputs: st, et (LLM-supplied epochs are rejected by name). Loads the Booking + Client, rescores via judgeAffected, requires status hot, then sends the Booking\'s already-verified local clock time (startTime must agree with startDate) -- no re-resolution. In "draft" mode returns the addLeed payload + humanReadable verification block. In "post" mode posts to Leedz and records leedId/sharedAt.',
                         '',
                         'action="report_session"/"audit_session": Read-only session summaries (audit_session auto-picks the most recent session if no session_id). Sessions are an audit artifact of a run; the orchestrator does NOT open them. To summarize a workflow run, prefer action="status" (live booking/task counts).',
                         '',
@@ -63,19 +63,23 @@ const TOOL_DEFS = [
                         '',
                         'action="work_status": Live operational snapshot -- the answer to "what workers are running right now / what is the conductor doing / why is nothing progressing". Returns conductor{ armed, running (count), workers[{type, task, elapsedSec}], resting/halted + reason, hotProduced/hotTarget } PLUS source/client/booking counts and a recommendation. The conductor runs in THIS server process, so this reflects the true in-flight worker set. Use it whenever asked what is running or active.',
                         '',
-                        'action="bounce_sweep": Run a Gmail bounce check RIGHT NOW, synchronously, and return the REAL result -- { addresses, scanned, flagged, reason, summary }. Use this whenever the user says "run BOUNCE_SWEEP", "check for bounces", or "did the bounce sweep run". Do NOT call plan_tasks for this and do NOT report success from a "queue seeded" message -- plan_tasks only ENQUEUES a background sweep (cooldown-gated, may create nothing) and tells you nothing about the outcome. This action bypasses the queue and the cooldown entirely; ALWAYS quote the literal result (per the tool-call honesty rule) -- reason:"no_gmail_token" or "gmail_readonly_scope_missing" means the Gmail extension token needs refreshing, not a fabricated success.'
+                        'action="bounce_sweep": Run a Gmail bounce check RIGHT NOW, synchronously, and return the REAL result -- { addresses, scanned, flagged, reason, summary }. Use this whenever the user says "run BOUNCE_SWEEP", "check for bounces", or "did the bounce sweep run". Do NOT call plan_tasks for this and do NOT report success from a "queue seeded" message -- plan_tasks only ENQUEUES a background sweep (cooldown-gated, may create nothing) and tells you nothing about the outcome. This action bypasses the queue and the cooldown entirely; ALWAYS quote the literal result (per the tool-call honesty rule) -- reason:"no_gmail_token" or "gmail_readonly_scope_missing" means the Gmail extension token needs refreshing, not a fabricated success.',
+                        '',
+                        'action="reopen": Undo a failed/deleted outreach draft and re-promote qualifying leads back to HOT. Clears client draftStatus/draft/sentAt and resets non-booked shared/cold bookings, then runs judgeAffected. Pass bookingIds, clientIds, email, or term/search.',
+                        '',
+                        'action="redrill": Reject a generic/unwanted email (e.g. thelist@, info@, events@) WITHOUT burying the lead. Clears client.email, keeps non-booked bookings as brewing (never cold/dismissed), and pushes a LIFO DRILL_DOWN to find the real named decision-maker and direct email. Pass bookingIds (or row numbers like ["1"]), clientIds, email, or term, plus optional reason.'
                     ].join('\n'),
                     inputSchema: {
                         type: 'object',
                         properties: {
                             action: {
                                 type: 'string',
-                                enum: ['status', 'configure', 'get_config', 'get_task', 'next', 'save', 'delete', 'rescore', 'resolve_dates', 'share_booking', 'dismiss_booking', 'ignore', 'report_session', 'audit_session', 'next_source', 'mark_source', 'add_sources', 'import_sources', 'work_status', 'plan', 'judge_affected', 'plan_tasks', 'enqueue', 'research_list', 'list_row', 'claim_task', 'complete_task', 'tasks', 'recycler', 'bounce_sweep', 'browse', 'web_search', 'signal', 'pause', 'resume', 'shutdown', 'mark_sent', 'mark_bounced'],
+                                enum: ['status', 'configure', 'get_config', 'get_task', 'next', 'save', 'delete', 'rescore', 'resolve_dates', 'share_booking', 'dismiss_booking', 'ignore', 'report_session', 'audit_session', 'next_source', 'mark_source', 'add_sources', 'import_sources', 'work_status', 'plan', 'judge_affected', 'plan_tasks', 'enqueue', 'research_list', 'list_row', 'claim_task', 'complete_task', 'tasks', 'recycler', 'bounce_sweep', 'browse', 'web_search', 'signal', 'pause', 'resume', 'shutdown', 'mark_sent', 'reopen', 'redrill', 'mark_bounced'],
                                 description: 'Which pipeline operation to run.'
                             },
                             term: {
                                 type: 'string',
-                                description: 'For action=ignore: the company/person name to permanently blacklist (>= 3 chars, substring-matched against all client and booking identity text -- keep it specific: "Rivian" yes, "LA Auto Show" NO, that would kill every exhibitor at the show).'
+                                description: 'For action=ignore, action=reopen, or action=redrill: the company/person/title name to match (>= 3 chars).'
                             },
                             report: {
                                 type: 'boolean',
@@ -159,7 +163,7 @@ const TOOL_DEFS = [
                             },
                             bookingId: {
                                 type: 'string',
-                                description: 'For action=share_booking: Booking.id to share. For action=dismiss_booking: a single Booking.id to permanently skip (or use bookingIds[] to dismiss many in ONE call). For action=enqueue type=DRAFT_OUTREACH: the Booking.id to draft outreach for.'
+                                description: 'For action=share_booking: Booking.id OR row number ("11") from the last printed table. For action=dismiss_booking: a single Booking.id or row number (or use bookingIds[] to dismiss many in ONE call). For action=enqueue: Booking.id or row number to draft outreach or DRILL_DOWN.'
                             },
                             instructions: {
                                 type: 'string',
@@ -471,7 +475,7 @@ const TOOL_DEFS = [
                             bookingIds: {
                                 type: 'array',
                                 items: { type: 'string' },
-                                description: 'For action=enqueue type=DRAFT_OUTREACH: ALL the rows in ONE call ("draft rows 36-40"), max 10 per call: the bookingIds, OR the row numbers exactly as the user said them (["36-40"]); the server maps row numbers to the table it last printed. Never search for rows yourself. For action=judge_affected: Booking ids to (re-)judge. For action=dismiss_booking: Booking ids to permanently skip in ONE batch call (preferred for "dismiss all" — never loop one-id status writes). Pass the array DIRECTLY, NOT a JSON string.'
+                                description: 'For action=enqueue type=DRAFT_OUTREACH: ALL the rows in ONE call ("draft rows 36-40"), max 10 per call: Booking.ids OR row numbers (["36-40"]); the server maps row numbers to the table it last printed. For action=judge_affected: Booking ids to (re-)judge. For action=dismiss_booking: Booking.ids OR row numbers (["1", "3-5"]) to skip in ONE batch call. For action=reopen / action=redrill: Booking.ids or row numbers. Pass the array DIRECTLY, NOT a JSON string.'
                             },
                             reason: {
                                 type: 'string',
@@ -535,7 +539,7 @@ const TOOL_DEFS = [
                                 properties: {
                                     id: {
                                         type: 'string',
-                                        description: 'Fetch a single record by its id (any action). Not combinable with other filters.'
+                                        description: 'Fetch a single record by its id, OR for action="bookings" pass a 1-based row number ("11") from the last HOT LEEDZ / numbered table to inspect that row directly. Not combinable with other filters.'
                                     },
                                     search:         { type: 'string' },
                                     name:           { type: 'string' },
